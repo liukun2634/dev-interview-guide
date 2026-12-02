@@ -22,13 +22,15 @@ Redis（Remote Dictionary Server）是一个开源的、基于内存的键值数
 
 ### 1. 五种基本数据类型与底层数据结构
 
-| 类型 | 底层结构 | 适用场景 |
+> **版本演进提示**：Redis 7.0 起全面使用 **`listpack`** 替代旧版 **`ziplist`**（消除 `ziplist` 修改元素长度时可能触发的连锁更新 $O(N^2)$ 风险）；Redis 7.2 起 Set 也新增了针对小字符串集合的 `listpack` 编码。
+
+| 类型 | 底层编码（Redis 7.0+ 为主） | 适用场景 |
 |------|----------|----------|
-| String | SDS（简单动态字符串） | 缓存对象、计数器、分布式锁 |
-| List | quicklist（ziplist + 双向链表） | 消息队列、最新列表、分页 |
-| Hash | ziplist（小数据）/ hashtable（大数据） | 存储对象字段、用户信息 |
-| Set | intset（纯整数）/ hashtable（其他） | 去重、交集并集差集、标签系统 |
-| Sorted Set | ziplist（小数据）/ skiplist + hashtable（大数据） | 排行榜、带权重队列、范围查询 |
+| String | SDS（`int` / `embstr` / `raw`） | 缓存对象、计数器、分布式锁 |
+| List | `listpack`（7.0+ 小列表）/ `quicklist`（节点为 `listpack` 的双向链表；7.0 前节点为 `ziplist`） | 消息队列、最新列表、分页 |
+| Hash | `listpack`（7.0+ 替代 `ziplist`）/ `hashtable` | 存储对象字段、用户信息 |
+| Set | `intset`（纯整数小集合）/ `listpack`（7.2+ 小字符串集合）/ `hashtable` | 去重、交集并集差集、标签系统 |
+| Sorted Set | `listpack`（7.0+ 替代 `ziplist`）/ `skiplist` + `hashtable` | 排行榜、带权重队列、范围查询 |
 
 **各结构详解：**
 
@@ -46,28 +48,27 @@ struct sdshdr {
 - 预分配空间，减少内存重分配次数
 - 二进制安全，可存储任意二进制数据
 
-**List — quicklist**
+**List — listpack / quicklist**
 
-- Redis 3.2 之后，List 统一用 quicklist 实现
-- quicklist = 多个 ziplist 组成的双向链表
-- ziplist 节点数量由 `list-max-ziplist-size` 控制，平衡内存与性能
+- Redis 3.2 起引入 `quicklist`（多个紧凑列表节点组成的双向链表），平衡内存与头尾操作性能
+- Redis 7.0 起 `quicklist` 的内部节点从 `ziplist` 升级为 **`listpack`**，且极小列表可直接采用单个 `listpack` 编码，节点大小由 `list-max-listpack-size` 控制
 
-**Hash — ziplist / hashtable**
+**Hash — listpack / hashtable**
 
-- 元素数量 ≤ `hash-max-ziplist-entries`（默认 128）且值长度 ≤ `hash-max-ziplist-value`（默认 64 字节）时使用 ziplist
-- 超出阈值自动转为 hashtable
+- Redis 7.0+：字段数 ≤ `hash-max-listpack-entries`（默认 512）且键值长度 ≤ `hash-max-listpack-value`（默认 64 字节）时使用 `listpack`（7.0 之前为 `ziplist`）
+- 超出阈值自动转为 `hashtable`
 
-**Set — intset / hashtable**
+**Set — intset / listpack / hashtable**
 
-- 全为整数且数量 ≤ `set-max-intset-entries`（默认 512）时使用 intset
-- intset 有序存储，查找用二分，内存紧凑
+- 全为整数且数量 ≤ `set-max-intset-entries`（默认 512）时使用 `intset`（有序数组 + 二分查找，内存紧凑）
+- Redis 7.2+：非纯整数小集合在满足 `set-max-listpack-entries`（默认 128）与 `set-max-listpack-value`（默认 64 字节）时使用 `listpack`，超出后转为 `hashtable`
 
-**Sorted Set — ziplist / skiplist + hashtable**
+**Sorted Set — listpack / skiplist + hashtable**
 
-- 元素数量 ≤ `zset-max-ziplist-entries`（默认 128）时使用 ziplist
-- 超出阈值转为 skiplist（跳表）+ hashtable 的组合
-  - skiplist 支持范围查询（`ZRANGE`、`ZRANGEBYSCORE`）
-  - hashtable 支持 O(1) 单点查找（`ZSCORE`）
+- Redis 7.0+：元素数 ≤ `zset-max-listpack-entries`（默认 128）且成员长度 ≤ `zset-max-listpack-value`（默认 64 字节）时使用 `listpack`（7.0 之前为 `ziplist`）
+- 超出阈值转为 `skiplist`（跳表）+ `hashtable` 的组合
+  - `skiplist` 支持按分值范围查询（`ZRANGE`、`ZRANGEBYSCORE`）
+  - `hashtable` 支持 O(1) 单点查分值（`ZSCORE`）
 
 #### 高级数据结构：HyperLogLog / Bitmap / GEO（必背场景）
 
@@ -95,9 +96,9 @@ PFCOUNT ip:202606                            # 月度 UV
 | **统计能力** | 最多 **2^64 个不同元素** |
 | **误差** | **约 0.81%**（标准误差）|
 
-::: tip 💡 12 KB 干掉 Set 几 GB
+::: tip 💡 12 KB 对比 Set 的 GB 级内存
 
-> 用 `SET` 统计 1 亿独立 IP → 大约 **2-3 GB**；用 HyperLogLog → **12 KB**。**1 万倍空间差距**，只要业务能接受 < 1% 误差。
+> 用 `SET` 精确保存 1 亿独立 IP 需要 GB 级内存；用 HyperLogLog 最多只需 **12 KB**，只要业务能接受约 0.81% 的标准误差。
 
 :::
 
@@ -196,17 +197,20 @@ AOF 将每条写命令以文本形式追加到日志文件，重启时重放命�
 
 **三种 fsync 策略：**
 
-| 策略 | 行为 | 性能 | 数据安全性 |
+| 策略 | 行为 | 性能 | 数据安全性与边界 |
 |------|------|------|------------|
-| `always` | 每条命令写入后立即 fsync | 最慢 | 最高，最多丢失 1 条命令 |
-| `everysec`（默认） | 每秒执行一次 fsync | 适中 | 较高，最多丢失 1 秒数据 |
-| `no` | 由操作系统决定 fsync 时机 | 最快 | 最低，可能丢失较多数据 |
+| `always` | 每条写命令进入事件循环后同步 fsync | 最慢 | 最高（通常最多丢失当前未完成落盘的一批次命令） |
+| `everysec`（默认） | 后台线程每秒触发一次 fsync | 适中 | 正常情况下约丢失 1 秒内数据；**但并非硬性上限**——若磁盘繁忙导致上次 fsync 超过 1 秒，主线程会推迟下一次 fsync（最多延迟至约 2 秒才阻塞写入），若开启 `no-appendfsync-on-rewrite yes` 且正值 rewrite/bgsave，丢失窗口还会更长 |
+| `no` | 由操作系统 page cache 决定刷盘时机 | 最快 | 最低，可能丢失较多数据 |
 
-**AOF 重写（Rewrite）：**
+**AOF 重写（Rewrite）与 Redis 7.0+ Multi-Part AOF：**
 
-- AOF 文件会随时间增大，通过 `bgrewriteaof` 命令压缩
-- 子进程基于当前内存状态重写，期间新写命令同时追加到缓冲区
-- 重写完成后将缓冲区内容追加到新 AOF 文件，然后替换旧文件
+- AOF 文件会随写入增长，通过 `bgrewriteaof` 压缩冗余命令。
+- **Redis 7.0 之前**：单一 AOF 文件重写时，父进程需额外维护 `aof_rewrite_buf`，重写结束后再通过管道/回放合并到新 AOF，带来额外内存占用与主线程拷贝开销。
+- **Redis 7.0+ Multi-Part AOF**：将单一 AOF 拆分为三类文件协作管理：
+  - **Base AOF**（基础文件）：一次全量快照（RDB 或 AOF 格式）。
+  - **Incremental AOF**（增量文件）：重写期间及之后的新写命令直接追加到新的增量文件，无需父进程重写缓冲区来回拷贝。
+  - **Manifest 文件**：记录当前生效的 base 与 incremental 文件列表及加载顺序，原子切换生效。
 
 #### 混合持久化（Redis 4.0+）
 
@@ -215,7 +219,7 @@ AOF 将每条写命令以文本形式追加到日志文件，重启时重放命�
         RDB 头                  AOF 尾
 ```
 
-- 配置：`aof-use-rdb-preamble yes`
+- 配置：`aof-use-rdb-preamble yes`（在 Redis 7+ Multi-Part AOF 中表现为 base 文件采用 RDB 格式，增量写入落到 incremental AOF）
 - 重启时先加载 RDB 部分（速度快），再重放 AOF 部分（数据完整）
 - 兼顾恢复速度与数据安全性
 
@@ -223,29 +227,29 @@ AOF 将每条写命令以文本形式追加到日志文件，重启时重放命�
 
 | 对比维度 | RDB | AOF |
 |----------|-----|-----|
-| 文件大小 | 小（二进制压缩） | 大（文本命令） |
+| 文件大小 | 小（二进制压缩） | 大（文本命令，7.0+ 分 base + incremental 管理） |
 | 恢复速度 | 快 | 慢（需重放命令） |
-| 数据完整性 | 低（可能丢失几分钟数据） | 高（最多丢失 1 秒） |
-| 写性能影响 | 低（异步 fork） | 低～中（取决于 fsync 策略） |
-| 适用场景 | 备份、容灾 | 数据安全要求高的场景 |
+| 数据完整性 | 低（两次快照间数据可能丢失） | 高（`everysec` 正常约丢 1 秒，磁盘阻塞时可能超过 1 秒） |
+| 写性能影响 | 低（异步 fork，但写多时 COW 内存开销大） | 低～中（取决于 fsync 策略） |
+| 适用场景 | 备份、容灾 | 数据安全要求更高的场景 |
 
 **如何选择：**
 
-- 对数据安全要求高 → AOF（`everysec`）
+- 对数据安全要求高 → AOF（`everysec` 或 `always`）
 - 对恢复速度要求高 → RDB
 - 生产推荐 → **混合持久化**（两者兼顾）
 
-#### 持久化生产配置黄金标准
+#### 持久化配置权衡与边界
 
-::: tip 💡 三种业务场景的标准配置
+::: tip 💡 三种业务场景的配置权衡
 
-| 业务类型 | 推荐配置 | 数据丢失上限 |
+| 业务类型 | 推荐配置 | 数据丢失风险说明 |
 |---------|---------|------------|
-| **纯缓存**（数据可重建）| 关闭 AOF，RDB 每小时 1 次 | 1 小时 |
-| **半持久化**（业务可容忍秒级丢失）| 混合持久化 + AOF `everysec` | **1 秒** |
-| **强持久化**（金融、订单）| 混合持久化 + AOF `always` + 主从 + Sentinel | 单条事务 |
+| **纯缓存**（数据可重建）| 关闭 AOF，按需低频 RDB | 宕机后由数据库或下游重建 |
+| **半持久化**（容忍秒级丢失）| 混合持久化 + AOF `everysec` | 正常约 1 秒内；磁盘 I/O 阻塞或重写期间可能超过 1 秒 |
+| **高可靠性需求**（金融、订单）| 以关系型数据库（WAL 强持久化）作为事实源，Redis 仅作缓存/加速层 | 不依赖 Redis 单机或异步主从承担“零丢失”承诺 |
 
-**Redis 不是数据库**：即使配置 `always`，单机也可能丢——掉电瞬间的 fsync 还未返回。**真正零丢失需要 Redis + DB 双写**。
+**为什么不能靠“Redis + DB 双写”承诺零丢失**：单机 Redis 即使配置 `always`，仍受异步主从复制、断电瞬间未完成刷盘等边界限制；而在应用层简单做“Redis + DB 双写”同样存在部分失败、并发覆盖与崩溃中断导致的不一致问题。真正需要强持久与一致性时，应以**支持事务与 WAL 落盘的数据库为唯一事实源（Source of Truth）**，再通过事务性发件箱（Outbox）或 CDC 同步/失效缓存。
 
 :::
 
@@ -292,13 +296,12 @@ RLock lock = redissonClient.getLock("lock:order");
 lock.lock();                    // 默认 30 秒过期
 try {
     // 业务... 看门狗每 10 秒自动续期
-    // 不会出现"业务没做完锁就过期"的情况
 } finally {
     lock.unlock();
 }
 ```
 
-**看门狗机制**：每 `leaseTime/3`（默认 10s）自动续期到 30s，**只要持锁线程还活着，锁就不会过期**。**进程崩溃时看门狗停止，锁 30 秒后自动释放**。
+**看门狗机制与边界**：每 `leaseTime/3`（默认 10s）后台定时续期到 30s，进程崩溃时看门狗停止，锁在 TTL 到期后自动释放。**但看门狗并非绝对不会过期**：如果持锁进程发生长时间 **STW GC 停顿**、宿主机 CPU 饥饿或与 Redis 发生**网络分区**，续期请求无法按时到达，锁仍会超时释放并被其他客户端抢占；当原进程恢复继续写下游资源时就会产生并发写冲突。因此，涉及资金或严格互斥的下游写入必须配合单调递增的 **Fencing Token（栅栏令牌）** 或数据库**乐观锁版本号 / 条件更新**做最终防线。
 
 #### Redlock 算法（争议焦点）
 
@@ -308,11 +311,11 @@ Redis 作者 antirez 提出，需要 **N 个（通常 5 个）独立的 Redis Ma
 加锁流程:
   1. 当前时间 T1
   2. 用相同 key + token 依次向 N 个 Master 发 SET NX EX
-  3. 等待响应；超过 N/2+1 个成功 → 加锁成功
+  3. 等待响应；至少 ⌊N/2⌋ + 1 个（严格多数派，如 5 节点至少 3 个）成功 → 进入耗时校验
   4. 实际持锁时间 = TTL - (T2 - T1)
-  5. 若实际持锁时间 ≤ 0，认为加锁失败
+  5. 若实际持锁时间 ≤ 0，认为加锁失败并向全部节点释放
 解锁：
-  向所有 N 个 Master 发解锁脚本（即使失败也要发）
+  向所有 N 个 Master 发解锁脚本（即使加锁失败或部分失败也要发）
 ```
 
 #### Redlock 的著名争议（Martin Kleppmann vs antirez）
@@ -336,9 +339,10 @@ Redis 作者 antirez 提出，需要 **N 个（通常 5 个）独立的 Redis Ma
 | **强一致性要求**（金融、订单兜底）| **不要用 Redis 锁** —— 用 ZooKeeper / etcd（Raft + 临时节点）|
 | **特殊场景 + 性能优先** | Redlock，但要清楚它的边界 |
 
-::: tip 💡 一句话面试黄金
+::: tip 💡 条件变化与追问
 
-> **"分布式锁的本质是分布式共识——Redis 的最大问题是没有强一致协议（主从异步复制），所以严格意义上不适合做严格互斥；Redisson 看门狗够用 90% 场景，真正需要强一致就上 ZooKeeper / etcd。Redlock 提供更高安全保证但增加复杂度，业界争议较大。"**
+- **如果把 Redis 换成 etcd / ZooKeeper，是不是就彻底不需要 Fencing Token 了？** 不是。即便锁服务本身基于 Raft/ZAB 强一致，客户端仍可能因长 GC 停顿或网络延迟在租约失效后继续发出旧请求；只有下游存储校验单调递增的 Fencing Token（如 etcd 的 revision、ZK 的 zxid）或业务版本号，才能彻底阻断“过期持锁者”的延迟写入。
+- **为什么绝大多数缓存防击穿场景还是用单 Redis + Redisson 而不是 Redlock？** 缓存重建容忍偶发重复回源（只影响性能不影响正确性），Redisson 延迟低、运维简单；而真正要求强互斥的业务更倾向直接用 etcd/ZK 或数据库唯一约束/乐观锁。
 
 :::
 
@@ -412,12 +416,13 @@ CuratorFramework client = CuratorFrameworkFactory.newClient(
 client.start();
 
 InterProcessMutex lock = new InterProcessMutex(client, "/locks/orders");
+boolean acquired = lock.acquire(10, TimeUnit.SECONDS);
+if (!acquired) {
+    throw new RuntimeException("加锁超时");
+}
 try {
-    if (lock.acquire(10, TimeUnit.SECONDS)) {
-        // 业务...
-    } else {
-        throw new RuntimeException("加锁超时");
-    }
+    // 仅在成功获得锁时进入临界区，并在 finally 中释放
+    // 业务...
 } finally {
     lock.release();
 }
@@ -495,13 +500,11 @@ try {
 
 :::
 
-::: warning ⚠️ 真实场景陷阱
+::: warning ⚠️ 过期延迟影响的是“内存回收”，不是“读到过期值”
 
-> 设了 `EXPIRE 100 秒` 的 key，理论上 100 秒后失效，但实际可能因为：
-> ① 没人访问 → **惰性删除不触发**
-> ② 定期删除抽样没扫到 → **延迟几秒甚至几分钟才删**
+> 设了 `EXPIRE 100 秒` 的 key，到点后可能因为没人访问（未触发惰性删除）且定期抽样未扫到，**在内存里多停留一段时间才被物理回收**；但一旦有客户端读取该 key，**惰性删除会立即检查 TTL 并返回 nil，不会把已过期的值返回给读请求**。
 >
-> **业务依赖严格 TTL 时**：① 业务逻辑里再次 check TTL；② 或用 Redis 6 的 **`OBJECT IDLETIME`** 主动驱动。
+> **注意区分**：`OBJECT IDLETIME` 仅用于查看 key 自上次访问以来空闲了多少秒（供近似 LRU 排查），**并不是严格 TTL 或强制过期机制**。若业务依赖精确到期触发事件，应由业务层校验时间戳或使用专门的延迟队列/定时调度，而不要依赖 Redis 键空间过期通知的精确实时性。
 
 :::
 
@@ -526,59 +529,15 @@ try {
 
 ---
 
-### 4. 缓存三大问题
+### 4. 缓存三大问题（原理速览）
 
-#### 缓存穿透（Cache Penetration）
+> 本文聚焦 Redis 底层数据结构、持久化与集群原理；关于多级缓存架构、读写一致性策略、热点 Key / 大 Key 治理与线上故障排查实战，请详见 [缓存策略与架构设计](../system-design/caching-strategies) 与 [Redis 生产实践与故障排查](../engineering-practice/redis)。
 
-**问题：** 查询一个**数据库中也不存在**的数据，缓存永远没有，每次请求都打到数据库。
-
-```
-请求 id=-1
-  → 缓存未命中
-  → 查数据库 → 无结果
-  → 不写缓存
-  → 下次同样请求继续穿透
-```
-
-**恶意攻击场景**：大量不存在的 key 请求，导致数据库压力激增。
-
-**解决方案：**
-
-| 方案 | 原理 | 优点 | 缺点 |
-|------|------|------|------|
-| 缓存空值 | 查到空结果也写入缓存，设置短 TTL | 简单易实现 | 浪费缓存空间，不适合大量不同 key |
-| 布隆过滤器 | 预先将合法 key 加入过滤器，请求先过滤 | 内存占用小，拦截效果好 | 有误判率，不支持删除（Counting BF 可以） |
-
-#### 缓存击穿（Cache Breakdown）
-
-**问题：** 某个**热点 key 恰好过期**的瞬间，大量并发请求同时穿透到数据库。
-
-```
-热点 key 过期
-  → 大量并发请求同时缓存未命中
-  → 同时查数据库 → 数据库压力激增
-```
-
-**解决方案：**
-
-| 方案 | 原理 | 优点 | 缺点 |
-|------|------|------|------|
-| 互斥锁（分布式锁） | 只允许一个请求查数据库并回写缓存，其他请求等待 | 数据强一致 | 等待期间有延迟，锁超时处理复杂 |
-| 逻辑过期 | key 永不设 TTL，在 value 中存逻辑过期时间，过期时异步更新 | 无等待，性能好 | 可能短暂返回旧数据（最终一致） |
-
-#### 缓存雪崩（Cache Avalanche）
-
-**问题：** **大量 key 在同一时刻过期**（或 Redis 服务宕机），请求全部打到数据库，导致数据库崩溃。
-
-**解决方案：**
-
-| 方案 | 说明 |
-|------|------|
-| 随机过期时间 | 在基础 TTL 上加随机偏移，避免集中过期 |
-| 热点 key 永不过期 | 逻辑过期 + 后台异步刷新 |
-| Redis 集群高可用 | 哨兵或 Cluster 模式，避免单点故障导致雪崩 |
-| 服务降级 + 限流 | 数据库层面做熔断，保护数据库 |
-| 多级缓存 | 本地缓存（Caffeine）+ Redis，Redis 宕机时本地缓存兜底 |
+| 问题 | 核心触发机制 | 典型解法与取舍 |
+|------|-------------|---------------|
+| **缓存穿透** | 查询数据库中也不存在的 key，请求持续穿透到 DB | 布隆过滤器前置拦截（有少量误判、不支持直接删除）；或缓存短 TTL 空值（需防海量随机不存在 key 占内存） |
+| **缓存击穿** | 单个热点 key 过期的瞬间，高并发请求同时回源 DB | 互斥锁重建（一致性好、等待有延迟）；或逻辑过期 + 异步刷新（无阻塞、短时可能读旧值） |
+| **缓存雪崩** | 大量 key 集中过期或 Redis 实例宕机导致全量流量压垮 DB | TTL 随机抖动打散过期；哨兵/Cluster 高可用 + 本地缓存与限流降级兜底 |
 
 ---
 
@@ -680,7 +639,7 @@ Redis Cluster 通过数据分片实现水平扩展，支持 PB 级数据。
 
 | 概念 | 说明 |
 |------|------|
-| Slot（槽） | 共 **16384 个 slot**，每个 key 通过 `CRC16(key) % 16384` 映射到 slot |
+| Slot（槽） | 共 **16384 个 slot**。默认按 `CRC16(key) % 16384` 计算槽位；若 key 中包含非空的 **`{hash_tag}`**（即第一个 `{` 与其后第一个 `}` 之间的子串），则只对 `{hash_tag}` 子串计算 `CRC16(hash_tag) % 16384`。通过 hash tag 可将关联 key（如 `{user:1001}:profile` 与 `{user:1001}:orders`）强制映射到同一 slot，从而支持多 key 命令、事务与 Lua 脚本 |
 | 节点分配 | 每个 Master 节点负责一部分 slot，各 Master 有对应 Replica |
 | Gossip 协议 | 节点间通过 Gossip 协议交换状态信息，去中心化 |
 | 重定向 | 客户端请求错误节点时收到 MOVED/ASK 响应，重定向到正确节点 |
@@ -711,7 +670,7 @@ Redis 自 7.0 起进入"功能成熟期"，2024-2025 年面试中 **Streams、AC
 | **7.0** | 2022 | Functions、ACL v2、Sharded Pub/Sub、Multi-part AOF、Client-side Cache（RESP3）|
 | **7.2** | 2023 | 命令权限收紧、Cluster 性能优化、PSYNC2 复制改进 |
 | **7.4** | 2024 | Hash 字段级 TTL、向量集索引预览 |
-| **8.0** | 2024 | 性能整体 +30%、Redis Stack 合并（含 JSON / Search / TimeSeries 模块）、向量检索原生化 |
+| **8.0** | 2024 | 核心命令与 I/O 路径优化、Redis Stack 能力整合（含 JSON / Search / TimeSeries）、向量检索原生化 |
 
 ### Streams：原生消息队列
 
@@ -794,7 +753,7 @@ Redis（毫秒级）
 INVALIDATE 推送 → 应用层失效本地缓存
 ```
 
-**收益**：热点 Key 场景延迟从 0.5ms → 50ns，**降低 90%+ Redis 负载**，是 Java（Lettuce）/ Go（redigo）等客户端的高级特性。
+**收益**：热点 Key 直接在应用本地内存命中，可大幅减少对 Redis 的重复网络往返与热点分片压力，是 Java（Lettuce）/ Go（rueidis 等）客户端的高级特性。
 
 ### 8.0 向量检索原生化
 
@@ -823,7 +782,7 @@ FT.SEARCH docs "*=>[KNN 5 @embedding $vec]" PARAMS 2 vec "..." DIALECT 2
 Redis 快的原因主要有以下几点：
 
 1. **纯内存操作**：所有数据存储在内存中，读写不涉及磁盘 I/O，内存访问延迟在纳秒级别
-2. **高效的数据结构**：底层使用 SDS、skiplist、ziplist 等针对内存优化的数据结构，操作复杂度低
+2. **高效的数据结构**：底层使用 SDS、`skiplist`、`listpack` / `quicklist` 等针对内存优化的数据结构，操作复杂度低
 3. **I/O 多路复用**：通过 epoll 等机制，单线程可以同时监听大量连接，非阻塞处理网络事件
 4. **单线程命令执行**：避免了多线程的上下文切换开销和锁竞争，逻辑简单，执行效率高
 5. **Redis 6.0 网络 I/O 多线程**：网络读写阶段引入多线程，进一步提升网络吞吐量，命令执行仍为单线程保证原子性
@@ -834,19 +793,7 @@ Redis 快的原因主要有以下几点：
 
 ### Q2: 缓存穿透、击穿、雪崩分别是什么？怎么解决？
 
-**答题思路：** 三者都是缓存失效导致请求打到数据库，但原因和场景不同，解决方案也不同。
-
-| 问题 | 触发场景 | 核心解决方案 |
-|------|----------|-------------|
-| 缓存穿透 | 查询数据库中不存在的数据 | 布隆过滤器拦截非法 key；或缓存空值 |
-| 缓存击穿 | 单个热点 key 突然过期，大量并发打入 | 互斥锁（强一致）；逻辑过期（高性能） |
-| 缓存雪崩 | 大量 key 同时过期，或 Redis 宕机 | TTL 加随机偏移；集群高可用；多级缓存兜底 |
-
-**参考回答要点：**
-
-- 穿透强调"数据压根不存在"，用布隆过滤器在请求入口拦截
-- 击穿强调"一个热点 key 的过期瞬间"，用互斥锁保证只有一个请求重建缓存
-- 雪崩强调"大批量 key 同时失效"，用随机 TTL 打散过期时间，用集群避免单点故障
+核心区分在于触发源头：穿透是“DB 本身也不存在该数据”（布隆过滤器 / 空值缓存），击穿是“单个热点 key 过期瞬间并发回源”（互斥锁 / 逻辑过期），雪崩是“大批量 key 同时失效或缓存节点不可用”（随机 TTL / 高可用 / 多级缓存与降级）。完整缓存架构、一致性模型与线上治理案例见 [缓存策略与架构设计](../system-design/caching-strategies) 与 [Redis 生产实践](../engineering-practice/redis)。
 
 ---
 
@@ -858,16 +805,16 @@ Redis 快的原因主要有以下几点：
 
 | 维度 | RDB | AOF |
 |------|-----|-----|
-| 文件格式 | 二进制快照，文件小 | 文本命令日志，文件大 |
-| 数据安全 | 低，两次快照间数据可能丢失 | 高，最多丢失 1 秒（everysec） |
+| 文件格式 | 二进制快照，文件小 | 文本命令日志（Redis 7+ 拆分为 Multi-Part AOF：base + incremental + manifest） |
+| 数据安全 | 低，两次快照间数据可能丢失 | 较高（`everysec` 正常约丢 1 秒内数据，但磁盘阻塞时可能超过 1 秒） |
 | 恢复速度 | 快（直接加载快照） | 慢（需重放所有命令） |
-| 写性能 | 低影响（fork 子进程异步） | 中等影响（everysec 策略） |
+| 写性能 | 低影响（fork 子进程异步，但写多时 COW 内存放大） | 中等影响（取决于 fsync 策略） |
 
 **选择建议：**
 
-- 对数据安全要求高（金融、支付）→ AOF（`everysec`）
+- 对数据安全要求较高 → AOF（`everysec` 或 `always`；但 Redis 并非强一致数据库，核心业务仍以 DB 为事实源）
 - 对启动恢复速度要求高，允许少量数据丢失 → RDB
-- **生产环境推荐混合持久化**（`aof-use-rdb-preamble yes`），兼顾恢复速度和数据安全
+- **生产环境推荐混合持久化**（`aof-use-rdb-preamble yes`），兼顾恢复速度与增量完整性
 
 ---
 
@@ -943,39 +890,16 @@ graph TD
         S2["从节点2"] -.->|异步复制| M2
         S3["从节点3"] -.->|异步复制| M3
     end
-    K["客户端请求 key<br/>CRC16(key) % 16384<br/>→ 路由到对应槽"] --> M1
+    K["客户端请求 key<br/>CRC16(key 或 {hash_tag}) % 16384<br/>→ 路由到对应槽"] --> M1
     K --> M2
     K --> M3
 ```
 
 ---
 
-### 缓存三大问题与解决方案
-
-```mermaid
-flowchart TD
-    subgraph 穿透["缓存穿透：查询不存在的 key"]
-        P1[请求 key] --> P2{"Redis 命中?"}
-        P2 -->|miss| P3{"DB 有数据?"}
-        P3 -->|无| P4["❌ 每次都穿透到 DB"]
-        P4 --> P5["解决：<br/>① 布隆过滤器预判<br/>② 缓存空值（TTL=30s）"]
-    end
-
-    subgraph 击穿["缓存击穿：热点 key 过期"]
-        B1["大量并发请求热点 key"] --> B2{"Redis 命中?"}
-        B2 -->|key 刚过期| B3["❌ 大量请求同时打到 DB"]
-        B3 --> B4["解决：<br/>① 互斥锁（只有一个线程回源）<br/>② 逻辑过期（不设 TTL）"]
-    end
-
-    subgraph 雪崩["缓存雪崩：大量 key 同时过期"]
-        A1["大量 key 同时过期"] --> A2["❌ 所有请求打到 DB"]
-        A2 --> A3["解决：<br/>① TTL 加随机抖动<br/>② 多级缓存<br/>③ 限流熔断兜底"]
-    end
-```
-
----
-
 ### RDB vs AOF 持久化对比
+
+> 缓存穿透/击穿/雪崩与多级缓存架构图解详见 [缓存策略与架构设计](../system-design/caching-strategies) 与 [Redis 生产实践](../engineering-practice/redis)。
 
 ```mermaid
 graph LR
@@ -987,17 +911,17 @@ graph LR
     end
 
     subgraph AOF["AOF — 追加写命令"]
-        A1["每条写命令"] -->|追加| A2["appendonly.aof"]
-        A2 -->|BGREWRITEAOF| A3["压缩重写 AOF"]
-        A2 -.->|崩溃恢复| A4["重放全部命令<br/>最多丢 1 秒数据"]
+        A1["每条写命令"] -->|追加| A2["Multi-Part AOF<br/>(base+incremental+manifest)"]
+        A2 -->|BGREWRITEAOF| A3["生成新 base + 新增量"]
+        A2 -.->|崩溃恢复| A4["重放恢复<br/>everysec 正常约丢1s内<br/>磁盘阻塞时可能超1s"]
     end
 ```
 
 | 维度 | RDB | AOF（everysec） |
 |------|-----|----------------|
-| 文件大小 | 小（二进制压缩） | 大（文本命令） |
-| 数据丢失 | 多（两次快照间隔） | 少（≤1秒） |
+| 文件大小 | 小（二进制压缩） | 较大（Redis 7+ 支持 Multi-Part 管理） |
+| 数据丢失 | 多（两次快照间隔） | 较少（正常约 1 秒内，磁盘阻塞时可能超过 1 秒） |
 | 恢复速度 | 快 | 慢（重放命令） |
-| 性能影响 | fork 时短暂阻塞 | 轻微后台 fsync |
+| 性能影响 | fork 时短暂阻塞、写多时 COW 内存放大 | 轻微后台 fsync |
 
-**生产建议：** 同时开启 RDB + AOF，崩溃恢复优先用 AOF（数据更完整），RDB 保留作为定期备份。
+**生产建议：** 需要持久化时开启混合持久化（RDB preamble / base + AOF incremental），崩溃恢复优先加载 AOF；核心业务数据仍以关系型数据库为事实源。

@@ -227,9 +227,9 @@ type MyPartial<T> = {
   [K in keyof T]?: T[K];
 };
 
-// 把所有字段加 readonly
+// 把所有字段加 readonly（自己实现 Readonly）
 type MyReadonly<T> = {
-  [K in keyof T]: Readonly<T[K]>;
+  readonly [K in keyof T]: T[K];
 };
 
 // Key 重映射（4.1+）
@@ -377,15 +377,15 @@ const config = { mode: 'dark', size: 12 } as const;
 ```typescript
 type Config = Record<string, string | number>;
 
-// ❌ 用 as Config —— 丢失字面量
+// ❌ 用 as Config —— 类型收窄丢失，c1.mode 被宽化为 string | number
 const c1 = { mode: 'dark', size: 12 } as Config;
-c1.mode.toUpperCase();   // ✅ 但 c1.mode 是 string|number 联合
+// c1.mode.toUpperCase(); // ❌ 编译报错：string | number 上不存在 toUpperCase
 
-// ❌ 用 : Config —— 同样丢失
+// ❌ 用 : Config —— 同样丢失字面量与具体成员类型
 const c2: Config = { mode: 'dark', size: 12 };
-c2.mode.toUpperCase();   // 报错: string|number 没有 toUpperCase
+// c2.mode.toUpperCase(); // ❌ 编译报错：string | number 没有 toUpperCase
 
-// ✅ satisfies —— 校验通过 + 保留字面量
+// ✅ satisfies —— 校验通过 + 保留字面量与精确类型
 const c3 = { mode: 'dark', size: 12 } satisfies Config;
 c3.mode.toUpperCase();   // ✅ c3.mode 是 string
 c3.size.toFixed(2);       // ✅ c3.size 是 number
@@ -463,21 +463,26 @@ type MyAwaited<T> = T extends Promise<infer U>
 ```jsonc
 {
   "compilerOptions": {
-    "target": "ES2022",                    // 现代浏览器/Node 20+
-    "module": "NodeNext",                  // 或 "ESNext" + bundler
-    "moduleResolution": "NodeNext",
+    "target": "ES2022",                    // 现代浏览器 / Node 20+
+    "module": "ESNext",                    // 打包器前端常用 ESNext + bundler；Node 原生 ESM 改为 NodeNext
+    "moduleResolution": "bundler",         // TS 5.0+（适配 Vite / Webpack / esbuild）
+    "noEmit": true,                        // 交由打包器产出产物，tsc 只做类型检查
     "strict": true,                        // ★ 必开
-    "noUncheckedIndexedAccess": true,      // ★ 强烈建议：数组下标自动加 undefined
-    "exactOptionalPropertyTypes": true,    // 区分 ?:undefined 和 ?
-    "noImplicitOverride": true,            // 重写必须 override
-    "verbatimModuleSyntax": true,          // import type 强制
-    "isolatedModules": true,               // 兼容 Babel/SWC
-    "esModuleInterop": true,
-    "skipLibCheck": true,                  // 跳过库的类型检查（加速）
-    "allowImportingTsExtensions": true,    // 5.0+: 可 import './x.ts'
+    "noUncheckedIndexedAccess": true,      // TS 4.1+：数组/索引签名访问自动附加 undefined
+    "exactOptionalPropertyTypes": true,    // TS 4.4+：区分属性缺失与显式 undefined
+    "noImplicitOverride": true,            // TS 4.3+：覆写父类方法必须标注 override
+    "verbatimModuleSyntax": true,          // TS 5.0+：强制使用 import type，不再隐式擦除值导入
+    "isolatedModules": true,               // 兼容 Babel / SWC / esbuild 单文件转译
+    "skipLibCheck": true,                  // 跳过第三方 .d.ts 检查（加速编译）
+    "allowImportingTsExtensions": true     // TS 5.0+：允许 import './x.ts'（要求 noEmit 或 emitDeclarationOnly）
   }
 }
 ```
+
+> **版本与 emit / bundler 约束**：
+> - `allowImportingTsExtensions`（TS 5.0+）要求同时开启 `noEmit: true` 或 `emitDeclarationOnly: true`；若需要 `tsc` 直接输出 JS（例如 Node.js 后端库使用 `"module": "NodeNext"` + `"moduleResolution": "NodeNext"`），则不能直接开启它，或者在 **TS 5.7+** 改用 `"rewriteRelativeImportExtensions": true` 自动重写输出后缀。
+> - `moduleResolution: "bundler"`（TS 5.0+）仅适用于由 Vite/Webpack/esbuild 等打包器接管解析的项目，且不能与 `module: "CommonJS"` 混用；直接用 `tsc` 编译给 Node.js 运行时，应使用 `module: "NodeNext"` + `moduleResolution: "NodeNext"`。
+> - `verbatimModuleSyntax`（TS 5.0+）会取代旧的 `importsNotUsedAsValues` / `preserveValueImports`，要求纯类型导入一律写 `import type`。
 
 ::: warning ⚠️ `strict` 实际包含 7 个子选项
 

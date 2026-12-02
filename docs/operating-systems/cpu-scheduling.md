@@ -137,7 +137,7 @@ K8s / cgroup v2 用 PSI 做更精准的资源压力感知和驱逐决策，比 l
 
 $$N_{threads} = N_{cpu} \times U_{cpu} \times \left(1 + \frac{W}{C}\right)$$
 
-其中 $W/C$ = 等待时间 / 计算时间。纯 CPU 型 $W=0$ → 线程数≈核数；I/O 型等待远大于计算 → 线程数可以是核数的几十倍（这也是 [虚拟线程](./process-and-thread#内核线程-用户态线程-虚拟线程-协程) 在 I/O 密集场景碾压传统线程池的原因）。
+其中 $W/C$ = 等待时间 / 计算时间。纯 CPU 型 $W=0$ → 线程数≈核数；I/O 型等待远大于计算时线程数可显著大于核数（但实际取值仍受下游连接池上限、线程栈内存与压测尾延迟约束；这也是 [虚拟线程](./process-and-thread#内核线程-用户态线程-虚拟线程-协程) 在高并发 I/O 场景相对传统线程池的优势所在）。
 
 好的调度策略会**优先调度 I/O 密集型进程**，让它尽快发起 I/O 后去等待，同时让 CPU 密集型进程在后台占满 CPU——这正是下面 MLFQ 多级反馈队列的设计动机。
 
@@ -233,9 +233,9 @@ $$N_{threads} = N_{cpu} \times U_{cpu} \times \left(1 + \frac{W}{C}\right)$$
 
 ---
 
-### 5. Linux CFS（完全公平调度器）
+### 5. Linux CFS（经典完全公平调度器，Linux 2.6.23 – 6.5）
 
-Linux 内核（2.6.23+）的默认调度器，用于普通（`SCHED_NORMAL`/`SCHED_BATCH`）进程。
+Linux 2.6.23 到 6.5 默认使用 **CFS（Completely Fair Scheduler）** 调度普通进程（`SCHED_NORMAL`/`SCHED_BATCH`）。**注意：从 Linux 6.6 起默认调度器已演进为 EEVDF（见第 9 节），“总是选最小 `vruntime`”仅适用于经典 CFS，而非 EEVDF。**
 
 **核心思想**：不分配固定时间片，而是让每个进程获得**等比例的 CPU 时间**——即"完全公平"。
 
@@ -250,7 +250,7 @@ $$\text{vruntime} += \Delta t \times \frac{\text{NICE\_0\_LOAD}}{\text{weight}}$
 
 **红黑树（Red-Black Tree）组织就绪队列**
 
-CFS 用红黑树按 `vruntime` 排序所有可运行进程，**最左节点就是 vruntime 最小的进程**，即下一个应该运行的进程。选择复杂度为 $O(\log n)$，插入/删除同为 $O(\log n)$。
+经典 CFS 用红黑树按 `vruntime` 排序所有可运行进程，**最左节点就是 `vruntime` 最小的进程**，即下一个应该运行的进程。选择复杂度为 $O(1)$（缓存最左节点指针），插入/删除为 $O(\log n)$。
 
 **nice 值与权重映射**
 
@@ -258,7 +258,7 @@ nice 值范围 -20（最高优先级）到 +19（最低优先级）。内核维�
 
 **为什么叫"完全公平"？**
 
-理想情况下，n 个权重相同的进程各获得 $\frac{1}{n}$ 的 CPU 时间。CFS 通过不断调度 vruntime 最小的进程，使所有进程的 vruntime 趋于相等，在宏观上实现了按权重比例的公平分配。
+理想情况下，n 个权重相同的进程各获得 $\frac{1}{n}$ 的 CPU 时间。经典 CFS 通过不断调度 `vruntime` 最小的进程，使所有进程的 `vruntime` 趋于相等，在宏观上实现了按权重比例的公平分配；而在 Linux 6.6+ 的 **EEVDF** 中，则进一步结合 **eligible（资格判定）+ 最早 virtual deadline** 来同时兼顾公平与延迟敏感度。
 
 ---
 
@@ -365,9 +365,11 @@ resources:
 ```
 
 ```
-requests.cpu=500m  →  cpu.weight = 51 (v2)  ← 影响 CPU 紧张时调度优先级
+requests.cpu=500m  →  v1 cpu.shares = 512  →  v2 cpu.weight（由容器运行时/OCI 映射公式换算，非固定常数）
 limits.cpu=2       →  cpu.max = "200000 100000"  ← 硬上限
 ```
+
+> **版本与运行时差异说明**：Kubernetes 先把 `requests.cpu` 换算为 cgroup v1 语义下的 `cpu.shares`（每 1 核对应 1024 shares，最小 2）；在 cgroup v2 下，由容器运行时（如 `runc`、`crun` 及对应版本的 kubelet）把 `cpu.shares`（范围 `2~262144`）映射为 `cpu.weight`（范围 `1~10000`）。具体映射公式（如旧版二次公式与新版线性映射）随运行时与 K8s 版本演进，**并非某个固定常数**，排障时应直接读取容器 cgroup 目录下的 `cpu.weight` 实际值。
 
 ::: warning ⚠️ CPU Throttling 陷阱
 
@@ -376,22 +378,22 @@ limits.cpu=2       →  cpu.max = "200000 100000"  ← 硬上限
 **生产实践**：
 - ① 不要给延迟敏感服务设 CPU limits（只设 requests）
 - ② 或用 **Burstable QoS**：`requests < limits`，但理解会被 throttle
-- ③ 监控 `container_cpu_cfs_throttled_seconds_total`，超过 5% 立即扩容
+- ③ 监控 `container_cpu_cfs_throttled_seconds_total`，持续偏高时结合业务尾延迟评估扩容或调整 limits
 
 :::
 
 ### 9. EEVDF：CFS 的继承者（Linux 6.6+）
 
-**EEVDF（Earliest Eligible Virtual Deadline First）** 是 Linux 6.6（2023.10）引入的**新默认调度器**，正在逐步替代 CFS。能讲到 EEVDF 是了解前沿动态的强信号。
+**EEVDF（Earliest Eligible Virtual Deadline First）** 是 Linux 6.6（2023.10）引入的**新默认调度器**，替代经典 CFS 负责普通任务调度。
 
-| 维度 | CFS | **EEVDF** |
+| 维度 | 经典 CFS（≤ 6.5） | **EEVDF（6.6+ 默认）** |
 |------|-----|---------|
-| **核心思想** | 最小 vruntime 优先 | **最早 virtual deadline 优先** |
-| **延迟优化** | 弱 | **强**（每任务可配 latency-nice 期望延迟）|
-| **公平性** | 长期公平 | **保持公平 + 短期可定制延迟** |
-| **状态** | Linux ≤ 6.5 默认 | **6.6+ 默认** |
+| **核心选择规则** | 始终选择最小 `vruntime` 的任务 | **两步选择**：① 先筛选 **eligible**（有资格，即 `lag >= 0`，未超额透支 CPU 份额）的任务；② 在 eligible 集合中选择**最早 virtual deadline**（$v_d = v_e + \text{slice} / \text{weight}$）的任务 |
+| **延迟优化** | 依赖启发式参数，短任务易受长片影响 | **结构化延迟控制**：请求更短 `slice` 的交互任务拥有更早的 virtual deadline |
+| **公平性** | 长期按权重公平 | 同样按权重公平，同时兼顾短期响应延迟 |
+| **状态** | Linux ≤ 6.5 默认 | **Linux 6.6+ 默认** |
 
-**EEVDF 的关键优势**：交互式任务可以声明"我希望 5ms 内被调度"，调度器尽量满足；批处理任务声明"我不在乎延迟"，给它更长的运行片提升吞吐。
+**EEVDF 的关键机制**：只挑最早 deadline 会让刚跑完的任务插队，只挑最小 `vruntime` 又无法区分延迟敏感任务与批处理任务；EEVDF 通过 **eligible 筛选（防透支）+ 最早 virtual deadline（优先短 slice/低延迟需求）** 在公平与响应时间之间取得平衡。
 
 ## 面试常问 & 怎么答
 
@@ -399,9 +401,9 @@ limits.cpu=2       →  cpu.max = "200000 100000"  ← 硬上限
 
 先列举算法名称，再抓核心特点：FCFS 简单但有护航效应；SJF 理论最优但无法预知运行时间且有饥饿；RR 响应均匀但时间片选择敏感；优先级调度灵活但有优先级反转风险；MLFQ 综合最优，现代 OS 的基础。面试时重点展开 MLFQ 的设计思路（多队列 + 反馈降级 + 定期提升）和 RR 的时间片权衡，体现系统性思维。
 
-**Q2：Linux 用的是什么调度算法？CFS 是怎么工作的？**
+**Q2：Linux 用的是什么调度算法？CFS 和 EEVDF 有什么区别？**
 
-回答分三层：① 背景——Linux 2.6.23 引入 CFS 替代旧的 O(1) 调度器；② 核心机制——vruntime 记录加权虚拟时间，红黑树排序就绪队列，始终调度 vruntime 最小的进程；③ 公平性——nice 值通过 `prio_to_weight` 表映射权重，权重影响 vruntime 增长速率，从而按比例分配 CPU。能画出红黑树示意图或写出 vruntime 公式会加分。
+回答分三层：① 演进——Linux 2.6.23–6.5 使用经典 CFS，**Linux 6.6+ 默认切换为 EEVDF**；② 经典 CFS 机制——用 `vruntime` 记录加权虚拟时间，红黑树按 `vruntime` 排序，每次选最小 `vruntime` 进程运行，nice 值映射到权重控制 `vruntime` 增速；③ EEVDF 改进——不再无脑选最小 `vruntime`，而是**先筛选出 eligible（未透支份额）的任务，再从中选择最早 virtual deadline 的任务**，让请求短时间片的延迟敏感任务在保持公平的前提下更快获得 CPU。
 
 **Q3：什么是优先级反转？怎么解决？**
 
@@ -413,7 +415,7 @@ limits.cpu=2       →  cpu.max = "200000 100000"  ← 硬上限
 
 **Q5：线程池大小怎么定？**
 
-看工作负载类型。CPU 密集型 → 线程数≈核数+1（再多只会增加上下文切换）；I/O 密集型 → 按 Goetz 公式 `核数 ×(1 + 等待/计算)`，等待远大于计算时可以是核数的几十倍。本质是让 CPU 在某些线程等 I/O 时还有别的线程可跑。JDK 21+ 的虚拟线程把这个公式推到极致——I/O 密集场景直接每请求一线程、百万并发。
+看工作负载类型与系统瓶颈。CPU 密集型 → 线程数通常接近核数（或核数 + 1，过多只会增加上下文切换）；I/O 密集型 → 可按 Goetz 公式 `核数 × U × (1 + 等待/计算)` 做初始估算，但必须结合下游连接池容量、内存占用和压测尾延迟调优，不能脱离瓶颈盲目放大。在 JDK 21+ 中，I/O 密集型服务可改用虚拟线程来消除大线程池的栈内存和内核切换开销。
 
 ## 看到什么就先想到这类
 

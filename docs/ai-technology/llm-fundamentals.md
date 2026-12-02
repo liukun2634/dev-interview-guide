@@ -526,105 +526,58 @@ KV Cache、量化（Quantization）、推测解码（Speculative Decoding）等�
 
 <div class="dig-questions">
   <div class="dig-questions__header">
-    <span>📝 面试真题</span>
-    <span style="font-size: 12px; opacity: 0.8;">4 道高频</span>
+    <span>📝 条件变化追问与自测</span>
+    <span style="font-size: 12px; opacity: 0.8;">5 道深度追问</span>
   </div>
   <div class="dig-questions__item">
-    <span>1. 请解释 Transformer 的自注意力机制及其计算过程</span>
+    <span>1. 从预训练切到带 KV Cache 的 Decode，因果掩码与注意力计算发生了什么变化？</span>
     <span class="dig-tag dig-tag--medium" style="margin: 0;">中等</span>
   </div>
   <div class="dig-questions__item">
-    <span>2. Temperature、Top-K、Top-P 三种采样策略有何区别？如何选择？</span>
-    <span class="dig-tag dig-tag--easy" style="margin: 0;">简单</span>
+    <span>2. 把 MHA 换成 GQA 或 MLA 时，KV Cache 显存与性能瓶颈如何变化？公式何时失效？</span>
+    <span class="dig-tag dig-tag--hard" style="margin: 0;">困难</span>
   </div>
   <div class="dig-questions__item">
-    <span>3. RoPE 和 ALiBi 在处理位置信息上有什么区别？各自的优缺点？</span>
+    <span>3. 调大 RoPE 基数把上下文扩到 128K 后，为什么仍可能“装得下但答不对”？</span>
     <span class="dig-tag dig-tag--medium" style="margin: 0;">中等</span>
   </div>
   <div class="dig-questions__item">
-    <span>4. LLM 幻觉的主要原因有哪些？如何缓解？</span>
+    <span>4. 把 Temperature 设为 0 后，为什么同一 Prompt 在生产 API 上仍可能输出不同结果？</span>
     <span class="dig-tag dig-tag--medium" style="margin: 0;">中等</span>
+  </div>
+  <div class="dig-questions__item">
+    <span>5. 已经接入 RAG 并调低 Temperature，为什么模型还是会产生忠实性幻觉？</span>
+    <span class="dig-tag dig-tag--hard" style="margin: 0;">困难</span>
   </div>
 </div>
 
-## 面试真题详解
+## 条件变化追问要点 {#面试真题详解}
 
-### Q1：请解释 Transformer 的自注意力机制及其计算过程
+### 追问 1：从预训练到带 KV Cache 的 Decode，掩码与计算有什么变化？
 
-**要点**：
+- **预训练 / Prefill**：整段序列并行前向传播，必须叠加严格上三角因果掩码 $M$（$j > i$ 为 $-\infty$）防止位置 $i$ 偷看未来 Token，并对 batch 内的 padding 位置屏蔽。
+- **Decode（单步生成）**：每步只为最新位置 $t$ 计算 $q_t, k_t, v_t$，将 $k_t, v_t$ 追加到历史缓存后，只需让 $q_t$ 与 $1 \dots t$ 的所有键做点积（此时天然不含未来位置，但仍需保留 padding 掩码）；若采用滑动窗口注意力（如窗口 $w$），历史缓存可截断在最近 $w$ 个位置内。
 
-自注意力按内容聚合允许访问的位置。双向编码器和因果解码器使用不同掩码，自回归训练也不能访问未来答案。
+### 追问 2：从 MHA 切到 GQA / MLA，显存估算公式何时不再适用？
 
-**计算过程**：
+- 标准公式 $B_{\mathrm{KV}} = 2 \times L \times T \times H_{KV} \times d_{head} \times b$ 假设各层结构一致且直接缓存未压缩的 K/V 向量。
+- 换成 **GQA** 时，带入的是 KV 头数 $H_{KV}$ 而非 Q 头数；若误代 Q 头数会按分组倍数高估显存。
+- 换成 **MLA**、KV 量化、跨层共享缓存或混合线性注意力（如部分层为固定大小递推状态）时，单序列显存不再套用这条简单线性公式，需按潜变量维度、解压开销、局部窗口和分页碎片重新核算（见 [LLM 推理优化](./inference-optimization)）。
 
-1. 将输入向量 $x$ 通过三个权重矩阵 $W_Q$、$W_K$、$W_V$ 分别映射为 Query、Key、Value 向量
-2. 计算 Query 和所有 Key 的点积作为注意力得分：$\text{score} = QK^T$
-3. 除以 $\sqrt{d_k}$，避免点积过大使 softmax 饱和
-4. 加入因果/填充掩码，再沿 Key 位置用 softmax 归一化
-5. 用注意力权重对 Value 进行加权求和，得到输出
+### 追问 3：调大 RoPE 基数做长度外推后，如何区分“找得到”和“想得对”？
 
-**多头注意力**在此基础上，将 Q、K、V 分成 $h$ 个头，分别计算后拼接，使模型能从不同子空间捕获不同类型的关系。
+- 修改 RoPE 基数（NTK-aware Scaling / YaRN）只能缓解位置编码分布偏移，**不保证**模型未经长上下文继续训练就能准确综合远距信息。
+- 验收长上下文不能只跑单针 Needle-in-a-Haystack：应增加**多针检索、跨段矛盾比对与干扰项测试**，并同步观察短文本任务是否发生能力回退，以及长 Prefill 带来的 TTFT 和 KV Cache 成本是否仍在 SLA 内。
 
-**为什么要缩放？** 当 $d_k$ 较大时，$QK^T$ 的值可能非常大，导致 softmax 的梯度趋近于零，缩放因子确保梯度稳定。
+### 追问 4：设置 `temperature=0` 为何仍不保证跨次调用完全一致？
 
----
+- 算法上 `temperature=0` 对应贪心取最大 logit，但生产推理存在浮点并行归约顺序差异、动态批处理（Continuous Batching）带来的数值微小扰动、MoE 路由边界抖动、同分 tie-breaking 以及服务端模型快照升级。
+- 工程上应根据任务选策略：抽取与固定格式优先用 **Structured Outputs + 业务校验**；代码/数学推理先参考目标模型卡建议（部分推理模型并不支持或并不推荐 0 温度），再以任务通过率验证。
 
-### Q2：Temperature、Top-K、Top-P 三种采样策略有何区别？如何选择？
+### 追问 5：用了 RAG 且调低温度，为什么仍有忠实性幻觉？
 
-**要点**：
-
-| 策略 | 作用 | 效果 |
-|------|------|------|
-| **Temperature** | 缩放 logits 分布的平坦程度 | 低温确定性高、高温多样性大 |
-| **Top-K** | 仅从概率前 K 个 Token 中采样 | 截断尾部低概率 Token |
-| **Top-P** | 从累积概率达到阈值 P 的最小集合中采样 | 自适应候选集大小 |
-
-**选择建议**：
-
-- **固定格式与抽取**：先考虑结构化输出和业务校验；在型号允许时评估低温设置
-- **代码与数学**：先遵循模型卡的推荐配置，再在真实任务上比较；低温不保证正确，某些推理模型推荐非零温度
-- **创意与候选搜索**：适当增加多样性，同时配合评分、去重和预算限制
-
-Top-K 和 Top-P 通常与 Temperature 组合使用。Top-P 相比 Top-K 更灵活，因为它会根据分布形状自动调整候选 Token 数量——在模型非常确定时只保留少量候选，在不确定时保留更多候选。
-
----
-
-### Q3：RoPE 和 ALiBi 在处理位置信息上有什么区别？各自的优缺点？
-
-**要点**：
-
-**RoPE（Rotary Position Embedding）**：
-- 通过旋转矩阵将位置信息编码到 Q/K 向量中
-- 注意力得分自然反映相对距离
-- 优点：理论优雅、广泛验证、可结合调整基数或插值做长度扩展（NTK-aware Scaling、YaRN）
-- 缺点：原始 RoPE 不能保证超出训练长度后无损，仍需长上下文数据和任务评估
-
-**ALiBi（Attention with Linear Biases）**：
-- 不修改 Embedding，直接在注意力分数上减去与距离成正比的线性偏置
-- 优点：实现简单、无需训练参数，在论文设定中有较好的长度外推
-- 缺点：线性衰减假设可能丢失某些长距离模式
-
-**选择建议**：RoPE 已成为主流方案（LLaMA、Qwen 等均采用），生态工具支持更广；ALiBi 在实现简洁、希望训练短测长的场景仍有价值，但两者超出训练长度都应评估，不能称为“零成本无损外推”。
-
----
-
-### Q4：LLM 幻觉的主要原因有哪些？如何缓解？
-
-**要点**：
-
-**主要原因**：
-1. **训练数据噪声**：语料中包含的错误和矛盾信息被模型学习
-2. **曝光偏差**：训练时使用真实 Token，推理时使用自身生成的 Token，误差逐步放大
-3. **不确定性未校准**：表达出的自信不一定对应实际正确率
-4. **目标与证据不一致**：高概率文本不一定有事实依据，贪心解码也会产生幻觉
-
-**缓解策略**：
-- **RAG 与 Grounding**：获取可信资料，逐条检查证据与结论，不只检查有没有引用
-- **Self-Consistency**：用于答案可比较的任务，注意候选间的相关错误
-- **验证与拒答**：用工具、测试或人工复核关键事实，无充分证据时拒答或转人工
-- **校准与评估**：用独立数据验证置信度及拒答阈值，同时看错误率与回答覆盖率
-
-**面试加分点**：不承诺通过 RAG、低温或自检消除幻觉；根据场景风险建立证据核查、拒答、人工接管和持续评估。
+- 低温只是让采样偏向模型当前概率最高的 Token，如果模型受预训练频率捷径驱动或上下文里存在冲突/噪声片段，它仍会“非常稳定地”编造结论。
+- 排查时必须拆分失败层：先固定人工核验过的正确证据再测生成，区分**检索漏召回/错召回**与**证据在场但生成违背原文**；高风险场景需要强制引用核验、独立校验器与明确拒答策略（详见 [RAG 失败定位](./rag#rag-failure-isolation) 与 [AI 评估](./ai-evaluation)）。
 
 ---
 

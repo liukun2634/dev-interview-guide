@@ -154,10 +154,10 @@ Map<Integer, Integer> lruCache = new LinkedHashMap<>(16, 0.75f, true) {
 
 #### JDK 7：Segment 分段锁
 
-将整个哈希表划分为 **16 个 Segment**，每个 Segment 继承 `ReentrantLock`，内部是一个小的 `HashEntry[]`。put 时只锁定对应 Segment，理论上最多支持 16 个线程并发写。
+将整个哈希表按 `concurrencyLevel` 划分为多个 Segment（**默认为 16**，可在构造时指定，内部会向上取整为 2 的幂；一旦创建后 Segment 数组长度不再扩容）。每个 Segment 继承 `ReentrantLock`，内部是一个小的 `HashEntry[]`。put 时只锁定对应 Segment，理论上最多支持与 Segment 数量相等的线程并发写。
 
 ```
-ConcurrentHashMap (JDK 7)
+ConcurrentHashMap (JDK 7, 默认 concurrencyLevel = 16)
 ┌──────────────────────────────┐
 │  Segment[0]  (ReentrantLock) │ → HashEntry[] → ...
 │  Segment[1]  (ReentrantLock) │ → HashEntry[] → ...
@@ -206,15 +206,20 @@ JDK 8 的 `size()` 基于 **baseCount + CounterCell[]** 两部分之和：
 
 #### fail-fast（快速失败）
 
-ArrayList、HashMap 等非并发集合的迭代器在创建时记录集合的 `modCount`（结构修改次数）。每次调用 `next()` 时校验当前 `modCount` 是否与预期一致，不一致则立即抛出 `ConcurrentModificationException`。
+ArrayList、HashMap 等非并发集合的迭代器在创建时记录集合的 `modCount`（结构修改次数）。调用 `next()`（或 `Iterator.remove()`）时校验当前 `modCount` 是否与预期一致，不一致则抛出 `ConcurrentModificationException`。
+
+**注意：fail-fast 只是“尽力检测（best-effort）”机制，不能当作并发正确性的保证**。一个经典反例是在 `ArrayList` 遍历中直接删除**倒数第二个元素**：删除后 `size` 减 1，恰好与迭代器的 `cursor` 相等，下一次循环 `hasNext()` 直接返回 `false` 结束遍历，根本不会进入 `next()` 检查 `modCount`，从而**静默漏掉最后一个元素且不抛异常**。
 
 ```java
 List<String> list = new ArrayList<>(List.of("a", "b", "c"));
 for (String s : list) {
-    if (s.equals("b")) {
-        list.remove(s); // 抛出 ConcurrentModificationException！
+    if (s.equals("a")) {
+        list.remove(s); // 下次调用 next() 时抛出 ConcurrentModificationException
     }
 }
+
+// 经典陷阱：删除倒数第二个元素 "b" 时，size 变为 2 且 cursor == 2，
+// hasNext() 返回 false 直接退出循环，可能根本不会抛出异常，却漏遍历了 "c"！
 ```
 
 **正确做法：使用迭代器的 remove 方法**
@@ -261,15 +266,15 @@ ArrayList 底层是动态数组，随机访问 O(1)，但中间插入/删除需�
 
 **Q2：ConcurrentHashMap JDK 7 和 JDK 8 的实现有什么区别？**
 
-JDK 7 使用 **Segment 分段锁**，将表分为 16 个 Segment，每个 Segment 是一个 ReentrantLock，并发度固定为 16。
+JDK 7 使用 **Segment 分段锁**，按 `concurrencyLevel`（**默认 16，可在构造时自定义**，向上取整为 2 的幂，初始化后不再扩容）将表分为多个 Segment，每个 Segment 是一个 ReentrantLock，最大写并发度由构造时的 Segment 数量决定。
 
-JDK 8 完全重构：废弃 Segment，底层改为**数组 + 链表 + 红黑树**（与 HashMap 对齐），锁粒度降到**单个桶的首节点**（synchronized），并发度取决于桶数量（最高可达数组容量）。写入空桶时使用 **CAS 无锁操作**，进一步降低竞争。计数也从单一变量改为 **baseCount + CounterCell[]** 的分散计数方式，提升高并发下的计数性能。
+JDK 8 完全重构：废弃 Segment，底层改为**数组 + 链表 + 红黑树**（与 HashMap 对齐），锁粒度降到**单个桶的首节点**（synchronized），并发度随桶数组扩容而动态增长。写入空桶时使用 **CAS 无锁操作**，进一步降低竞争。计数也从单一变量改为 **baseCount + CounterCell[]** 的分散计数方式，提升高并发下的计数性能。
 
 ---
 
 **Q3：什么是 fail-fast？遍历时删除元素怎么办？**
 
-fail-fast 是非并发集合迭代器的一种保护机制：迭代器记录集合创建时的 `modCount`，每次 `next()` 时检查，若集合在迭代期间被结构性修改（非通过迭代器自身），立即抛出 `ConcurrentModificationException`，以避免读到不一致的数据。
+fail-fast 是非并发集合迭代器的**尽力检测（best-effort）**机制：迭代器记录创建时的 `modCount`，在 `next()` 等方法中检查是否被外部结构性修改，发现不一致即抛 `ConcurrentModificationException`。但不能依赖它作为强保证（如 `ArrayList` 删除倒数第二个元素时可能因 `cursor == size` 直接结束而不抛异常）。
 
 遍历时删除有三种安全做法：
 1. 使用 `Iterator.remove()`（会同步 modCount）
@@ -385,10 +390,7 @@ if (tab == null || (n = tab.length) < MIN_TREEIFY_CAPACITY) // 64
 
 ---
 
-#### 为什么 ArrayList 是 1.5× 扩容，Vector 是 2×？—— 50 年的老问题
-
-::: tip 💡 高频追问："你知道 ArrayList 扩容多少倍？为什么不是 2 倍？"
-:::
+#### 为什么 ArrayList 是 1.5× 扩容，Vector 是 2×？
 
 ```java
 // ArrayList
@@ -398,39 +400,19 @@ int newCapacity = oldCapacity + (oldCapacity >> 1);   // 1.5×
 int newCapacity = oldCapacity + ((capacityIncrement > 0) ? capacityIncrement : oldCapacity);  // 2×（默认）
 ```
 
-**两个不同设计哲学**：
+扩容因子本质上是**空间利用率**与**扩容拷贝次数**之间的工程权衡（任何常数倍扩容的尾部追加均摊时间复杂度都是 $O(1)$，但常数因子与空间浪费比例不同）：
 
 | 维度 | **ArrayList（1.5×）** | **Vector（2×）** |
 |------|---------------------|------------------|
-| **内存利用率** | ✅ 更高——平均浪费 ~25% | ❌ 平均浪费 ~50% |
-| **扩容次数** | 略多 | 更少 |
-| **内存复用** | ✅ **黄金原因**——3 次扩容后释放的旧空间正好够新扩容用，**GC 友好** | 旧空间永远不够，碎片化 |
-| **历史背景** | JDK 1.2 后期 + 现代经验 | JDK 1.0 元老（1995），保守激进策略 |
-| **典型应用** | 现代业务首选 | **已废弃**（除了维护老代码） |
+| **空间浪费上界** | 扩容刚结束时最多空置约 **33%**（平均浪费更低） | 扩容刚结束时最多空置 **50%** |
+| **扩容与数组拷贝次数** | 略多（增长到 $N$ 需 $\log_{1.5} N$ 次） | 更少（增长到 $N$ 需 $\log_2 N$ 次） |
+| **历史与定位** | 现代单线程默认列表，偏重降低大数组扩容的内存峰值与浪费 | JDK 1.0 遗留同步类，默认翻倍且允许自定义线性增量 `capacityIncrement`，现代代码已不推荐使用 |
 
-**1.5× 的"内存复用"魔法**：
-
-```
-假设初始 10 → 扩容后 15 → 22 → 33 → 49 → 73 → 109
-释放 10 → 15 → 22 → 33 → 49（依次回收）
-新扩容需要 49（第 4 次）→ 此时已释放的旧空间总和 = 10+15+22+33 = 80 ≥ 49 ✅
-→ 可以**复用**GC 之前回收的空间，**不需要扩展堆**
-```
-
-**而 2× 的悲剧**：
-```
-10 → 20 → 40 → 80 → 160
-新扩容需要 160 → 旧空间总和 = 10+20+40+80 = 150 < 160 ❌
-→ 永远只能**向堆扩展**，无法复用旧空间，**碎片化严重**
-```
-
-**斐波那契黄金比例**：1.5 接近 √2 (1.414)，是"复用内存的最经济点"——**`Go slice 也是 1.25-2× 自适应`、`Python list 是 1.125×`、`Rust Vec 是 2×`**（取舍不同）。
+> **常见误区澄清**：网传“1.5 倍符合黄金比例、几次释放的旧数组总和能合并复用，而 2 倍永远无法复用旧内存”的说法在 Java 中并不成立——该讨论原本针对 C/C++ 某些连续堆分配器假设，且即便在 C++ 中也很少把历史不连续块合并给单次大分配；而 JVM 使用的是分代/整理式 GC（如 G1/ZGC），数组回收与分配由堆区域和压缩整理决定，并非简单拼接前几次释放的数组。不同语言选择不同增长因子（如 Java `ArrayList` 1.5×、Rust `Vec` 2×、Python `list` ~1.125×、Go `slice` 在小切片 2× / 大切片向 1.25× 过渡），核心都是**内存开销 vs 拷贝频率**的取舍。
 
 #### 标准答题模板
 
-> **"ArrayList 1.5×、Vector 2×。Vector 是 JDK 1.0 元老类、设计保守激进；ArrayList 是后来吸取经验改成 1.5×。1.5× 的精妙之处是：**几次扩容后释放的旧空间总和正好够新扩容用，GC 友好且能复用堆内存**。2× 永远复用不上旧空间，堆碎片化严重。**
->
-> **现代 Java：Vector 已废弃，多线程用 `CopyOnWriteArrayList` 或 `Collections.synchronizedList()`。"**
+> **"ArrayList 默认按 1.5 倍扩容（`old + (old >> 1)`），Vector 默认 2 倍扩容。两者尾部插入均摊复杂度都是 O(1)，差异在于内存利用率与扩容拷贝次数的权衡：1.5 倍减少了扩容瞬间的空间浪费和内存峰值，代价是扩容次数略多；2 倍拷贝更少但空置率最高可达 50%。如果提前知道数据量，最好直接传入初始容量 `new ArrayList<>(expectedSize)` 避免多次扩容。现代并发场景不用 Vector，而是用 `CopyOnWriteArrayList` 或外部同步控制。"**
 
 ---
 

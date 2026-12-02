@@ -59,10 +59,10 @@ HTTP/3（2022 RFC 9114）over QUIC over UDP
 | **传输层** | TCP | TCP | **UDP（QUIC）** |
 | **加密** | 可选 | 实际强制 TLS | **强制 TLS 1.3，内置 QUIC** |
 | **多路复用** | ❌ | ✅ | ✅ |
-| **TCP 层队头阻塞** | 有 | **有** | **❌ 彻底解决** |
+| **TCP 层队头阻塞** | 有 | **有** | **消除 TCP 字节流级 HOL（仍有同包复用/共享拥塞/QPACK 动态表依赖等边界）** |
 | **首字节延迟** | 1-2 RTT + TLS | 1-2 RTT + TLS | **0-1 RTT** |
-| **连接迁移** | ❌（IP/端口变 = 断连）| ❌ | **✅ Connection ID** |
-| **头部压缩** | ❌ | HPACK | **QPACK**（无队头阻塞）|
+| **连接迁移** | ❌（IP/端口变 = 断连）| ❌ | **✅ Connection ID（可变长 + 迁移轮换）** |
+| **头部压缩** | ❌ | HPACK | **QPACK**（显著降低跨流解码阻塞）|
 | **服务器推送** | ❌ | ✅（已废弃）| ✅ |
 
 ---
@@ -99,11 +99,11 @@ TCP: Linux 内核栈实现
 QUIC: 用户态库实现
   ✅ 应用可独立升级 QUIC 协议版本
   ✅ Google quiche / msquic / quinn / aioquic 多种实现
-  ❌ CPU 开销高（chromium 测试 vs TCP +30-50% CPU）
-  → 2024+ 硬件卸载和内核 GRO/UDP 加速 缓解
+  ❌ 相比内核高度优化的 TCP，用户态收发与加解密通常带来更高的 CPU 开销
+  → 可通过 UDP GSO/GRO、硬件卸载等内核/网卡特性缓解
 ```
 
-#### 2. Stream（流）真正独立
+#### 2. Stream（流）独立交付与跨流边界
 
 **TCP 字节流** vs **QUIC 多 Stream**：
 
@@ -117,8 +117,10 @@ QUIC（多个独立 Stream）:
    Stream B ┌── byte 1 2 3 4 ──────┐ ← 直接交付！
    Stream C ┌── byte 1 2 3 4 ──────┐ ← 不受 A 影响
 
-   → A 丢包不影响 B、C 的交付
+   → 位于不同 QUIC 包中的流，A 丢包不阻塞 B、C 的应用层交付
 ```
+
+> **注意边界（并非“绝对零跨流影响”）**：QUIC 消除了 TCP 单字节流排序造成的传输层 HOL，但以下两类跨流耦合依然存在：① 当**同一个 QUIC UDP 数据包同时携带多个 Stream 的帧**时，该包丢失仍会同时影响包内所有 Stream；② 同一 QUIC 连接上的所有 Stream **共享同一套拥塞控制与连接级流控窗口**，丢包引发的降窗/限速会影响整条连接的发送速率。
 
 #### 3. 0-RTT 连接建立
 
@@ -136,18 +138,18 @@ QUIC（多个独立 Stream）:
 
 ::: warning ⚠️ 0-RTT 重放攻击
 
-> **重放攻击**：攻击者抓 0-RTT 包后重发 → 重复执行（如重复转账）。
+> **重放攻击**：攻击者抓 0-RTT 包后重发 → 重复执行（如重复下单/转账）。
 >
-> **防御**：
-> ① **0-RTT 仅用于幂等接口**（GET / HEAD / 查询）— RFC 8446 明确要求
-> ② **服务器拒绝 0-RTT 中的写请求**（POST/PUT/DELETE）→ 返 425 Too Early 让客户重试 1-RTT
-> ③ **Anti-replay 窗口**：服务器维护 hash 记录拒绝重复
+> **防御与边界**：
+> ① **核心标准是请求语义“可安全重放”**，而非机械限定 GET——即便幂等操作（如覆盖写）被延迟重放，也可能覆盖后续更新，只读请求被重放也可能造成统计偏差或放大服务端开销；
+> ② **服务器拒绝不适合 0-RTT 的请求** → 返回 `425 Too Early` 让客户端回退 1-RTT 重试；
+> ③ **Anti-replay 机制**：服务端结合时间窗口与去重过滤器/单次票据限制重放。
 
 ```nginx
 # nginx 配置
 ssl_early_data on;
 proxy_set_header Early-Data $ssl_early_data;
-# 后端见 Early-Data: 1 且非幂等方法 → 返 425
+# 后端见 Early-Data: 1 且请求不可安全重放 → 返 425
 ```
 
 :::
@@ -156,24 +158,24 @@ proxy_set_header Early-Data $ssl_early_data;
 
 #### 4. 连接迁移（Connection Migration）
 
-**为什么 TCP 做不到**：TCP 连接身份 = `<srcIP, srcPort, dstIP, dstPort>` 四元组。手机 WiFi → 4G → srcIP 变了 → 连接必断。
+**为什么 TCP 做不到**：TCP 连接身份 = `<srcIP, srcPort, dstIP, dstPort>` 四元组。手机 Wi-Fi → 4G → srcIP 变了 → 连接必断。
 
-**QUIC 怎么做到**：用 **Connection ID（8 字节随机）** 作为身份，IP 变了 Connection ID 不变 → 服务器能识别继续使用。
+**QUIC 怎么做到**：用**可变长度的 Connection ID（RFC 9000 规定为 0–20 字节，而非固定 8 字节）**标识连接；同时为了防止网络观察者通过固定 CID 跨网络追踪同一设备，两端会预先通过 `NEW_CONNECTION_ID` 帧下发多个备用 CID，**路径迁移时通常会轮换使用新的 CID**，并由服务端通过 `PATH_CHALLENGE` / `PATH_RESPONSE` 完成新路径地址验证。
 
 ```text
-0:00  Client@WiFi(192.168.1.5) ──→ QUIC conn_id=ABC ──→ Server
-0:30  地铁上切 4G(10.0.0.7)
-0:31  Client@4G(10.0.0.7)     ──→ QUIC conn_id=ABC ──→ Server
-                                  ✅ 同一连接，零中断
+0:00  Client@WiFi(192.168.1.5) ──→ QUIC CID=cid_1 ──→ Server
+0:30  地铁上切 4G(10.0.0.7)，同时轮换至预协商的备用 CID
+0:31  Client@4G(10.0.0.7)     ──→ QUIC CID=cid_2 + 路径验证 ──→ Server
+                                  ✅ 同一连接不断开，且避免固定 CID 跨网追踪
 ```
 
-**实战价值**：手机 App / 车载 / IoT，连接迁移让用户体验顶峰 30%+。
+**实战价值**：在移动 App、车载与弱网频繁切网场景下，可避免重建连接导致的中断与抖动。
 
 #### 5. 拥塞控制（用户态可插拔）
 
 QUIC 各实现支持多种拥塞控制：
 - **CUBIC**（默认）— 与 TCP CUBIC 相同算法
-- **BBRv2**（Google）— 基于带宽估计，丢包不必降速
+- **BBRv2**（Google）— 基于带宽与最小 RTT 建模，控制 pacing rate 与 inflight
 - **PRR**（Proportional Rate Reduction）
 
 **关键优势**：拥塞控制是**用户态代码**，可热更新——不必等 Linux 内核升级。
@@ -184,21 +186,22 @@ QUIC 各实现支持多种拥塞控制：
 
 ### HPACK（HTTP/2）的痛点
 
-**HPACK 的动态表是单点共享** → 接收端按收到顺序更新表 → **跨 Stream 严格有序** → 引入新的队头阻塞。
+**HPACK 的动态表在单连接上严格按序更新** → 任意一个带头部更新的包丢失，后续所有流的头部解码都必须等待。
 
-### QPACK（HTTP/3）的解决
+### QPACK（HTTP/3）的解决与边界
 
 ```text
-HPACK: 单动态表 + 严格有序
-   → Stream 5 必须等 Stream 1-4 处理完才能解码
+HPACK: 单连接严格有序动态表
+   → 任一前序包丢失，后续全部 Stream 无法解码
 
-QPACK: 分离编码流 + 阻塞流
-   - Encoder Stream: 持续更新动态表（双向独立）
-   - Stream 内部头部: 允许引用未应用的索引（带阻塞标记）
-   - 接收端可选: 等待表更新 vs 立即解码（容忍小延迟）
-
-   → 不同 Stream 头部解码彼此独立 ✅
+QPACK: 分离单向 Encoder / Decoder 控制流 + 静态表扩展
+   - Encoder Stream：异步推送动态表更新
+   - 仅引用静态表或已确认（acknowledged）动态表项的流：完全不阻塞
+   - ⚠️ 边界：若某条请求流的头部引用了尚未到达的动态表项（Encoder Stream 丢包/乱序），
+     依赖该表项的这条流依然会阻塞等待，直到对应表项到达（受 SETTINGS_QPACK_BLOCKED_STREAMS 上限约束）
 ```
+
+> 换句话说，QPACK 大幅缩小了头部压缩导致的跨流阻塞面（并允许编码器通过只引用已确认表项来换取零阻塞），但**在启用动态表投机引用时，依赖未到达表项的流仍会发生阻塞**。
 
 ---
 
@@ -337,25 +340,15 @@ SSLKEYLOGFILE=/tmp/keys curl --http3 https://example.com
 
 ---
 
-## 黄金答题模板（必背）
+## 核心机制权衡与条件变化追问
 
-> **面试官：HTTP/3 比 HTTP/2 强在哪？**
->
-> **答**：HTTP/2 用 TCP 多路复用解决了 HTTP 层队头阻塞，但 **TCP 层队头阻塞还在**——1 个包丢失会阻塞所有 Stream。
->
-> HTTP/3 用 **QUIC over UDP** 彻底解决：
-> ① **多 Stream 真独立**——每条流单独可靠传输，丢包只影响该流；
-> ② **0-RTT 握手**——复用连接 0 个 RTT 就能发数据（vs TCP+TLS 1.2 的 3-RTT），但要防重放（仅幂等 / Anti-replay）；
-> ③ **连接迁移**——Connection ID 替代四元组，手机 WiFi 切 4G 不断连；
-> ④ **内建 TLS 1.3**——加密融入协议，不可降级；
-> ⑤ **QPACK 头压缩**——不再有 HPACK 的解码队头阻塞；
-> ⑥ **用户态实现**——拥塞控制可热更，不等内核升级。
->
-> **代价**：① 用户态实现 **CPU 开销比 TCP 高 30-50%**；② 部分企业防火墙封 UDP 443；③ 内部 RPC 不需要（gRPC over HTTP/2 已够好）。
->
-> **2026 现状**：Cloudflare 70% / Google 80% 流量已 HTTP/3，浏览器全支持。
->
-> **下一代演进**：**WebTransport**（浏览器原生 QUIC API，替代 WebSocket）、**DoQ**（DNS over QUIC）、**MoQ**（Media over QUIC，低延迟直播）。
+HTTP/3 把传输层从 TCP 切到基于 UDP 的 **QUIC**，核心收益集中在**面向弱网与移动端的“最后一公里”**：消除 TCP 单字节流级队头阻塞、将传输与 TLS 1.3 合并为 1-RTT/0-RTT 建连、基于可变长 CID 的连接迁移，以及用户态可插拔的拥塞控制演进。
+
+**条件变化追问：**
+- **用了 HTTP/3 + QUIC 之后，是不是彻底不存在任何跨流阻塞或跨流影响了？** 不是。首先，如果 **QPACK 动态表更新**在 Encoder Stream 上丢包，引用该未到达表项的流会阻塞等待；其次，若**同一个 QUIC 包**承载了多条流的数据帧，该包丢失仍会同时影响这些流；此外，所有流共享同一套**连接级拥塞控制**，丢包触发降速时全连接都会受影响。
+- **连接迁移时，为什么不能一直复用同一个固定 Connection ID？** 如果在 Wi-Fi 与蜂窝网络之间保持完全不变的明文 CID，沿途网络观察者就能轻易把不同 IP 的流量关联到同一用户设备；因此 QUIC 允许 0–20 字节可变长 CID，并在迁移时轮换至预先协商的新 CID，同时做 `PATH_CHALLENGE`/`PATH_RESPONSE` 防止地址欺骗。
+- **既然 HTTP/3 这么先进，为什么数据中心内部微服务 RPC 往往不切 HTTP/3？** 内网链路丢包极低、几乎不需要连接迁移，TCP 享有成熟的内核协议栈与网卡硬件卸载（TSO/LRO），而 QUIC 用户态实现 CPU 开销偏高且部分企业防火墙/中间件对 UDP 443 限速或拦截；因此内网仍以 HTTP/2（gRPC）为主，HTTP/3 收益集中在客户端到边缘/CDN 的公网链路。
+- **0-RTT 的请求只要是幂等接口（如 `PUT` 或 `GET`）就能放心放行吗？** 不能一概而论。幂等性不等于重放安全——旧的 `PUT` 被延迟重放可能覆盖较新的修改，而只读接口重放也可能污染计数、触发风控或放大昂贵查询开销；必须从业务语义评估是否可安全重放，否则返回 `425 Too Early`。
 
 ---
 

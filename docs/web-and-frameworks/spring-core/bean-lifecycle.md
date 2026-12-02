@@ -38,19 +38,22 @@ Bean 从生到死的 **8 步生命周期**（高级追问 13 步）是面试 Top
 
 ### 4. 初始化前（BeanPostProcessor#postProcessBeforeInitialization）
 
-所有 `BeanPostProcessor` 的前置处理。`@PostConstruct` 就是在这一步被 `CommonAnnotationBeanPostProcessor` 执行的。
+所有 `BeanPostProcessor` 的前置处理。**`@PostConstruct` 标注的方法就在这一步被 `CommonAnnotationBeanPostProcessor` 触发执行**（只会执行一次）。
 
-### 5. 初始化
+### 5. 初始化（invokeInitMethods）
 
-按以下顺序执行：
+前置处理完成后，按顺序执行初始化回调：
 
-1. `@PostConstruct` 标注的方法
-2. `InitializingBean#afterPropertiesSet()`
-3. `init-method`（XML 或 `@Bean(initMethod = "...")` 指定）
+1. `InitializingBean#afterPropertiesSet()`
+2. 自定义 `init-method`（XML 或 `@Bean(initMethod = "...")` 指定）
+
+> 加上第 4 步的 `@PostConstruct`，三种初始化回调的整体先后顺序是：**`@PostConstruct` → `InitializingBean#afterPropertiesSet()` → `init-method`**。
 
 ### 6. 初始化后（BeanPostProcessor#postProcessAfterInitialization）
 
-所有 `BeanPostProcessor` 的后置处理。**AOP 代理就是在这一步创建的** — `AbstractAutoProxyCreator` 在此检查是否需要创建代理。
+所有 `BeanPostProcessor` 的后置处理。**常规场景下，AOP 代理在这一步创建** — `AbstractAutoProxyCreator` 在此检查是否匹配切面并返回代理对象。
+
+> **循环依赖例外**：若在属性填充阶段发生了循环依赖，三级缓存中的 `ObjectFactory` 会调用 `SmartInstantiationAwareBeanPostProcessor#getEarlyBeanReference()` **提前创建早期 AOP 代理**；随后走到本步时，`AbstractAutoProxyCreator` 会通过 `earlyProxyReferences` 记录识别已提前代理的 Bean，避免重复创建代理。
 
 ### 7. 使用
 
@@ -69,7 +72,7 @@ Bean 可以正常使用了。
 ### 生命周期速记
 
 ```
-实例化 → 属性填充 → Aware 回调 → BeanPostProcessor 前置 → 初始化（@PostConstruct → InitializingBean → init-method） → BeanPostProcessor 后置（AOP 代理） → 使用 → 销毁（@PreDestroy → DisposableBean → destroy-method）
+实例化 → 属性填充 → Aware 回调 → BeanPostProcessor 前置（@PostConstruct） → 初始化（InitializingBean → init-method） → BeanPostProcessor 后置（常规 AOP 代理） → 使用 → 销毁（@PreDestroy → DisposableBean → destroy-method）
 ```
 
 ## Bean 作用域
@@ -86,10 +89,10 @@ Bean 可以正常使用了。
 
 | 对比项 | singleton | prototype |
 |--------|-----------|-----------|
-| 实例数 | 容器中唯一 | 每次请求新建 |
-| 线程安全 | 需注意（共享状态） | 天然安全（每次新建） |
+| 实例数 | 容器中唯一 | 每次向容器获取时新建 |
+| 线程安全 | 需注意（默认全局共享，应设计为无状态） | **并非天然线程安全**：仅在每次调用独享且不外泄时安全；若实例被共享给多线程（如缓存、静态变量或传给异步任务）依然不安全 |
 | 销毁回调 | 容器关闭时执行 | ❌ 不执行 |
-| 性能 | 好（复用） | 差（频繁创建） |
+| 性能 | 好（复用） | 较差（频繁创建） |
 
 ### singleton 注入 prototype 的坑
 
@@ -184,7 +187,7 @@ public class LoggingBeanPostProcessor implements BeanPostProcessor {
 > 第 4 步"属性填充"——发现依赖 B 时，把当前 A 的 ObjectFactory（**早期引用**）放入三级缓存，B 拿到 A 早期引用完成自己的创建，A 再继续注入。
 
 **Q2: AOP 代理在哪一步创建？**
-> 第 9 步"BeanPostProcessor 后置处理"——`AbstractAutoProxyCreator` 检查 Bean 是否匹配 Advisor，匹配则用 JDK 或 CGLIB 包装成代理对象。
+> **常规场景**在第 9 步 `BeanPostProcessor#postProcessAfterInitialization`（由 `AbstractAutoProxyCreator` 创建代理）。**发生循环依赖时**，则提前在第 4 步属性填充期间通过三级缓存回调 `SmartInstantiationAwareBeanPostProcessor#getEarlyBeanReference()` 创建早期代理，第 9 步再根据 `earlyProxyReferences` 跳过重复代理。
 
 **Q3: @PostConstruct 在 InitializingBean 之前？**
 > **是**。`CommonAnnotationBeanPostProcessor` 的前置处理（第 6 步）就执行 @PostConstruct；`afterPropertiesSet` 在第 7 步。

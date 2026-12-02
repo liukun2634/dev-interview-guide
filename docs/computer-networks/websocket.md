@@ -211,7 +211,7 @@ WebSocket 是有状态的长连接，负载均衡需要注意：
 
 ### Q1: WebSocket 和 HTTP 的区别？
 
-HTTP 是请求-响应模式，客户端主动发起，服务端被动响应；WebSocket 是全双工通信，双方都可以随时发送数据。WebSocket 通过 HTTP Upgrade 握手建立，之后不再走 HTTP 协议。适用于实时场景（聊天、游戏、协作）。
+HTTP 是请求-响应模式，客户端主动发起，服务端被动响应；WebSocket 是全双工通信，双方都可以随时发送数据，适用于实时场景（聊天、游戏、协作）。握手方式需按 HTTP 版本区分：在 **HTTP/1.1** 下，WebSocket 通过 `Upgrade: websocket` 握手（返回 `101 Switching Protocols`）将整条 TCP 连接升级为 WebSocket 帧通道；而在 **HTTP/2（RFC 8441）** 与 **HTTP/3（RFC 9220）** 中，可通过**扩展 `CONNECT`（`:protocol = websocket`）**在单条多路复用 stream 上建立 WebSocket（需客户端、代理与服务端共同支持），而不是唯一依赖 HTTP/1.1 Upgrade。
 
 ### Q2: WebSocket、轮询、SSE 怎么选？
 
@@ -223,7 +223,7 @@ HTTP 是请求-响应模式，客户端主动发起，服务端被动响应；We
 
 ### Q4: ws:// 和 wss:// 有什么区别？HTTPS 页面能用 ws:// 吗？
 
-`ws://` 是明文（类比 HTTP，端口 80），`wss://` 是 WebSocket over TLS（类比 HTTPS，端口 443），底层用的就是和 HTTPS 同一套 TLS。流程上 wss 是先完成 TLS 握手，再在加密通道里发 Upgrade 请求。HTTPS 页面**不能**用 `ws://`——浏览器会按 Mixed Content 拦截，必须用 `wss://`。生产环境 TLS 一般在 Nginx / ALB 卸载，转给后端走内网明文 ws，但反代必须显式转发 `Upgrade` / `Connection` 头。
+`ws://` 是明文（类比 HTTP，端口 80），`wss://` 是 WebSocket over TLS（类比 HTTPS，端口 443），底层复用与 HTTPS 相同的 TLS（或 HTTP/3 场景下的 QUIC 内建 TLS 1.3）。流程上先完成加密握手，再在加密通道内执行 HTTP/1.1 Upgrade 或 HTTP/2、HTTP/3 扩展 `CONNECT`。HTTPS 页面**不能**用 `ws://`——浏览器会按 Mixed Content 拦截，必须用 `wss://`。生产环境 TLS 一般在 Nginx / ALB 卸载，转给后端走内网明文 ws（走 HTTP/1.1 反代时必须显式转发 `Upgrade` / `Connection` 头）。
 
 ## 看到什么就先想到这类
 

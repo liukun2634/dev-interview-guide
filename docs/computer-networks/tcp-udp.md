@@ -97,7 +97,7 @@ TCP 是面向连接的可靠传输协议，通过三次握手建立连接、四�
 
 ## TIME_WAIT 状态
 
-TIME_WAIT 是主动关闭方在发出最后一个 ACK 后进入的状态，持续 **2MSL（Maximum Segment Lifetime，报文最大存活时间，通常 60 秒，2MSL = 120 秒）**。
+TIME_WAIT 是主动关闭方在发出最后一个 ACK 后进入的状态，持续 **2MSL（Maximum Segment Lifetime，报文最大存活时间）**。不同系统对 MSL 的取值略有差异，在 **Linux 内核中 `TIME_WAIT` 时长默认固定为 60 秒（`TCP_TIMEWAIT_LEN = 60s`，等价于 2MSL = 60s）**。
 
 ### 为什么需要 TIME_WAIT？
 
@@ -107,18 +107,18 @@ TIME_WAIT 是主动关闭方在发出最后一个 ACK 后进入的状态，持�
 
 ### TIME_WAIT 过多的问题与解决
 
-**问题：** 高并发服务器端口/连接快速消耗，导致无法建立新连接。
+**问题：** 高并发短连接场景下（特别是作为客户端/反向代理主动关闭连接时），本地临时端口和连接表项快速消耗，可能导致无法建立新连接。
 
 **解决方案：**
 ```bash
-# 开启 TCP 连接重用（需要时间戳支持）
+# 开启出站连接复用处于 TIME_WAIT 的连接（需开启 tcp_timestamps，仅适用于客户端/主动建连侧）
 net.ipv4.tcp_tw_reuse = 1
 
-# 缩短 FIN_WAIT2 超时时间
-net.ipv4.tcp_fin_timeout = 30
-
-# 增大端口范围
+# 增大本地可用临时端口范围
 net.ipv4.ip_local_port_range = 1024 65535
+
+# 注意：net.ipv4.tcp_fin_timeout 控制的是孤儿连接处于 FIN_WAIT_2 的超时时间，
+# 并不会缩短 TIME_WAIT 的 60 秒时长（两者经常被混淆！）
 ```
 
 ### 生产排查：大量 TIME_WAIT vs CLOSE_WAIT（高频追问）
@@ -220,9 +220,10 @@ lsof -i :8080 | grep CLOSE_WAIT
 jstack <pid> | grep -A 30 "RUNNABLE\|BLOCKED"
 ```
 
-::: tip 💡 面试黄金一句
+::: tip 💡 核心归纳与条件变化追问
 
-> **"TIME_WAIT 是协议正常态，主动关闭方的；CLOSE_WAIT 是应用代码 bug，忘 close()。生产看到 CLOSE_WAIT > 100 立即查代码，绝不该靠内核参数解决——必须用 try-with-resources 或 finally close。"**
+- **核心区分**：`TIME_WAIT` 是协议正常态，出现在**主动关闭方**（Linux 默认持续 60s，不受 `tcp_fin_timeout` 控制）；`CLOSE_WAIT` 出现在**被动关闭方**，持续堆积通常是应用代码遗漏 `close()` 或连接释放路径被阻塞，绝不应指望靠调内核参数掩盖。
+- **条件变化追问：为什么改小 `net.ipv4.tcp_fin_timeout` 后，`TIME_WAIT` 数量完全没下降？** 因为 `tcp_fin_timeout` 控制的是 `FIN_WAIT_2`（等待对端发 FIN 的孤儿连接超时），而 Linux 中 `TIME_WAIT` 时长硬编码为 60s；减少 `TIME_WAIT` 治本要靠启用长连接/连接池，辅助手段则是对出站连接开启 `tcp_tw_reuse` 并扩大端口范围。
 
 :::
 
@@ -276,23 +277,21 @@ RTO 动态计算：`RTO = SRTT + 4 * DevRTT`（基于历史 RTT 平滑值和偏�
 
 **2025-2026 年面试高频追问点**：拥塞控制算法不止经典 Reno 一种，**Linux 内核默认从 2.6 的 Reno → 2.6.19 的 CUBIC → 4.9 引入 BBR**，每一代都是面试加分点。
 
-| 算法 | 策略 | 触发降速的信号 | 适用 |
+| 算法 | 策略 | 核心控制机制 | 适用 |
 |------|------|--------------|------|
-| **Reno**（教科书）| AIMD（加性增、乘性减）| **丢包** | 入门理解，已不用于生产 |
-| **CUBIC**（Linux 默认）| 三次函数曲线增长 | **丢包** | 通用高带宽网络（默认）|
-| **BBR**（Google）| **建模瓶颈带宽 + RTT**，不再依赖丢包 | **拥塞前的延迟上升** | **跨国 / 高丢包链路**（CDN、视频）|
+| **Reno**（教科书）| AIMD（加性增、乘性减）| **以丢包为主要拥塞信号** | 入门理解，已较少直接用于生产 |
+| **CUBIC**（Linux 默认）| 三次函数曲线增长 | **以丢包为主要拥塞信号** | 通用高带宽网络（Linux 默认）|
+| **BBR**（Google）| **建模瓶颈带宽（BtlBw）+ 最小 RTT（RTprop）** | 通过 Startup / Drain / ProbeBW / ProbeRTT 状态机直接控制 **pacing rate（发送速率）** 与 **inflight（在途字节上限）**，而不是“延迟一上升就简单降速” | **跨国 / 高随机丢包 / 易 Bufferbloat 链路**（CDN、视频）|
 
 #### 为什么 BBR 是革命
 
 ::: tip 💡 BBR 的核心洞察
 
 > 传统拥塞控制（Reno/CUBIC）**等到丢包才降速**——但在现代网络中，**丢包不等于拥塞**：
-> - 跨国链路有概率性丢包（< 1%），CUBIC 会误判降速，**白白浪费带宽**
-> - 路由器深 buffer（Bufferbloat）能掩盖丢包，等到真丢包时**延迟已经飙升**
+> - 跨国链路有随机性丢包（< 1%），CUBIC 会误判拥塞并大幅降窗，**白白浪费带宽**
+> - 路由器深 buffer（Bufferbloat）能掩盖丢包，等到真丢包时**排队延迟已经飙升**
 
-**BBR 改为**：主动测量"瓶颈带宽 BtlBw"和"最小 RTT"，**把发送速率精确控制在 BtlBw**——既不浪费带宽，也不灌满 buffer。
-
-**实际效果**：YouTube 全球启用 BBR 后吞吐量 **+4-14%**，重传率显著下降。
+**BBR 改为**：持续估算“瓶颈带宽 BtlBw”和“最小传播时延 RTprop”，算出目标带宽时延积 $\text{BDP} = \text{BtlBw} \times \text{RTprop}$，通过按周期探测带宽（ProbeBW）与排空队列测最小 RTT（ProbeRTT）来直接调控 **pacing rate** 与 **inflight 上限**——既不把单次随机丢包当作拥塞信号，也不会像简单基于延迟的算法那样在微弱抖动时盲目退让，从而在尽量打满瓶颈带宽的同时抑制队列膨胀。
 
 :::
 
@@ -484,7 +483,7 @@ graph LR
 
 ```mermaid
 flowchart TD
-    A["🚀 慢启动 Slow Start\ncwnd = 1 MSS\n每收到 ACK：cwnd × 2（指数增长）"]
+    A["🚀 慢启动 Slow Start\ncwnd = 初始窗口(常为 10 MSS, 经典示意 1 MSS)\n每收到 1 个有效 ACK：cwnd + 1 MSS\n近似每个 RTT 翻倍（指数增长）"]
     B["📈 拥塞避免 Congestion Avoidance\ncwnd ≥ ssthresh\n每个 RTT：cwnd + 1 MSS（线性增长）"]
     C["⚡ 快速重传 Fast Retransmit\n收到 3 个重复 ACK\n立即重传丢失的报文段"]
     D["🔄 快速恢复 Fast Recovery\nssthresh = cwnd / 2\ncwnd = ssthresh + 3\n继续拥塞避免"]
@@ -507,8 +506,8 @@ flowchart TD
 
 | 事件 | ssthresh 变化 | cwnd 变化 |
 |------|-------------|---------|
-| 初始 | 系统默认（如 64KB） | 1 MSS |
-| cwnd < ssthresh | 不变 | 每收到 ACK ×2 |
+| 初始 | 系统默认（如 64KB） | 初始窗口（经典教材示意 1 MSS，现代 Linux 默认 10 MSS） |
+| cwnd < ssthresh | 不变 | **每收到 1 个有效 ACK +1 MSS**（近似**每个 RTT 翻倍**，并非每个 ACK 翻倍） |
 | cwnd ≥ ssthresh | 不变 | 每 RTT +1 MSS |
-| 收到 3 重复 ACK | cwnd / 2 | ssthresh + 3 |
+| 收到 3 重复 ACK | cwnd / 2 | ssthresh + 3 MSS |
 | 超时 | cwnd / 2 | 1 MSS，重慢启动 |

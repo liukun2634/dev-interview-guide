@@ -327,30 +327,39 @@ public int groupKnapsackMaxValue(List<List<Integer>> groups, int[] w, int[] v, i
 ### 模板 7：多重背包（二进制拆分优化）
 
 ```java
-// 每种物品 i：重量 w[i]、价值 v[i]、数量 cnt[i]
-public int multipleKnapsackBinarySplit(int[] w, int[] v, int[] cnt, int capacity) {
+// 每种物品 i：重量 w[i]、价值 v[i]、数量 cnt[i]（均假设非负）
+public long multipleKnapsackBinarySplit(int[] w, int[] v, int[] cnt, int capacity) {
     List<Integer> newW = new ArrayList<>();
-    List<Integer> newV = new ArrayList<>();
+    List<Long> newV = new ArrayList<>();
 
-    // 二进制拆分：cnt -> 1,2,4,...,rest
+    // 二进制拆分：s -> 1, 2, 4, ..., rest
     for (int i = 0; i < w.length; i++) {
-        int c = cnt[i], k = 1;
-        while (k <= c) {
-            newW.add(k * w[i]);
+        if (cnt[i] <= 0 || w[i] > capacity) continue;
+        // w[i] > 0 时最多可装 capacity / w[i] 件，先收紧上界可避免无意义的打包与溢出
+        int s = w[i] > 0 ? Math.min(cnt[i], capacity / w[i]) : cnt[i];
+        int used = 0;
+        for (long k = 1; k <= (long) s - used; k <<= 1) {
+            long packW = k * w[i];
+            if (packW > capacity) break; // 跳过超出容量 W 的打包项
+            newW.add((int) packW);
             newV.add(k * v[i]);
-            c -= k;
-            k <<= 1;
+            used += (int) k;
         }
-        if (c > 0) {
-            newW.add(c * w[i]);
-            newV.add(c * v[i]);
+        int rest = s - used;
+        if (rest > 0) {
+            long packW = (long) rest * w[i];
+            if (packW <= capacity) {
+                newW.add((int) packW);
+                newV.add((long) rest * v[i]);
+            }
         }
     }
 
     // 转为 0/1 背包
-    int[] dp = new int[capacity + 1];
+    long[] dp = new long[capacity + 1];
     for (int i = 0; i < newW.size(); i++) {
-        int weight = newW.get(i), value = newV.get(i);
+        int weight = newW.get(i);
+        long value = newV.get(i);
         for (int j = capacity; j >= weight; j--) {
             dp[j] = Math.max(dp[j], dp[j - weight] + value);
         }
@@ -358,6 +367,8 @@ public int multipleKnapsackBinarySplit(int[] w, int[] v, int[] cnt, int capacity
     return dp[capacity];
 }
 ```
+
+> **防溢出说明**：若直接用 `int` 计算 `k <<= 1`、`k * w[i]`、`k * v[i]`，当 `cnt[i]` 或 `w[i]` / `v[i]` 较大时极易溢出成负数，破坏 0/1 背包循环边界。上述实现通过 `capacity / w[i]` 收紧件数上界、用 `long` 计算 `k <= s - used` 与打包后的重量/价值，并跳过超过 `capacity` 的项，避免中间溢出。
 
 ### 模板 8：二维费用 0/1 背包（One and Zero）
 

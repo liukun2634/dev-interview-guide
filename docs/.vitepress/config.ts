@@ -12,7 +12,6 @@ export default withMermaid(defineConfig({
   lang: 'zh-CN',
   base: siteBase,
   ignoreDeadLinks: false,
-  srcExclude: ['**/superpowers/**', '**/devops/**'],
 
   sitemap: {
     hostname: siteOrigin,
@@ -74,6 +73,7 @@ export default withMermaid(defineConfig({
             { text: '高阶算法模板', link: '/data-structures-and-algorithms/foundations/advanced-templates' },
             { text: '取模与快速幂', link: '/data-structures-and-algorithms/foundations/modular-arithmetic' },
             { text: 'Java 环境配置', link: '/data-structures-and-algorithms/foundations/java-problem-solving-basics' },
+            { text: 'C++ 刷题基础命令', link: '/data-structures-and-algorithms/foundations/cpp-problem-solving-basics' },
             { text: '调试技巧', link: '/data-structures-and-algorithms/foundations/debug-and-review' },
             { text: 'AI 时代刷题', link: '/data-structures-and-algorithms/foundations/ai-assisted-practice' },
           ],
@@ -133,7 +133,6 @@ export default withMermaid(defineConfig({
             { text: '二叉搜索树', link: '/data-structures-and-algorithms/tree/binary-search-tree' },
             { text: '堆与优先队列', link: '/data-structures-and-algorithms/tree/heap-priority-queue' },
             { text: 'Trie 字典树', link: '/data-structures-and-algorithms/tree/trie' },
-            { text: '并查集', link: '/data-structures-and-algorithms/tree/union-find' },
             { text: '数据流中位数（工程）', link: '/data-structures-and-algorithms/tree/data-stream-median' },
             { text: '跳表 SkipList（工程）', link: '/data-structures-and-algorithms/tree/skip-list' },
             { text: 'Radix Tree（压缩 Trie，工程）', link: '/data-structures-and-algorithms/tree/radix-tree' },
@@ -345,6 +344,14 @@ export default withMermaid(defineConfig({
             { text: '实时特征平台设计', link: '/system-design/interview-cases/feature-store' },
           ],
         },
+        {
+          text: 'AI 系统设计专题',
+          collapsed: false,
+          items: [
+            { text: 'AI 系统设计方法论', link: '/system-design/ai-design/' },
+            { text: '企业知识库与可信 RAG', link: '/system-design/ai-design/enterprise-rag' },
+          ],
+        },
       ],
       '/engineering-practice/': [
         {
@@ -448,7 +455,7 @@ export default withMermaid(defineConfig({
           collapsed: false,
           items: [
             { text: '章节概览', link: '/web-and-frameworks/' },
-            { text: 'Web 基础', link: '/web-and-frameworks/web-basics' },
+            { text: 'Java Web 基础（Servlet / Tomcat）', link: '/web-and-frameworks/web-basics' },
           ],
         },
         {

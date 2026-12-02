@@ -116,16 +116,23 @@ iOS / Android: 系统级 Private DNS（DoT）
 
 #### 命令行测试
 
-```bash
-# DoH
-curl -H 'accept: application/dns-message' \
-  'https://1.1.1.1/dns-query?name=example.com&type=A' \
-  | xxd
+> **注意区分 DoH 的两种格式**：RFC 8484 标准 DoH 使用二进制 **wire-format**（`Accept: application/dns-message`，GET 方式需传 `?dns=<base64url编码的二进制DNS查询报文>`，或通过 `POST` 发送二进制请求体）；而 `?name=example.com&type=A` 是服务商提供的 **JSON API**（需配 `Accept: application/dns-json`），二者**不可混用**。
 
-# DoT
+```bash
+# ① DoH JSON API（Cloudflare / Google 等支持的便捷 JSON 接口）
+curl -H 'Accept: application/dns-json' \
+  'https://1.1.1.1/dns-query?name=example.com&type=A'
+
+# ② RFC 8484 标准 wire-format DoH（推荐用 dig/kdig 自动编码二进制报文）
+dig +https @1.1.1.1 example.com A
+# 或直接用 curl 携带 base64url 编码后的 DNS wire-format 查询（?dns=...）：
+# curl -H 'Accept: application/dns-message' \
+#   'https://1.1.1.1/dns-query?dns=AAABAAABAAAAAAAAA2V4YW1wbGUDY29tAAABAAE' | xxd
+
+# ③ DoT
 kdig +tls @1.1.1.1 example.com
 
-# DoQ（需新版 dig 或 dnsproxy）
+# ④ DoQ（需新版 dig 或 dnsproxy）
 dig @1.1.1.1 +quic example.com
 ```
 
@@ -220,7 +227,9 @@ dig @1.1.1.1 +quic example.com
 
 ### Q3: DNS 用 TCP 还是 UDP？
 
-默认用 UDP（端口 53），因为查询包小、追求速度。但当响应超过 512 字节（如区域传输、DNSSEC）时会用 TCP。DNS over HTTPS (DoH) 用 HTTPS/TCP。
+- **常规域名查询默认走 UDP（53 端口）**：请求/响应小、无三次握手开销。传统 RFC 1035 规定 UDP 报文上限为 **512 字节**；现代 DNS 普遍支持 **EDNS0（RFC 6891）** 扩展，客户端与服务端可协商更大的 UDP 负载上限（通常推荐 1232 字节以防 IP 分片，最大可协商至 4096 字节）。当响应超过协商上限（如包含较大 DNSSEC 记录或大量 RR）时，服务端会在响应中置 `TC`（Truncated）标志位，客户端随即回退到 **TCP 53** 重新获取完整响应。
+- **区域传输（AXFR / IXFR）本身就使用 TCP**：主从权威 DNS 之间同步区域数据需要可靠、有序传输，协议层直接使用 TCP，而不是仅仅因为“超过 512 字节”。
+- **加密 DNS 传输**：DoT 走 TCP + TLS（853），DoH 走 HTTPS（443，底层可为 TCP 或 HTTP/3 QUIC），DoQ 走 QUIC/UDP（853）。
 
 ## 看到什么就先想到这类
 

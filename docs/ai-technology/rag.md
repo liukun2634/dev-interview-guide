@@ -173,7 +173,7 @@ graph TD
 ### Python 分块示例
 
 ```python
-from typing import List
+from typing import List, Tuple
 
 def recursive_split(text: str, chunk_size: int = 512,
                     chunk_overlap: int = 64) -> List[str]:
@@ -182,27 +182,38 @@ def recursive_split(text: str, chunk_size: int = 512,
 
     Args:
         text: 原始文本
-        chunk_size: 每个分块的最大字符数
-        chunk_overlap: 相邻分块重叠的字符数
+        chunk_size: 每个分块的最大字符数（必须 > 0）
+        chunk_overlap: 相邻分块重叠的字符数（必须满足 0 <= chunk_overlap < chunk_size）
     Returns:
-        分块后的文本列表
+        每个元素长度均不超过 chunk_size 的分块列表
     """
-    separators = ["\n\n", "\n", "。", ".", " ", ""]
-    chunks: List[str] = []
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    if not (0 <= chunk_overlap < chunk_size):
+        raise ValueError("chunk_overlap must satisfy 0 <= chunk_overlap < chunk_size")
+    if not text:
+        return []
 
-    def _split(text: str, sep_idx: int) -> List[str]:
-        if len(text) <= chunk_size:
-            return [text]
+    separators = ["\n\n", "\n", "。", ".", " ", ""]
+
+    def _split(segment: str, sep_idx: int) -> List[Tuple[str, bool]]:
+        """返回 (分块文本, 是否已在硬切阶段包含重叠) 列表，保证每段长度 <= chunk_size。"""
+        if len(segment) <= chunk_size:
+            return [(segment, False)]
 
         sep = separators[sep_idx]
         if not sep:
-            # 最后的回退：按字符硬切
-            return [text[i:i + chunk_size]
-                    for i in range(0, len(text), chunk_size - chunk_overlap)]
+            # 最后回退：按字符硬切，步长为 chunk_size - chunk_overlap，避免后续重复叠加 overlap
+            step = chunk_size - chunk_overlap
+            return [
+                (segment[i:i + chunk_size], i > 0)
+                for i in range(0, len(segment), step)
+                if i == 0 or i + chunk_overlap < len(segment)
+            ]
 
-        parts = text.split(sep)
+        parts = segment.split(sep)
         current_chunk = ""
-        result = []
+        result: List[Tuple[str, bool]] = []
 
         for part in parts:
             candidate = current_chunk + sep + part if current_chunk else part
@@ -210,7 +221,7 @@ def recursive_split(text: str, chunk_size: int = 512,
                 current_chunk = candidate
             else:
                 if current_chunk:
-                    result.append(current_chunk)
+                    result.append((current_chunk, False))
                 # 如果单个 part 超过 chunk_size，递归使用下一个分隔符
                 if len(part) > chunk_size:
                     result.extend(_split(part, sep_idx + 1))
@@ -219,17 +230,21 @@ def recursive_split(text: str, chunk_size: int = 512,
                     current_chunk = part
 
         if current_chunk:
-            result.append(current_chunk)
+            result.append((current_chunk, False))
         return result
 
     raw_chunks = _split(text, 0)
+    chunks: List[str] = []
 
-    # 添加重叠
-    for i, chunk in enumerate(raw_chunks):
-        if i > 0 and chunk_overlap > 0:
-            overlap_text = raw_chunks[i - 1][-chunk_overlap:]
-            chunk = overlap_text + chunk
-        chunks.append(chunk.strip())
+    # 仅对未在硬切阶段重叠的分块补齐重叠前缀，并严格限制总长度 <= chunk_size
+    for chunk, has_overlap in raw_chunks:
+        if chunks and chunk_overlap > 0 and not has_overlap:
+            max_prefix = min(chunk_overlap, chunk_size - len(chunk))
+            if max_prefix > 0:
+                chunk = chunks[-1][-max_prefix:] + chunk
+        cleaned = chunk.strip()
+        if cleaned:
+            chunks.append(cleaned)
 
     return chunks
 ```
@@ -238,7 +253,7 @@ def recursive_split(text: str, chunk_size: int = 512,
 
 ## Embedding 与向量数据库
 
-RAG 系统依赖 Embedding 模型将文本转换为向量，并通过向量数据库进行高效检索。关于 Embedding 模型的选择、相似度度量、向量数据库对比和 ANN 索引算法的详细介绍，请参阅 [Embedding 与向量数据库](./embedding-and-vector-db)。
+采用稠密向量检索路线时，RAG 通常借助 Embedding 模型将文本映射到向量空间并由向量数据库执行近邻检索（但 RAG 并不强制依赖向量库，也可单独或混合使用 BM25/全文检索与结构化查询）。关于 Embedding 模型的选择、相似度度量、向量数据库对比和 ANN 索引算法的详细介绍，请参阅 [Embedding 与向量数据库](./embedding-and-vector-db)。
 
 ---
 
@@ -332,309 +347,69 @@ graph LR
 
 ## 高级 RAG 技术
 
-### 查询改写 Query Transformation
+在基础检索（混合召回 + 重排）仍无法满足召回覆盖或推理复杂度时，再按具体失败模式引入高级变体。不要把所有高级模块同时堆进流水线——先明确失败在哪一层，再做对照评测。
 
-原始用户查询可能模糊或不完整，通过 LLM 改写查询以提升检索效果：
+### 高级 RAG 变体选型对照
 
-```python
-def query_rewrite(original_query: str, llm) -> list:
-    """
-    使用 LLM 将原始查询改写为多个检索友好的查询。
-    """
-    prompt = f"""请将以下用户问题改写为 3 个更适合检索的查询，
-每个查询从不同角度描述同一个信息需求。
+| 变体 | 核心机制 | 主要解决的失败模式 | 代价与落地边界 |
+|------|----------|--------------------|----------------|
+| **查询改写 / 子查询分解** | LLM 改写口语提问、拆解多跳子问题，与原查询并行召回融合 | 用户问法模糊、多跳实体分散 | 可能改丢专有名词或时间条件；需保留原查询并限制子查询数 |
+| **HyDE** | 先生成假设性回答再做向量检索，利用文档-文档空间对齐 | 短查询与长文档表述差距大 | 模型对陌生领域胡编时会把检索带偏，精确编号查询反而退化 |
+| **Self-RAG** | 模型经微调输出 `[Retrieve]`/`[IsRel]`/`[IsSup]` 反思 Token，自主决定是否检索与采信 | 固定每轮必检、缺乏自我忠实度校验 | 依赖特定微调模型，通用 API 模型落地成本高 |
+| **CRAG（Corrective RAG）** | 外挂轻量评估器（Retrieval Evaluator）判定片段质量，高置信提炼、中/低置信触发外部检索补全 | 召回质量不稳定、知识库缺口 | 可独立接入普通 RAG，也可与 Self-RAG/Agentic RAG 组合；依赖评估器准确率与外部检索权限 |
+| **Adaptive RAG** | 前置复杂度分类器，在直接回答 / 单次检索 / 多步检索间路由 | 简单与复杂查询混杂导致成本过高 | 分类误判会直接拉低准确率，需看混淆矩阵与线上 Trace |
+| **GraphRAG** | 抽取实体-关系图与社区摘要，支持全局 Map-Reduce 与局部图展开 | 跨文档全局综合、多跳关系分析 | 索引/社区摘要与增量更新成本高，不适合高实时或简单 FAQ |
+| **Agentic RAG** | Agent 在工具循环中自主规划检索次数、查询与数据源（向量/SQL/API） | 多源异构数据、需要动态迭代验证的开放任务 | 成本、延迟、循环失控与间接注入风险上升，需受 Harness 预算与权限约束 |
+| **ColBERT / ColPali** | Token 级或视觉页块级 Late Interaction（MaxSim 匹配） | 长文档细粒度召回、复杂表格/图表 PDF 跳过 OCR 损耗 | 多向量存储与专用索引（如 PLAID）开销高，需按规模实测 |
 
-原始问题: {original_query}
+### 查询改写、Self-RAG 与 CRAG 的边界
 
-改写查询:"""
-    response = llm.generate(prompt)
-    queries = response.strip().split("\n")
-    return [original_query] + queries  # 包含原始查询
-```
-
-改写可能把用户意图、专有名词或时间条件“改没了”，因此通常保留原查询，与改写结果并行召回后融合；订单号、错误码、法规条款等精确词应锁定或交给稀疏检索。多跳问题可先分解子查询，但要限制查询数、超时和可访问数据源。
-
-### HyDE（Hypothetical Document Embeddings）
-
-先让 LLM 生成一个**假设性回答文档**，再用该文档的 Embedding 去检索，利用"文档-文档"相似度通常优于"查询-文档"相似度的特性。
-
-```mermaid
-graph LR
-    A["用户查询"] --> B["LLM 生成假设性回答"]
-    B --> C["Embedding"]
-    C --> D["向量检索"]
-    D --> E["检索到真实文档"]
-```
-
-### Self-RAG
-
-让模型自己决定**是否需要检索**，以及**对检索结果进行自我评估**。模型生成特殊标记来控制流程：
-
-- `[Retrieve]`：判断是否需要检索
-- `[IsRel]`：判断检索结果是否与查询相关
-- `[IsUse]`：判断检索结果是否对生成有用
-- `[IsSup]`：判断生成内容是否被检索结果支持
-
-### Corrective RAG（CRAG）
-
-Corrective RAG 在 Self-RAG 的基础上引入**显式的纠错动作**：用一个轻量评估器（grader）对检索结果打分，根据置信度走三条不同路径。
+- **查询改写（Query Transformation）**：通常保留原始查询与改写查询并行召回再做 RRF 融合；订单号、错误码、法规条款等精确标识符应锁定或交给 BM25，防止改写丢失关键条件。
+- **CRAG 与 Self-RAG 不是上下级替代关系**：**Self-RAG** 通过微调把检索决策和相关性判断内化进模型生成的特殊 Token；**CRAG（Corrective RAG）** 则是外置一个轻量检索评估器（Retrieval Evaluator），按 Correct / Ambiguous / Incorrect 分流执行知识提炼或外部补检。CRAG 是一种**独立、可组合的检索纠错机制**——不依赖 Self-RAG，既可以直接套在普通向量/混合 RAG 上，也可以与 Self-RAG 或 Agentic RAG 组合使用。
 
 ```mermaid
 graph TD
-    Q["用户查询"] --> R["向量检索"]
-    R --> G["Retrieval Grader<br/>评估相关性"]
-    G -->|Correct 高置信| U["直接使用检索片段"]
-    G -->|Ambiguous 中等| M["检索 + 网络搜索<br/>混合补全"]
-    G -->|Incorrect 低置信| W["丢弃检索结果<br/>改用网络搜索"]
+    Q["用户查询"] --> R["基础检索"]
+    R --> G["Retrieval Evaluator<br/>评估证据置信度"]
+    G -->|Correct 高置信| U["知识提炼后直接生成"]
+    G -->|Ambiguous 中等| M["保留部分片段 + 外部检索补全"]
+    G -->|Incorrect 低置信| W["丢弃噪声片段 + 外部检索/拒答"]
     U --> L["LLM 生成"]
     M --> L
     W --> L
 ```
 
-**关键差异**：Self-RAG 是模型**自身**通过特殊 token 反思；CRAG 是**外挂一个评估器**做硬路由，工程上更易落地，对非微调模型也适用。
-
-### Adaptive RAG
-
-Adaptive RAG 在最前端加一个**查询复杂度分类器**，根据问题难度选择检索策略，避免"无脑全检索"。
-
-| 查询类型 | 示例 | 处理路径 |
-|---------|------|---------|
-| **简单事实** | "马斯克的出生年份？" | 直接 LLM 回答，不检索 |
-| **单跳问答** | "DeepSeek R1 用的是什么 RL 算法？" | 单次 RAG 检索 |
-| **多跳推理** | "DeepSeek 的 RL 算法和 RLHF 的核心差异是什么？" | 多步检索 + Agent 规划 |
-
-**收益**：简单问题可以跳过昂贵检索，多跳问题再升级检索深度；实际成本与质量收益取决于分类准确率、各路径单价和查询分布，应通过路由混淆矩阵与线上 Trace 评估。
-
 ### GraphRAG
 
-GraphRAG 将传统 RAG 中的"扁平文档检索"升级为**基于知识图谱的结构化检索**：
+GraphRAG 把扁平文档块升级为**实体-关系图谱 + 分层社区摘要**（典型流水线：文档切分 → LLM/NLP 抽取实体关系三元组 → 建图与 Leiden 社区聚类 → 生成社区摘要）。查询时分为 **Local Search**（实体匹配 + 1～2 跳邻域与原片段）和 **Global Search**（对社区摘要做 Map-Reduce 汇总）。
 
-> **传统 RAG**：查询 → 向量检索 → 独立文档片段 → LLM。**GraphRAG**：查询 → 图谱检索 → 实体 + 关系 + 社区 → LLM。
-
-**核心流程**：
-1. **构建知识图谱**：使用 LLM 从文档中提取 (实体, 关系, 实体) 三元组
-2. **社区检测**：对知识图谱进行层次聚类，识别主题社区
-3. **社区摘要**：为每个社区生成摘要，作为检索单元
-4. **全局问答**：综合多个社区的信息回答全局性问题
-
-**优势**：擅长回答需要跨文档推理的**全局性问题**（如"这个领域的主要趋势是什么？"），传统 RAG 由于只检索局部片段难以处理此类问题。
-
-#### Microsoft GraphRAG 完整流水线（2024 论文级实现）
-
-**选型追问**：“GraphRAG 的检索路径是什么？在哪类问题上可能受益？如何计入索引与更新成本？”关键是给出任务证据，而非预设它强于向量检索。
-
-```text
-┌────────────── 索引阶段（贵）──────────────┐
-① 文档切分（chunk ~600 token + overlap）
-       ↓
-② LLM 提取实体 + 关系 (用 Claude/GPT-4 跑全文)
-   输出: [("Apple", "founded_by", "Steve Jobs"),
-          ("Apple", "headquartered_in", "Cupertino"), ...]
-       ↓
-③ 构建知识图谱（NetworkX / Neo4j）
-       ↓
-④ Leiden 算法做社区检测
-   多层级聚类: Level 0 (大社区) → Level 1 → ...
-       ↓
-⑤ LLM 生成每个社区的摘要（最贵的一步）
-   "Apple 社区: 由 Steve Jobs 创立，总部 Cupertino..."
-└──────────────────────────────────────────┘
-
-┌────────────── 查询阶段 ──────────────┐
-Global Search: "这个领域的主要趋势是什么？"
-  → 用所有社区摘要做 Map-Reduce
-  → Map: 每个社区摘要独立回答
-  → Reduce: 合并所有部分答案
-
-Local Search: "Steve Jobs 是谁的导师？"
-  → 实体匹配 + 1-2 跳邻居展开
-  → 拉取相关三元组 + 原始文档块
-└────────────────────────────────────┘
-```
-
-成本取决于语料长度、Chunk 大小、实体密度、抽取/摘要模型、并发和查询模式。Microsoft 官方文档也提供用传统 NLP 替代部分 LLM 抽取的 FastGraphRAG，以较低成本换取更嘈杂、较低保真的图。上线前应分别计量索引 Token、增量维护、Global/Local/DRIFT 查询的 P95 延迟和单问成本。
-
-::: warning ⚠️ GraphRAG 不是银弹
-
-> ① LLM 实体/关系抽取与社区摘要通常使索引显著贵于普通向量 RAG，但不存在通用的固定倍数；
-> ② Global Search 是遍历社区报告的 Map-Reduce，通常比 Local/Basic Search 更耗资源；
-> ③ 文档更新会带来实体合并、关系和社区摘要维护成本，增量能力取决于具体实现和版本，不能假设零成本更新；
-> ④ **小规模数据通常没必要**：少量文档可先评估长上下文或传统 RAG，关系和全局分析需求明确后再引入图索引。
-
-**适用场景判断**：
-- ✅ 跨文档推理的**全局问题**（"竞品总览"、"研究趋势"）
-- ✅ 关系密集型领域（人物关系 / 法律案例 / 医学）
-- ❌ FAQ / 客服（用 BM25 + 向量足够）
-- ❌ 实时对话（延迟过高）
-
-:::
-
-#### 开源实现对比
-
-| 项目 | 厂商 | 特色 |
-|------|------|------|
-| **Microsoft GraphRAG** | 微软 | 论文官方实现，最完整 |
-| **LightRAG** | 港大 2024.10 | 轻量图检索，项目提供增量插入能力 |
-| **nano-graphrag** | 社区 | 精简实现，便于理解原型流程 |
-| **Neo4j GraphRAG** | Neo4j | 商业级，集成 LangChain |
-| **LlamaIndex GraphRAG** | LlamaIndex | 集成度高、易上手 |
+- **适用**：跨文档的全局主题综述、关系密集型调查（法务/金融/研发关系网）。
+- **代价与边界**：实体抽取和社区摘要显著推高索引与增量更新成本，Global Search 延迟高，抽取误差会向上游摘要传播。Microsoft 也提供以轻量 NLP 替代部分 LLM 抽取的 FastGraphRAG，以精度换成本；像 LightRAG 等轻量图方案主打增量维护。FAQ、客服或小规模语料应先评估传统混合检索或长上下文，验证确有全局/关系瓶颈后再引入图索引。
 
 ### Agentic RAG
 
-将 RAG 与 [AI Agent](./ai-agents) 结合，由 Agent **自主决定检索策略**，是 Self-RAG / CRAG / Adaptive RAG 的进一步泛化——把"是否检索、检索几次、检索什么、用哪个数据源"全部交给 LLM 的规划循环。
+Agentic RAG 将检索封装为工具，由 [AI Agent](./ai-agents) 在受控循环中自主决定**是否检索、何时停、查哪个数据源（向量库 / SQL / 全文 / 业务 API）以及失败后如何换策略**。
 
-| 能力 | 传统 RAG | Agentic RAG |
-|------|---------|-------------|
-| **是否检索** | 始终检索 | 由 Agent 判断 |
-| **检索次数** | 一次 | 多轮迭代（基于上一轮结果决定下一轮）|
-| **数据源** | 固定向量库 | 在向量检索 / SQL / 网络搜索 / API 间动态选择 |
-| **查询分解** | 直接用原始查询 | 拆解为子查询并行/串行检索 |
-| **失败恢复** | 无 | 检索结果不满足时换策略重试 |
+- **与 CRAG / Self-RAG 的关系**：三者解决不同维度的问题且**可以组合**，并非简单的包含或退化关系——Self-RAG 侧重模型内生反思，CRAG 侧重对检索结果做质量评估与纠错，Agentic RAG 侧重开放式多源规划与工具编排（例如在 Agentic RAG 调用检索工具后，仍可用 CRAG 评估器拦截低质量片段）。
+- **生产护栏**：开放循环会放大间接 Prompt Injection、工具误用与费用失控风险。必须在 [Harness](./harness-engineering) 层限制允许的数据源、最大步数、Token 预算与总时限；每次工具调用都由服务端重新鉴权，绝不能由检索到的外部文本授予高风险动作权限。
 
-**典型场景**：跨多个知识库的复杂分析、需要计算或最新数据的混合问答、企业内多源数据问答。
+### 多向量与多模态检索（ColBERT / ColPali）
 
-Agentic RAG 增加了工具误用、间接 Prompt Injection、循环失控和成本不可预测风险。生产中应限制允许的数据源、轮数、Token/费用和总时限；每次检索和工具调用都由服务端重新鉴权，高风险动作不能由“检索到的内容”授权。
-
-**与 CRAG/Self-RAG 的关系**：CRAG 和 Self-RAG 可视为 Agentic RAG 的**特定退化形式**——只有一个固定的"评估-纠错"循环；而 Agentic RAG 的工具集和循环结构是开放的。
-
-### 高级 RAG 变体一览
-
-| 变体 | 核心思想 | 适用场景 | 落地复杂度 |
-|------|---------|---------|-----------|
-| **HyDE** | 用假设性回答的 Embedding 检索 | 查询过短或与文档语义差距大 | 低 |
-| **Self-RAG** | 模型自带反思 token | 需要细粒度自我评估，但需微调 | 高（需训练）|
-| **CRAG** | 外挂评估器 + 三档路由 | 通用，对非微调模型友好 | 中 |
-| **Adaptive RAG** | 按查询复杂度路由 | 流量大、查询分布差异大 | 中 |
-| **GraphRAG** | 知识图谱 + 社区摘要 | 全局性问题、跨文档推理 | 高 |
-| **Agentic RAG** | Agent 自主多轮规划 | 复杂、开放式、多源数据 | 高 |
-| **ColBERT v2** | **Late Interaction**（词级延迟交互）| 长文档 / 高 recall 要求 | 中 |
-
-### ColBERT v2 / Late Interaction {#colbert-v2-late-interaction-2026-必知}
-
-**ColBERT**（Stanford 2020 + v2 2022）是和 dense bi-encoder 完全不同的另一条技术路线——**词级别延迟交互**，常被忽视但效果出色。
-
-#### 与传统 dense retrieval 的本质区别
-
-```
-Dense Bi-Encoder（OpenAI / BGE）:
-  Doc:   [token_1, ..., token_N] → Encoder → 1 个向量 (1024d)
-  Query: [token_1, ..., token_M] → Encoder → 1 个向量 (1024d)
-  Score: cos(query_vec, doc_vec)
-  → 把整段文档压成 1 个向量，丢失细粒度信息
-
-ColBERT (Late Interaction):
-  Doc:   [token_1, ..., token_N] → Encoder → N 个向量 (每 token 128d)
-  Query: [token_1, ..., token_M] → Encoder → M 个向量 (每 token 128d)
-  Score: Σ_q max_d (cos(q_vec, d_vec))   ← MaxSim 操作
-  → 保留每个 token 的语义，匹配更精细
-```
-
-**优势**：
-- ✅ 在不少检索基准和长文档场景中优于单向量 Dense，但提升幅度取决于数据集和基线
-- ✅ **OOD 泛化好**（不易被陌生领域打败）
-- ✅ **可解释**（能看到哪个 query token 匹配了 doc 哪个 token）
-
-**劣势**：
-- ❌ 原始 Token 级表示远大于单向量 Dense；ColBERTv2/PLAID 可通过残差压缩等技术降低开销，但仍需专用容量评估
-- ❌ **检索复杂**：需特殊索引（PLAID）
-
-**何时用 ColBERT**：
-- 高 recall 要求的法律 / 医学 / 科研搜索
-- 数据量 < 1000 万文档（再多存储成本顶不住）
-- 已尝试 dense + Reranker 仍然 recall 不够
-
-**主流实现**：[RAGatouille](https://github.com/AnswerDotAI/RAGatouille)（最易用）、Pyserini、Vespa 原生支持。
-
-### 多模态 RAG
-
-将 RAG 扩展到**图文混合**场景：
-
-| 策略 | 说明 | 适用场景 |
-|------|------|----------|
-| **图像描述索引**（Caption Indexing）| 用多模态模型生成图像描述，按文本索引和检索 | 图表、截图类文档 |
-| **多模态 Embedding** | 用 CLIP / SigLIP / Voyage-Multimodal 等模型生成图文统一的 Embedding | 图文混合检索 |
-| **文档解析**（Document Parsing）| 使用 OCR + 版面分析提取图表中的结构化信息 | PDF、扫描件 |
-| **VLM 直接读图**（ColPali / Visual RAG）| 跳过 OCR，VLM 直接看页面截图 | 复杂版面 PDF |
-
-#### 三大主流方案对比（2026）
-
-| 方案 | 代表 | 优势 | 劣势 |
-|------|------|------|------|
-| **Caption + Text RAG** | LlamaIndex Multi-Modal | 与现有 RAG 兼容、容易部署 | 信息损失大、依赖 caption 质量 |
-| **多模态 Embedding** | Voyage Multimodal / Cohere Embed / CLIP 等 | 图文统一表示，可减少 OCR 依赖 | 模型选择、语言和长文档效果需评测 |
-| **ColPali**（2024.6）| ColPali / ColQwen 系列 | 可跳过传统 OCR 流水线，直接检索 PDF 页图像 | 多向量存储大、推理成本高 |
-
-#### ColPali：2024 现象级新范式
-
-**ColPali** = ColBERT 思路 + 视觉 PDF 处理。**直接把 PDF 每页变成图像 + VLM 抽特征**，不再做 OCR / 版面解析。
-
-```python
-# colpali-engine 的最小流程；具体模型与设备参数以当前版本文档为准
-from colpali_engine.models import ColPali, ColPaliProcessor
-
-model_name = "vidore/colpali-v1.3"
-model = ColPali.from_pretrained(model_name).eval()
-processor = ColPaliProcessor.from_pretrained(model_name)
-
-# 索引：处理 PDF 页图像，再由模型生成每页的多向量表示
-image_batch = processor.process_images(pdf_page_images)
-image_embeddings = model(**image_batch)
-
-# 查询：文本 query 同样编码为多向量，再做 late-interaction 打分
-query_batch = processor.process_queries(["营收增长率多少？"])
-query_embeddings = model(**query_batch)
-scores = processor.score_multi_vector(query_embeddings, image_embeddings)
-```
-
-**为什么是突破**：
-- ✅ 保留复杂表格、图表和多栏排版的视觉线索，可减少 OCR/版面解析造成的信息损失
-- ✅ 在 ViDoRe 的部分视觉文档检索任务上优于文本解析基线，但收益依模型、语言、基准版本与文档类型而异
-
-**2026 现状**：对于财务、法律、医学等复杂 PDF，ColPali / ColQwen 值得纳入候选评测；是否采用还要比较 OCR 质量、领域语言、存储、延迟、合规和可解释性。
+- **ColBERT（Late Interaction）**：区别于单向量 Bi-Encoder 把整段压成一个向量，ColBERT 为每个 Token 保留低维向量，查询时用 MaxSim 做词级细粒度匹配。在长文档、高召回或领域外（OOD）场景常优于单向量 Dense，但多向量存储和索引（如 PLAID）开销更大，需按语料规模做容量与延迟压测。
+- **多模态 RAG 与 ColPali**：图文/PDF 场景主要有三条路线——① OCR/版面解析 + 图像 Caption 转文本（易部署，但复杂排版和图表易损）；② 统一多模态 Embedding；③ **ColPali / ColQwen** 等视觉文档检索，直接把 PDF 页面作为图像编码为多向量并做 Late Interaction，可减少 OCR 流水线信息损失，代价是存储与 VLM 推理成本更高。是否采用应在真实 PDF 样本上对比 OCR 质量、语言支持、延迟与合规要求。
 
 ---
 
-### 混合架构：RAG + 长上下文
-
-选型原则见前面的 [RAG vs 长上下文窗口](#rag-vs-长上下文窗口)。两者可以替代部分工作，也可以组合；本节只补充运行约束，不再按语料 Token 数给出固定方案。
-
-#### 选择依据 {#决策树-必背}
-
-先确认可见资料、更新频率、证据覆盖与延迟预算，再用同一问题集比较直接输入、全文搜索、向量检索或混合方案。资料规模只是一个变量，不决定是否需要 GraphRAG、Agent 或重排器。
-
-#### 何时选长上下文 > RAG
-
-| 场景 | 长上下文优势 |
-|------|------------|
-| **完整文档分析**（法律合同审查、学术论文综述）| 可避免切片遗漏，但仍需验证细节覆盖 |
-| **跨章节推理** | 可以保留章节关系，不能保证模型利用所有证据 |
-| **多文档对比**（"对比这 5 份合同的差异")| 资料可装入且有权访问时可作为直接输入基线 |
-| **少样本学习**（few-shot examples）| 直接放 prompt 里 |
-
-#### 何时仍需 RAG
-
-| 场景 | RAG 优势 |
-|------|---------|
-| **超大知识库** | 长上下文也装不下 |
-| **新鲜数据** | 从权威源获取最新版本；检索索引也可能滞后 |
-| **隐私分级** | 读取前强制授权过滤；直接输入资料同样需要授权 |
-| **多源数据** | DB / API / 文档混合 |
-| **成本敏感** | RAG 只送入候选片段，长上下文处理更多输入；实际差异取决于模型价格、缓存命中、检索/重排成本和请求长度 |
-
-#### Prompt Caching：长上下文的成本优化手段
-
-详见 [Prompt Caching](./ai-agents#prompt-caching)——固定知识库前缀命中缓存时可降低输入成本和延迟，但折扣、最小缓存长度、TTL 和失效条件由供应商决定，也不能消除长上下文质量问题。
-
-
+## 生产级 RAG 与权限边界
 
 ### 生产级 RAG 模式
 
 | 模式 | 说明 |
 |------|------|
-| **语义缓存** | 对相似查询缓存结果，减少重复检索和 LLM 调用 |
-| **检索监控** | 追踪检索的 recall、precision，发现退化趋势 |
-| **渐进式索引** | 增量更新知识库，避免全量重建索引 |
-| **A/B 测试** | 对比不同分块策略、检索算法、Prompt 模板的效果 |
+| **缓存分层** | 高频静态问答优先精确缓存；若用语义缓存必须把租户/权限上下文和知识版本纳入缓存键 |
+| **检索监控** | 持续追踪离线 Recall@K、nDCG 与在线零结果率、引用点击和人工抽检分数 |
+| **渐进式索引** | 增量同步文档新增、修改与删除（含权限变更），避免全量重建滞后 |
+| **受控 A/B 测试** | 固定评测集单变量对比分块、检索权重、重排器与 Prompt 变更 |
 
 ### 权限过滤与信任边界
 
@@ -884,7 +659,7 @@ class SimpleRAGPipeline:
 
 <div class="dig-questions">
   <div class="dig-questions__header">
-    <span>📝 面试真题</span>
+    <span>📝 高频追问与模拟面试题</span>
     <span style="font-size: 12px; opacity: 0.8;">3 道高频</span>
   </div>
   <div class="dig-questions__item">
@@ -901,28 +676,26 @@ class SimpleRAGPipeline:
   </div>
 </div>
 
-## 面试真题详解
+## 高频追问与模拟面试题
 
 ### Q1：请描述 RAG 的核心架构和工作流程
 
 **要点**：
 
-RAG 系统分为**离线索引**和**在线查询**两个阶段：
+RAG 系统通常分为**离线索引（或数据源准备）**和**在线检索生成**两个阶段：
 
 **离线索引阶段**：
-1. **文档加载**：从各种数据源（PDF、数据库、网页等）获取原始文档
-2. **文档分块**：将长文档按策略切分为语义完整的小块（通常 256~1024 Token）
-3. **向量化**：使用 Embedding 模型将每个分块转换为稠密向量
-4. **存储**：将向量和原始文本存入向量数据库，建立索引
+1. **文档加载与清洗**：从 PDF、数据库、知识库、网页等抽取文本及权限/版本元数据
+2. **文档分块**：结合文档结构与评测结果切分为适当粒度的片段，并保留来源和 ACL 元数据
+3. **建立索引**：按路线构建倒排索引（BM25/全文）、向量索引（Embedding + ANN），或两者并行
 
 **在线查询阶段**：
-1. **查询向量化**：将用户问题通过同一个 Embedding 模型转换为向量
-2. **向量检索**：在向量数据库中搜索与查询最相似的 Top-K 个文档片段
-3. **（可选）重排序**：使用 Cross-Encoder 对候选结果精排
-4. **Prompt 构建**：将检索到的文档片段拼接进 Prompt 的上下文部分
-5. **LLM 生成**：大语言模型基于上下文生成最终回答
+1. **权限绑定与查询编码**：从可信身份派生 ACL 过滤条件；采用稠密检索时编码查询向量
+2. **检索与融合**：在授权范围内执行检索（全文、向量或混合检索）
+3. **（可选）重排序**：使用 Cross-Encoder 对候选片段精排，再按上下文预算截断
+4. **Prompt 构建与生成**：把证据片段连同来源标识送入 LLM 生成回答并附带引用
 
-**核心设计要点**：查询和文档必须使用同一个 Embedding 模型，确保在相同的向量空间中计算相似度。
+**核心设计要点**：采用稠密向量检索时，查询与文档需要使用**共享兼容向量空间的编码器**（可以是同一模型，也可以是专门配对训练的非对称查询/文档编码器，或按模型要求使用对应的 query/passage 前缀）；同时 RAG 并不绑定向量数据库，BM25、全文索引或结构化查询同样是合法且常见的检索路线。
 
 ---
 
@@ -941,7 +714,7 @@ RAG 系统分为**离线索引**和**在线查询**两个阶段：
 **结合方式（混合检索）**：
 
 1. **并行检索**：同时执行稠密检索和稀疏检索
-2. **分数融合**：使用 RRF（Reciprocal Rank Fusion）或加权求和合并排名
+2. **分数融合**：使用 RRF（Reciprocal Rank Fusion）或经校准的加权融合合并排名
 3. **（可选）重排序**：对融合后的结果使用 Cross-Encoder 精排
 
 混合检索的收益和权重没有通用数值。应在标注查询集上比较 Dense、Sparse、RRF/加权融合以及 Reranker 的 Recall@K、nDCG、P95 延迟和成本；精确标识符密集的语料可能需要更高的稀疏权重。
@@ -952,24 +725,22 @@ RAG 系统分为**离线索引**和**在线查询**两个阶段：
 
 **要点**：
 
-RAG 系统的评估需要覆盖检索和生成两个维度，核心指标包括：
+RAG 评估需要把**离线检索指标**、**框架上下文指标**、**生成指标**和**安全红线**分开报告，避免口径混用：
 
-**检索维度**：
-- **Context Precision（上下文精确率）**：检索到的 Top-K 文档中，真正与问题相关的占比。高精确率意味着检索噪声少
-- **Context Recall（上下文召回率）**：所有相关文档被成功检索到的比例。高召回率意味着不会遗漏关键信息
+**离线检索维度（基于相关文档/片段标注）**：
+- **Precision@K / Recall@K**：分别衡量前 K 条返回结果中相关条目的占比，以及全部标注相关条目进入前 K 的覆盖率（注意统一文档级或 Chunk 级分母，并对重复 ID 去重）
+- **MRR / nDCG@K**：衡量相关证据是否排在靠前位置
 
-**生成维度**：
-- **Faithfulness（忠实度）**：生成的回答是否完全基于检索到的上下文，不包含模型自行编造的信息。这是衡量幻觉问题的核心指标
-- **Answer Relevancy（回答相关性）**：生成的回答与用户原始问题的相关程度
+**框架上下文维度（如 RAGAS）**：
+- **Context Precision**：**排名敏感**的上下文精确度，衡量相关片段在返回序列中是否排在更前面（不等同于不看排序的简单命中占比）
+- **Context Recall**：衡量参考答案中的关键事实有多少能被检索到的上下文所支撑（不同于基于相关文档列表计算的 Recall@K）
 
-**端到端指标**：
-- **Answer Correctness（回答正确性）**：最终回答与标准答案的匹配程度
+**生成与安全维度**：
+- **Faithfulness（忠实度）**：生成的回答是否严格有据可查、不越出上下文编造
+- **Answer Relevancy / Correctness**：回答是否切题、最终结论是否正确，以及引用是否真正支撑对应主张
+- **ACL Leakage Rate**：越权文档被召回、引用或跨租户缓存命中的比例（上线硬红线为 0）
 
-**评估方法**：
-1. 构建包含问题、标准答案、相关文档的评测集
-2. 使用 RAGAS 等框架自动计算各项指标
-3. 结合人工评估判断回答质量
-4. 建立持续评估机制，监控系统在生产环境中的表现
+**评估落地**：固定评测集应覆盖可回答、不可回答（拒答）、多跳、精确标识符与越权负向用例；离线检索用确定性脚本计算，LLM-as-Judge 辅助评估生成质量并配合人工抽检，按失败层定位问题后再做单变量调优。
 
 ---
 

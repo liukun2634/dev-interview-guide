@@ -38,24 +38,31 @@ redo log 是**物理日志**，记录的是"对某个数据页的某个偏移量
 
 #### 循环写结构
 
-redo log 以固定大小的文件组循环写入，默认包含两个文件：`ib_logfile0` 和 `ib_logfile1`。
+redo log 以固定总容量循环写入。在 **MySQL 8.0.30+ / 8.4** 中，redo log 改为存放在数据目录的 `#innodb_redo` 子目录中，由一组动态管理的重做日志文件（如 `#ib_redo*`）组成，并通过 `innodb_redo_log_capacity` 统一控制总容量；在 **MySQL 8.0.30 之前**，默认采用固定文件组（如 `ib_logfile0`、`ib_logfile1`）。
 
 ```
-+------------------+------------------+
-|   ib_logfile0    |   ib_logfile1    |
-+------------------+------------------+
-     ^                        ^
-  checkpoint               write pos
+           已写入待刷脏（已占用区）
+        ┌────────────────────────┐
++-------v------------------------v------+
+|       |////////////////////////|      |
++-------+------------------------+------+
+        ^                        ^
+     checkpoint               write pos
+  ◄──── 可写区（剩余空闲空间，循环绕回）────►
 ```
 
-- **write pos**：当前写入位置，向后推进。
-- **checkpoint**：已经持久化到磁盘的位置，向后推进。
-- write pos 和 checkpoint 之间的空间是可写区域。
-- 若 write pos 追上 checkpoint，说明日志写满，必须先推进 checkpoint（即将脏页刷盘）才能继续写。
+- **write pos**：当前 redo log 写入推进的位置。
+- **checkpoint**：已推进的检查点位置，代表此位置之前的修改对应的数据页已刷回磁盘，日志空间可以被覆盖复用。
+- **checkpoint 到 write pos 之间**是已写入但对应脏页尚未完全刷盘的**已占用区域**；**write pos 顺时针绕回至 checkpoint 之间**的剩余空间才是**可写区域**。
+- 若 write pos 追上 checkpoint，说明可写空间耗尽，必须先推进 checkpoint（触发脏页刷盘）才能继续写入。
 
 #### 崩溃恢复原理
 
-MySQL 重启后，InnoDB 会扫描 redo log，将 checkpoint 之后所有已提交但未落盘的操作重新执行一遍，保证数据不丢失。
+MySQL 异常重启后，InnoDB 的崩溃恢复并非“只重放已提交事务”，而是分阶段协同恢复：
+1. **前滚（Redo）**：从最近一次 checkpoint 开始扫描并重放 redo log，将未落盘的数据页（包括 undo 页本身）恢复到崩溃前的物理状态。
+2. **回滚与 2PC 裁决（Undo + Binlog）**：对未进入提交阶段的活跃事务，利用恢复后的 undo log 执行回滚；对处于 `prepare` 状态的内部两阶段提交事务，则核对 binlog 中是否存在对应的完整 XID——存在则补做提交，不存在则通过 undo log 回滚。
+
+> 只有在 `innodb_flush_log_at_trx_commit=1`、`sync_binlog=1`（俗称“双 1”）且底层存储/文件系统真实执行刷盘的前提下，已提交事务才能保证崩溃不丢失且 redo log 与 binlog 保持一致。
 
 #### innodb_flush_log_at_trx_commit
 
@@ -85,7 +92,7 @@ MySQL 重启后，InnoDB 会扫描 redo log，将 checkpoint 之后所有已提�
   ┌─── Flush 阶段 ───┐   把多个事务的 binlog 一起写到内核缓存
   ┌─── Sync 阶段 ────┐   一次 fsync 把多个事务的 binlog 一起刷盘
   ┌── Commit 阶段 ──┐   一次性 commit 所有事务
-  → 一次 fsync 处理 N 个事务 → TPS 提升 5-10x
+  → 将多笔并发事务合并为一次 fsync，显著缓解高并发写场景下的磁盘刷盘瓶颈（实际增益取决于并发度与存储 fsync 延迟）
 ```
 
 #### 双写缓冲（Double Write Buffer）
@@ -114,23 +121,27 @@ MySQL 重启后，InnoDB 会扫描 redo log，将 checkpoint 之后所有已提�
 
 | 格式 | 记录内容 | 大小 | 主从一致性 | 适用 |
 |------|---------|------|---------|------|
-| **STATEMENT** | 原始 SQL 语句 | 小 | **可能不一致**（`NOW()` / 自增 ID / 触发器）| 已不推荐 |
-| **ROW**（默认 5.7+）| **每行**修改前后的镜像 | 大（UPDATE 1000 行写 1000 条）| **强一致** | **生产首选** |
+| **STATEMENT** | 原始 SQL 语句 | 小 | **可能不一致**（`UUID()`、`SYSDATE()`、无 `ORDER BY` 的 `UPDATE ... LIMIT` 等非确定性操作）| 已不推荐 |
+| **ROW**（默认 5.7+）| **每行**修改前后的镜像 | 大（UPDATE 1000 行写 1000 条）| **行级回放确定性强** | **生产首选** |
 | **MIXED** | 自动选择：默认 STATEMENT，遇到不确定函数切换 ROW | 中 | 比 STATEMENT 好 | 兼容旧版 |
 
 #### 为什么 ROW 比 STATEMENT 强
 
 ::: tip 💡 经典坑：STATEMENT 主从不一致
 
-```sql
--- 主库
-INSERT INTO orders (id, created_at) VALUES (NULL, NOW());
+注意：`NOW()` 在 STATEMENT 格式下通常**不会**直接导致不一致，因为 MySQL 会在 binlog 事件前写入 `SET TIMESTAMP=...` 来固定语句执行时间。真正容易导致主从数据漂移的是**非确定性函数或依赖物理扫描顺序的语句**，例如 `UUID()`、`SYSDATE()`，或没有 `ORDER BY` 的 `UPDATE ... LIMIT`：
 
--- STATEMENT binlog 记录: INSERT ... VALUES (NULL, NOW())
--- 从库 5 分钟后回放 → NOW() 返回不同值！
---                  → 自增 ID 也可能不同（如果有并发）
--- ROW binlog 记录: INSERT INTO orders SET id=1234, created_at='2026-06-04 10:00:01'
--- 从库回放 → 完全一致
+```sql
+-- 主库（STATEMENT 格式）
+INSERT INTO orders (id, token) VALUES (NULL, UUID());
+-- 或者：
+UPDATE orders SET status = 1 WHERE status = 0 LIMIT 10;
+
+-- STATEMENT binlog 记录原始 SQL：
+-- 从库回放 UUID() 会生成完全不同的字符串；
+-- 没有 ORDER BY 的 LIMIT 在主从物理存储或索引扫描顺序不同时，可能更新到不同的 10 行！
+-- ROW binlog 记录具体受影响行的主键与列镜像：
+-- 从库按行精确重放，主从结果一致
 ```
 
 :::
@@ -141,7 +152,7 @@ ROW 格式下，**`UPDATE orders SET status=1 WHERE shop_id=999`** 如果影响 
 
 **缓解**：
 - 大批量操作**手动分批**（每批 1000 行）
-- 配置 `binlog_row_image=MINIMAL`（只记录主键 + 变更列，省 50% 体积）
+- 配置 `binlog_row_image=MINIMAL`（只记录定位行所需的列 + 实际变更列，宽表场景可显著降低日志体积）
 - 大表更新走专门的归档/数据库任务，不走主从
 
 ---
@@ -200,8 +211,8 @@ binlog 属于 **MySQL Server 层**，与存储引擎无关，所有引擎（Inno
 
 | 格式 | 记录内容 | 优点 | 缺点 |
 |------|----------|------|------|
-| Statement | 原始 SQL 语句 | 日志量小 | 含不确定函数（如 `NOW()`）可能主从不一致 |
-| Row | 每行数据的前后变化 | 精确，主从强一致 | 日志量大 |
+| Statement | 原始 SQL 语句 | 日志量小 | 含非确定性操作（如 `UUID()`、`SYSDATE()`、无 `ORDER BY` 的 `LIMIT`）可能导致主从不一致 |
+| Row | 每行数据的前后变化 | 精确，行级回放确定性强 | 日志量大 |
 | Mixed | 自动选择 Statement/Row | 折中 | 复杂度较高 |
 
 **MySQL 5.7.7+ 默认使用 Row 格式**，主从复制更可靠。
@@ -222,15 +233,20 @@ binlog 属于 **MySQL Server 层**，与存储引擎无关，所有引擎（Inno
 3. 主库将 binlog 发送给从库，从库写入 **relay log（中继日志）**。
 4. 从库的 **SQL 线程**读取 relay log，逐条回放，完成数据同步。
 
-#### 三种主从复制模式（必背）
+#### 三种主从复制模式
 
-| 模式 | 主库何时返回成功 | 数据安全性 | 性能 | 适用 |
+| 模式 | 主库何时返回成功 | 数据安全性与边界 | 性能 | 适用 |
 |------|---------------|---------|------|------|
-| **异步复制**（默认）| 主库 commit 立刻返回，不等从库 | **可能丢数据** | 最快 | 通用 |
-| **半同步复制**（5.5+ `rpl_semi_sync`）| 主库等**至少 1 个从库**写入 relay log 才返回 | **几乎不丢**（除非全部从库都挂）| 中 | **生产推荐** |
-| **组复制 / MGR**（5.7+ Group Replication）| 多副本 Paxos 共识 | 强一致 | 最慢 | 金融、强一致场景 |
+| **异步复制**（默认）| 主库 commit 立刻返回，不等从库 | 主库宕机可能丢失未同步事务 | 最快 | 通用 |
+| **半同步复制**（5.5+ `rpl_semi_sync`）| 主库等**至少 1 个从库**收到并写入 relay log（并刷盘，取决于从库配置）后返回 | **降低丢数概率，但并非强一致或绝对不丢**：超时后会退化为异步复制，且依赖 `AFTER_SYNC` / `AFTER_COMMIT` 配置 | 中 | 多数要求低 RPO 的生产场景 |
+| **组复制 / MGR**（5.7+ Group Replication）| 多数派节点基于 Paxos（XCom）达成共识 | 强一致（满足多数派容错前提下） | 较慢 | 金融、高一致场景 |
 
-::: warning ⚠️ 异步复制的"幽灵数据"问题
+::: warning ⚠️ 半同步复制的两个关键边界
+
+> 1. **超时退化**：半同步配置了 `rpl_semi_sync_master_timeout`（例如 1000ms），若从库网络抖动或全部不可达导致等待超时，主库会**退化为异步复制**，此时主库宕机仍会丢失数据，因此“ROW + 半同步”并不等价于分布式强一致或“几乎不丢”。
+> 2. **`AFTER_SYNC` vs `AFTER_COMMIT`**：
+>    - `AFTER_COMMIT`（早期模式）：主库先在存储引擎提交，再等从库 ACK；若等待期间主库崩溃，**本机其他会话可能已读到这条未同步到从库的提交**（出现“幻读/幽灵读”）。
+>    - `AFTER_SYNC`（MySQL 5.7+ 默认，又称增强半同步 / lossless semi-sync）：主库写 binlog 后先等从库 ACK，收到后再在存储引擎提交，避免了崩溃前其他会话读到未复制事务的问题
 
 > 主库 commit 后立刻挂掉 → 还未发到从库 → 从库被切为新主库 → **旧主库恢复后会有"超前数据"** 必须丢弃，否则脑裂。
 >
@@ -285,9 +301,10 @@ mysql> SHOW ENGINE INNODB STATUS\G    # 看锁等待
 | **大表无主键的 ROW 格式更新** | binlog 中每行变更要全表扫描定位 | **所有表必须有主键** |
 | **网络抖动 / 跨机房** | I/O 线程读 binlog 慢 | 改异步、就近从库 |
 
-::: tip 💡 面试黄金回答
+::: tip 💡 条件变化与排查追问
 
-> **"主从延迟的本质有两层：① IO 线程拉 binlog 慢（通常是网络问题）；② SQL 线程回放慢（最常见原因——大事务、缺索引、单线程）。优化优先级：① 升级 MySQL 8.0 用 WRITESET 并行复制；② 业务拆大事务；③ 从库建相同索引；④ 所有表必须有主键（ROW 格式下无主键 = 全表扫描）。Seconds_Behind_Master 不准，真实延迟看 performance_schema.replication_applier_status。"**
+- **怎么区分延迟卡在 IO 线程还是 SQL 线程？** 先比对主库当前 binlog 位点与从库 `Master_Log_File/Read_Master_Log_Pos`（反映 IO 接收进度）以及 `Exec_Master_Log_Pos`（反映 SQL 回放进度），同时用 `performance_schema.replication_applier_status_by_worker` 查看各 worker 真实应用延迟，避免只看容易失真的 `Seconds_Behind_Master`。
+- **开启 `WRITESET` 并行复制后为什么还是慢？** 如果主库存在单条大事务（例如一次更新百万行）或大量热点行冲突，事务间仍需串行等待；此外，ROW 格式下缺少主键或唯一索引会导致从库回放退化为全表扫描。
 
 :::
 
@@ -351,7 +368,7 @@ MySQL 重启时，会扫描 redo log 中处于 **prepare** 状态的记录，并
 | prepare | 没有 | 回滚事务（rollback） |
 | commit | - | 直接提交 |
 
-这个逻辑保证了 redo log 和 binlog 的最终一致性。
+> **关键前提**：上述崩溃一致性结论依赖“双 1”持久化配置——`innodb_flush_log_at_trx_commit=1` 与 `sync_binlog=1`——以及底层磁盘/存储设备正确履行 `fsync` 落盘语义。如果将 `sync_binlog` 设为 0 或大于 1，崩溃时仍可能出现主库已提交（或备库未收到）而 binlog 丢失的情况。
 
 ---
 
@@ -425,8 +442,8 @@ MySQL 重启时，会扫描 redo log 中处于 **prepare** 状态的记录，并
 ```mermaid
 graph TD
     A["binlog 格式选择"]
-    A --> B["STATEMENT\n记录SQL语句本身\n文件小，但不确定性函数不安全\n（NOW/UUID导致主从不一致）"]
-    A --> C["ROW\n记录行数据变更（before/after镜像）\n文件大，但精确\n主从一致性最好"]
+    A --> B["STATEMENT\n记录SQL语句本身\n文件小，但非确定性操作不安全\n（UUID/SYSDATE/无ORDER BY的LIMIT）"]
+    A --> C["ROW\n记录行数据变更（before/after镜像）\n文件大，但行级回放确定性强"]
     A --> D["MIXED\n自动判断：\n普通SQL用STATEMENT\n不确定函数/特殊情况自动切换ROW"]
 
     style C fill:#dcfce7,stroke:#16a34a
@@ -434,8 +451,8 @@ graph TD
 
 | 格式 | 文件大小 | 主从一致性 | 可读性 | 推荐 |
 |------|---------|-----------|--------|------|
-| STATEMENT | 小 | ❌（UUID/NOW()不安全） | 好 | 调试用 |
-| ROW | 大 | ✅ 精确 | 差（需工具解析） | **生产推荐** |
+| STATEMENT | 小 | ❌（`UUID()`/`SYSDATE()`/无 `ORDER BY` 的 `LIMIT` 等不安全） | 好 | 调试用 |
+| ROW | 大 | ✅ 行级精确回放 | 差（需工具解析） | **生产推荐** |
 | MIXED | 中 | 基本可靠 | 中 | 兼容旧系统 |
 
 > MySQL 5.7.7+ 默认 ROW 格式。ROW 格式下每行变更都记录前后镜像，数据恢复和主从复制最可靠。
@@ -496,4 +513,4 @@ A: undo log（回滚日志）有两个核心作用：① **事务回滚**——�
 
 **Q: MySQL如何保证崩溃恢复后数据不丢失？**
 
-A: 通过 redo log 的 WAL（Write-Ahead Logging）机制：事务提交前必须先将 redo log 刷到磁盘（`innodb_flush_log_at_trx_commit=1`），即使数据页还在 Buffer Pool 中。崩溃恢复步骤：① 读取 redo log，前滚重放未落盘的已提交事务；② 通过 undo log 回滚未提交的事务。配合两阶段提交（redo log prepare → 写binlog → redo log commit），确保 redo log 和 binlog 最终一致。
+A: 在满足 `innodb_flush_log_at_trx_commit=1`、`sync_binlog=1` 以及底层存储真实落盘的前提下，通过 redo log 的 WAL（Write-Ahead Logging）与两阶段提交共同保证：事务提交前先将 redo log 和 binlog 按两阶段顺序刷盘，即使数据页还在 Buffer Pool 中也不会丢失已提交结果。崩溃恢复时：① 从最近 checkpoint 重放 redo log，恢复页状态（包含 undo 页）；② 对未提交事务用 undo log 回滚；③ 对处于 `prepare` 状态的事务按 binlog 中是否存在完整 XID 决定补提交还是回滚。

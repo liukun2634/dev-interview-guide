@@ -93,29 +93,29 @@ UPDATE users SET age=30 WHERE id=1;
 
 特点:
   - 每次更新都"插入新版本 + 标记旧版本死亡"
-  - 不需要 undo log（旧版本就在原表）
-  - 旧事务直接读旧 tuple（更快）
-  - 副作用: 表会膨胀 → 必须 VACUUM 清理
+  - 不需要 undo log（旧版本保留在堆表中）
+  - 事务读取时根据快照与元组的 xmin/xmax 判断可见性
+  - 副作用: 死亡元组累积导致表膨胀 → 必须依赖 VACUUM 清理
 ```
 
 **对比含义**：
 
-| 维度 | MySQL（in-place）| PostgreSQL（append-only）|
+| 维度 | MySQL InnoDB（in-place + undo）| PostgreSQL（append-only 多版本元组）|
 |------|----------------|------------------------|
-| **更新性能** | 快（数据页原地改）| 略慢（写新元组）|
-| **历史读性能** | **慢**（跳 undo 链）| **快**（旧元组就在表里）|
-| **回滚** | **快**（undo log 反向）| 慢（需扫描标记）|
-| **死亡元组清理** | 不需要（undo 自动）| **VACUUM 必备** |
-| **HOT 长事务** | undo 段可能爆炸 | **表膨胀严重** |
+| **更新代价** | 数据页原地修改 + 写 undo；仅变更列对应的二级索引需要更新 | 写入新元组；未改索引列可走 **HOT 更新**避免改索引，但一旦修改索引列或堆页空间不足，**所有二级索引**都需追加新指针（写放大）；两者孰快取决于负载与索引数量，不能一概而论 |
+| **历史读代价** | 需沿 `roll_ptr` 顺着 undo 版本链回溯 | 旧元组位于堆表内无需跳 undo，但若存在大量死亡元组或表膨胀，扫描可见性检查也会带来额外读放大，并非在所有场景都更快 |
+| **回滚机制** | 需反向重放 undo log（大事务回滚耗时长） | **近乎瞬时**：只需在事务状态日志（CLOG / `pg_xact`）中将该事务标记为 Aborted，**并非“扫描标记”**；后续查询遇到该事务元组时核对 CLOG 并顺带写页内 **hint bit**，死亡元组留待 VACUUM 回收 |
+| **死亡版本清理** | 后台 purge 线程回收不再被 ReadView 引用的 undo | **VACUUM 必备**（清理死亡元组并更新 FSM/VM） |
+| **长事务影响** | undo 段膨胀，历史版本链过长 | 阻止 VACUUM 推进，导致**表与索引膨胀** |
 
-::: warning ⚠️ PostgreSQL VACUUM 是 2026 面试必问
+::: warning ⚠️ PostgreSQL VACUUM 的真实作用与边界
 
-> **VACUUM 是 PG 的"必要之恶"**——清理死亡元组、回收空间、防止 XID 回绕灾难。
+> **VACUUM 负责清理死亡元组并防止 XID 回绕，但普通 `VACUUM` 与 `VACUUM FULL` 行为截然不同**：
 >
-> ① **AUTOVACUUM**（默认开）：后台自动清理；
-> ② **VACUUM FULL**：重建表，锁表慢，少用；
-> ③ **长事务杀手**：长事务阻止 VACUUM 清理 → 表膨胀爆炸；
-> ④ **XID 回绕**：32 位事务 ID 用完会数据丢失，**生产必须监控** `pg_stat_activity` + `pg_database.datfrozenxid`。
+> ① **普通 `VACUUM` / `AUTOVACUUM`**（默认开启）：主要将死亡元组占用的页内空间**标记为表内可复用**（更新 Free Space Map / Visibility Map），**通常不会把磁盘空间直接归还给操作系统**（仅当表文件末尾存在连续空页且拿到短锁时才可能截断）；
+> ② **`VACUUM FULL`**：会加 `ACCESS EXCLUSIVE` 表级排他锁并整表重写，才会真正收缩文件并归还 OS 空间（线上大表慎用，常改用 `pg_repack` 在线重组）；
+> ③ **长事务杀手**：长事务会拉低可清理的事务水位，导致死亡元组无法回收、表持续膨胀；
+> ④ **XID 回绕**：32 位事务 ID 接近回绕上限时必须完成 freeze，生产需持续监控 `pg_stat_activity` 与 `pg_database.datfrozenxid`。
 
 :::
 
@@ -152,7 +152,7 @@ SELECT * FROM products WHERE (data->>'price')::INT > 800;
 |------|---------|---------|
 | **点查 by JSON 字段** | 与 MongoDB 持平（GIN 索引）| - |
 | **复杂关系 JOIN** | **强**（PG 本职）| 弱（$lookup 慢）|
-| **事务** | **强 ACID** | 多文档事务慢 10× |
+| **事务** | **强 ACID** | 多文档分布式事务开销更高 |
 | **聚合分析** | **窗口函数 + CTE** | Aggregation Pipeline |
 | **运维** | 同 PG | 单独维护 |
 
@@ -223,14 +223,17 @@ CREATE MATERIALIZED VIEW mv_daily_sales AS
 SELECT date_trunc('day', created_at) AS day, SUM(amount) AS total
 FROM orders GROUP BY 1;
 
--- 刷新（可选 CONCURRENTLY 不锁读）
+-- ⚠️ CONCURRENTLY 刷新的硬性前提：物化视图上必须至少有一个不带 WHERE 条件的 UNIQUE 索引
+CREATE UNIQUE INDEX idx_mv_daily_sales_day ON mv_daily_sales (day);
+
+-- 并发刷新（不阻塞并发读；依赖上面的唯一索引对比新旧行差异）
 REFRESH MATERIALIZED VIEW CONCURRENTLY mv_daily_sales;
 
 -- 查询时性能等同表
 SELECT * FROM mv_daily_sales WHERE day > '2026-01-01';
 ```
 
-**面试加分**："MySQL 没有物化视图，常用 PG 这一项做报表预聚合，比应用层重新算快 10-100×"。
+**工程价值**：MySQL 原生不支持物化视图，PostgreSQL 常用物化视图做报表预聚合，避免高频查询反复执行重度多表聚合；若未建唯一索引，则只能执行普通 `REFRESH MATERIALIZED VIEW`（刷新期间会阻塞读）。
 
 ### 5. 分区表（Partitioning）
 
@@ -262,6 +265,9 @@ INSERT INTO tags VALUES (1, ARRAY['vip','engineer','beijing']);
 SELECT * FROM tags WHERE 'vip' = ANY(labels);
 
 -- Range 类型（时间范围、IP 范围）
+-- ⚠️ 整数列默认没有 GiST 操作符类，必须先安装 btree_gist 扩展才能在同一 GiST 排除约束中组合 INT 与 TSTZRANGE
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
 CREATE TABLE bookings (
     room_id INT,
     during TSTZRANGE,
@@ -295,33 +301,32 @@ WHERE o.created_at > '2026-01-01';
 
 ---
 
-## PostgreSQL 17 新特性（2024.9 发布，2026 必懂）
+## PostgreSQL 17 / 18 新特性速览
 
-| 特性 | 价值 |
-|------|------|
-| **UUID v7 原生支持** | `uuidv7()` 内置函数，时序有序 + 无冲突 |
-| **流式 IO 重写** | Sequential Scan 提速 30-50% |
-| **`pg_basebackup` 增量备份** | 备份只复制变化部分 |
-| **VACUUM 内存效率改进** | 大表 VACUUM 内存占用大幅降低 |
-| **MERGE 增强**（RETURNING）| 一条 MERGE 同时返回插入/更新行 |
-| **JSON_TABLE** | 把 JSONB 解析为关系表（SQL 标准）|
-| **逻辑复制改进**（failover slots）| 灾难恢复更平滑 |
-| **planner 改进** | 复杂查询性能改进 |
+| 特性 | 引入版本 | 价值 |
+|------|----------|------|
+| **流式 I/O 重写** | PG 17 | Sequential Scan 与 `ANALYZE` 顺序预读更高效 |
+| **`pg_basebackup` 增量备份** | PG 17 | 结合 WAL summary 只备份变化数据块 |
+| **VACUUM 内存结构改进（TidStore）** | PG 17 | 大表 VACUUM 内存占用降低且突破旧版 1GB 上限 |
+| **`MERGE ... RETURNING`** | PG 17 | 一条 MERGE 同时返回插入/更新/删除行 |
+| **`JSON_TABLE`** | PG 17 | 按 SQL 标准把 JSONB 投影为关系行 |
+| **逻辑复制 failover slots** | PG 17 | 主从切换后逻辑订阅断点更易平滑接续 |
+| **原生 `uuidv7()` 函数** | **PG 18** | 内置时间有序 UUID v7（PG 17 原生仅含 `gen_random_uuid()` 即 UUID v4，使用 UUID v7 需扩展如 `pg_uuidv7`） |
 
 **示例**：
 
 ```sql
--- UUID v7 原生
+-- UUID v7 原生函数（PostgreSQL 18+；PG 17 需通过扩展实现）
 SELECT uuidv7();   -- 0190fb7e-...（前缀含时间戳，天然有序）
 
--- JSON_TABLE（SQL 标准）
+-- JSON_TABLE（PostgreSQL 17+，SQL 标准）
 SELECT jt.*
 FROM products,
   JSON_TABLE(data, '$.tags[*]' COLUMNS (
     tag TEXT PATH '$'
   )) jt;
 
--- MERGE + RETURNING
+-- MERGE + RETURNING（PostgreSQL 17+）
 MERGE INTO inventory t USING orders s ON t.product_id = s.product_id
 WHEN MATCHED THEN UPDATE SET qty = t.qty - s.qty
 WHEN NOT MATCHED THEN INSERT (product_id, qty) VALUES (s.product_id, -s.qty)
@@ -458,22 +463,15 @@ CREATE SUBSCRIPTION sub_orders
 
 ---
 
-## 黄金答题模板（必背）
+## 选型权衡与条件变化追问
 
-> **面试官：新项目你选 MySQL 还是 PostgreSQL？**
->
-> **答**：**2026 默认首选 PostgreSQL**——除非有 3 个具体场景：① 团队已深度 MySQL 化；② 计划迁 TiDB / OceanBase；③ 现有系统不重写。
->
-> **PG 优势**：
-> ① **扩展生态爆炸**——pgvector（RAG 必备）+ TimescaleDB（时序）+ PostGIS（GIS）+ Citus（分布式），"**一个 PG 解决 80% 数据需求**"；
-> ② **JSONB 替代 MongoDB**——还有 ACID 事务，复杂关系不用 $lookup；
-> ③ **企业级 SQL**——CTE 递归 / 窗口函数 / 物化视图 / 分区 / 数组 / Range，MySQL 多年才补齐；
-> ④ **MVCC 设计先进**——append-only 元组让历史读快、回滚有代价但 VACUUM 解决；
-> ⑤ **PG 17 新红利**——`uuidv7()`、流式 IO、增量备份、JSON_TABLE。
->
-> **MVCC 差异（必背）**：MySQL **in-place + undo log**（更新快、历史读慢）；PG **append-only 多版本元组**（更新略慢、历史读快、必须 VACUUM 防表膨胀）。
->
-> **必踩坑**：① **VACUUM** 长事务阻塞会让表膨胀爆炸；② **XID 32 位回绕** 必须监控；③ **HOT UPDATE** 优化要求所有索引列不变；④ 默认 `max_connections=100` 高并发场景需用 **PgBouncer** 连接池。
+新项目在 MySQL 与 PostgreSQL 之间做选择时，核心看**业务数据形态、查询复杂度与团队运维栈**：若需要丰富 SQL 能力（CTE、窗口函数、物化视图、Range/数组）、JSONB 混合存储或扩展生态（pgvector、PostGIS、TimescaleDB），PostgreSQL 往往更省组件；若团队已有成熟的 MySQL 运维体系或明确面向 TiDB / OceanBase 等 MySQL 协议生态，则延续 MySQL 成本更低。
+
+**条件变化追问：**
+- **高并发高频 UPDATE 同一批热点行时，PG 为什么容易出现性能抖动？** 如果更新修改了索引列，或者堆页空余空间不足以触发 **HOT（Heap-Only Tuple）更新**，每次 UPDATE 都会写入新元组并同步更新该表的全部二级索引，产生写放大与死亡元组堆积；需要合理设置 `fillfactor`、避免冗余索引并调优 `autovacuum`。
+- **执行了普通 `VACUUM` 之后，为什么磁盘占用几乎没降？** 普通 `VACUUM` 只负责将死亡元组空间标记为**表内可复用**（供后续插入/更新重用），一般不把空间退还操作系统；若要真正缩小物理文件，需在低峰评估 `pg_repack`（在线）或 `VACUUM FULL`（锁表重建）。
+- **大事务回滚时，PG 为什么几乎瞬间完成？** PG 通过在 CLOG（`pg_xact`）中把事务状态标记为 Aborted 完成回滚，不需要像 InnoDB 那样逐条逆向回放 undo log；代价转移到了后续读取设置 hint bit 以及后台 VACUUM 清理死亡元组。
+- **高并发短连接压测 PG 为什么容易打满连接？** PG 采用进程模型且默认 `max_connections` 较低（常见 100），进程过多会带来上下文切换与内存开销，生产高并发场景通常前置 **PgBouncer** 连接池。
 
 ---
 

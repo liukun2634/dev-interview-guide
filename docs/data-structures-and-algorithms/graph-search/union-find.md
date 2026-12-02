@@ -64,9 +64,9 @@ rank:   [0, 0, 0, 0, 0]
 
 **`isConnected(x, y)`**：判断 `find(x) == find(y)` 即可。
 
-### 第三步：路径压缩为什么重要
+### 第三步：路径压缩 + 按秩合并缺一不可
 
-不做路径压缩，极端场景（所有 union 都是链式的）下树会退化为链：
+不做优化，极端场景（所有 `union` 都是链式的）下树会退化为链：
 
 $$
 0 \to 1 \to 2 \to 3 \to \cdots \to n
@@ -74,7 +74,9 @@ $$
 
 此时 `find(0)` 需要遍历 $n$ 步，复杂度 $O(n)$。
 
-加上路径压缩后，每次 `find` 都会把访问过的节点直接接到根节点，摊销后单次操作复杂度降到 $O(\alpha(n))$，其中 $\alpha$ 是阿克曼函数的反函数——实际应用中不超过 4，可以视为常数。
+- **只做路径压缩（不按秩/按大小合并）**：并不能保证均摊 $O(\alpha(n))$，最坏序列下均摊复杂度是 $O(\log n)$（精确上界依赖操作次数与节点数之比）。此外，在首次压缩前若树已长成很深的链，递归版 `find` 还可能触发**调用栈溢出（StackOverflowError）**。
+- **只做按秩/按大小合并（不做路径压缩）**：树高严格受限于 $O(\log n)$，单次操作最坏 $O(\log n)$。
+- **路径压缩 + 按秩/按大小合并同时使用**：单次操作均摊复杂度达到 $O(\alpha(n))$，其中 $\alpha$ 是反阿克曼函数——实际工程规模下不超过 4，可视为常数。同时因为按秩合并将树高控制在 $O(\log n)$ 内，递归版 `find` 也不会发生栈溢出；若省略按秩合并或处理极端输入，建议使用**迭代版路径压缩**（路径减半或两趟压缩）。
 
 ### 第四步：完整模板代码
 
@@ -90,10 +92,19 @@ class UnionFind {
         for (int i = 0; i < n; i++) parent[i] = i;
     }
 
-    // 带路径压缩的 find
+    // 递归版路径压缩（配合按秩合并时树高 O(log n)，不会栈溢出）
     int find(int x) {
         if (parent[x] != x) parent[x] = find(parent[x]);
         return parent[x];
+    }
+
+    // 迭代版路径压缩（路径减半，彻底避免长链递归栈溢出）
+    int findIterative(int x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
     }
 
     // 按秩合并，返回是否发生了合并（false 表示已连通）
@@ -190,6 +201,92 @@ class Solution {
 
 ---
 
+## 带权并查集（LC 399 除法求值）
+
+标准并查集只能回答“两个元素是否属于同一集合”，而**带权并查集**在 `x -> parent[x]` 的边上额外维护权值（比值、差值或偏移量），用于处理“等价关系 + 相对比值/距离”问题。经典代表是 [LeetCode 399 · 除法求值](https://leetcode.cn/problems/evaluate-division/)：给定若干 `a / b = val` 等式与查询 `x / y = ?`，无法确定返回 `-1.0`。
+
+### 核心设计
+
+- `parent[x]`：`x` 的父节点
+- `weight[x]`：`x` 到 `parent[x]` 的权值，语义定义为 **`x / parent[x] = weight[x]`**
+- `find(x)`：路径压缩时先保存旧父节点 `origParent = parent[x]`，递归求根后同步累乘 `weight[x] *= weight[origParent]`，把边权更新为 `x / root`
+- `union(x, y, value)`：已知 `x / y = value`，且压缩后有 `x / rootX = weight[x]`、`y / rootY = weight[y]`，联立得 `rootX / rootY = value * weight[y] / weight[x]`
+- `query(x, y)`：若 `find(x) != find(y)` 返回 `-1.0`；否则同根下直接返回 `weight[x] / weight[y]`
+
+### 完整代码
+
+```java
+class WeightedUnionFind {
+    private final int[] parent;
+    private final double[] weight; // weight[x] = x / parent[x]
+
+    WeightedUnionFind(int n) {
+        parent = new int[n];
+        weight = new double[n];
+        for (int i = 0; i < n; i++) {
+            parent[i] = i;
+            weight[i] = 1.0;
+        }
+    }
+
+    // 路径压缩 + 权值累乘
+    public int find(int x) {
+        if (parent[x] != x) {
+            int origParent = parent[x];
+            parent[x] = find(parent[x]);
+            weight[x] *= weight[origParent]; // x/root = (x/origParent) * (origParent/root)
+        }
+        return parent[x];
+    }
+
+    // 合并：已知 x / y = value
+    public void union(int x, int y, double value) {
+        int rootX = find(x), rootY = find(y);
+        if (rootX == rootY) return;
+        parent[rootX] = rootY;
+        weight[rootX] = value * weight[y] / weight[x];
+    }
+
+    // 查询 x / y
+    public double query(int x, int y) {
+        if (find(x) != find(y)) return -1.0;
+        return weight[x] / weight[y];
+    }
+}
+
+public double[] calcEquation(List<List<String>> equations, double[] values,
+                             List<List<String>> queries) {
+    Map<String, Integer> id = new HashMap<>();
+    for (List<String> eq : equations) {
+        id.putIfAbsent(eq.get(0), id.size());
+        id.putIfAbsent(eq.get(1), id.size());
+    }
+
+    WeightedUnionFind uf = new WeightedUnionFind(id.size());
+    for (int i = 0; i < equations.size(); i++) {
+        uf.union(id.get(equations.get(i).get(0)),
+                 id.get(equations.get(i).get(1)),
+                 values[i]);
+    }
+
+    double[] result = new double[queries.size()];
+    for (int i = 0; i < queries.size(); i++) {
+        Integer a = id.get(queries.get(i).get(0));
+        Integer b = id.get(queries.get(i).get(1));
+        result[i] = (a == null || b == null) ? -1.0 : uf.query(a, b);
+    }
+    return result;
+}
+```
+
+### 常见易错点与复杂度
+
+- **压缩前必须缓存 `origParent`**：先递归修改 `parent[x]` 后，不能再用 `weight[parent[x]]` 累乘（此时 `parent[x]` 已经是 `root`，其权值为 `1.0`）。
+- **未按秩合并的边界**：上面的简化 `WeightedUnionFind` 仅做路径压缩、未按秩合并，单次操作均摊为 $O(\log n)$；若题目数据规模极大且可能构造长链，应同时维护 `rank`（按秩挂树并按对称公式计算 `weight`）或改用迭代两趟压缩避免递归栈溢出。
+- **对比 BFS/DFS**：在查询次数 $q$ 很大时，带权并查集把每次查询降到接近常数级，避免了每次查询都重新遍历整张图 $O(V + E)$。
+
+---
+
 ## 延伸题目
 
 | 题目 | 难度 | 并查集要点 |
@@ -197,9 +294,11 @@ class Solution {
 | [LC 200 · 岛屿数量](https://leetcode.cn/problems/number-of-islands/) | 🟡 中等 | 二维网格转一维索引 `i * cols + j`，向右/向下合并避免重复 |
 | [LC 684 · 冗余连接](https://leetcode.cn/problems/redundant-connection/) | 🟡 中等 | 遍历边，第一条 `union` 返回 `false`（已连通）的边即为答案 |
 | [LC 721 · 账户合并](https://leetcode.cn/problems/accounts-merge/) | 🟡 中等 | 字符串并查集，用 `Map<String, Integer>` 把邮件映射到 ID |
+| [LC 399 · 除法求值](https://leetcode.cn/problems/evaluate-division/) | 🟡 中等 | 带权并查集，边权维护 `x / parent[x]` 并在路径压缩时累乘 |
 | [LC 128 · 最长连续序列](https://leetcode.cn/problems/longest-consecutive-sequence/) | 🟡 中等 | 通常用 HashSet $O(n)$ 解，但可以用并查集理解"连续数字合并" |
 | [LC 1319 · 连通网络的操作次数](https://leetcode.cn/problems/number-of-operations-to-make-network-connected/) | 🟡 中等 | 多余的线缆数 ≥ 连通分量数 - 1 时才可行 |
 | [LC 990 · 等式方程的可满足性](https://leetcode.cn/problems/satisfiability-of-equality-equations/) | 🟡 中等 | 两轮遍历：先处理 `==` 建集合，再检查 `!=` 是否矛盾 |
+| [LC 765 · 情侣牵手](https://leetcode.cn/problems/couples-holding-hands/) | 🔴 困难 | 并查集统计连通分量数，最少交换次数 = 对数 - 连通分量数 |
 
 ---
 

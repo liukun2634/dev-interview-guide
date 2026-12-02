@@ -1,13 +1,13 @@
 ---
-title: Web 基础
+title: Java Web 基础（Servlet / Tomcat）
 ---
 
-# Web 基础
+# Java Web 基础（Servlet / Tomcat）
 
 <span class="dig-tag dig-tag--category">Web 与框架</span> <span class="dig-tag dig-tag--easy">⭐ 入门</span> <span class="dig-tag dig-tag--medium">🔥 中频</span>
 
 ::: tip 💡 核心要点
-Servlet 是 Java Web 的基石，Spring MVC 本质上是对 Servlet 的封装。掌握 **Servlet 生命周期**、**Filter vs Interceptor**、**Cookie/Session/Token 选型** 是理解后面所有 Spring 框架的前提。2026 还要补 **BFF 架构** 和 **HTTP/3 + Servlet 6** 现状。
+本页聚焦 **Java Servlet 栈 Web 基础**（Servlet 规范与 Tomcat 容器）：Servlet 是 Java 传统 Web 栈的基石，Spring MVC 本质上是对 Servlet 的封装。掌握 **Servlet 生命周期**、**Filter vs Interceptor**、**Cookie/Session/Token 与 BFF 选型**，以及 **HTTP/2、HTTP/3 与 Servlet 6** 的边界，是理解 Spring Web 生态的前提。
 :::
 
 ---
@@ -62,8 +62,8 @@ Filter 在请求到达 Servlet 之前和响应返回客户端之前执行，形�
 | 规范 | Servlet 规范 | Spring MVC 框架 |
 | 作用范围 | 所有请求（包括静态资源） | 只作用于 DispatcherServlet 处理的请求 |
 | 执行时机 | 在 Servlet 之前 | 在 Handler（Controller）前后 |
-| 访问 Spring 容器 | 不能直接注入 Bean | 可以访问 Spring 容器 |
-| 典型场景 | 编码、安全过滤 | 登录校验、日志、权限 |
+| 访问 Spring 容器 | 纯 Servlet 容器创建的原生 Filter 不能直接 DI；但**由 Spring 托管（`@Component` / `FilterRegistrationBean`）或经 `DelegatingFilterProxy` 委托的 Filter 可以正常注入 Spring Bean** | 天然由 Spring MVC 管理，可直接访问 Spring 容器与 `HandlerMethod` 元数据 |
+| 典型场景 | 编码、跨域、Spring Security 安全过滤链 | 登录鉴权、Controller 级日志、权限校验 |
 
 ### Listener
 
@@ -141,12 +141,12 @@ Filter 在请求到达 Servlet 之前和响应返回客户端之前执行，形�
 **Servlet API 6.0（Jakarta EE 10）已是 Spring Boot 3.x 默认**，JSP 已边缘化（新项目几乎不用）。Tomcat 10.1+ 实验性支持 HTTP/3 over QUIC（基于 Netty）；Spring WebFlux + Reactor Netty 是目前最容易跑通 HTTP/3 的栈。
 :::
 
-| 主题 | 现状（2026） | 面试要点 |
-|------|------------|---------|
-| **HTTP/2** | Tomcat 10+ 默认开启、所有主流浏览器原生支持 | 多路复用、Server Push 已废弃 |
-| **HTTP/3 (QUIC)** | Tomcat 实验、Netty 稳定、CDN 全面支持 | UDP 基础、0-RTT、连接迁移 |
-| **JSP / JSTL** | **新项目不再使用**；Thymeleaf / 前后端分离取代 | 面试只考"知道存在过即可" |
-| **Servlet 6.0 异步** | `AsyncContext` 仍可用，但**虚拟线程**让其大幅简化 | Boot 3.2+ 一行 `spring.threads.virtual.enabled=true` |
+| 主题 | 现状 | 面试要点 |
+|------|------|---------|
+| **HTTP/2** | Tomcat 10+ 支持 HTTP/2，但**并非无条件默认启用**：需配置 `Http2Protocol`（`UpgradeProtocol`）并配合 TLS/ALPN（浏览器要求 HTTPS `h2`）或明文升级（`h2c`）；Spring Boot 中需开启 `server.http2.enabled=true`（通常与 SSL 配合） | 多路复用、头部压缩（HPACK）、Server Push 已废弃 |
+| **HTTP/3 (QUIC)** | Tomcat 实验支持、Netty/CDN 支持更成熟 | UDP 基础、0-RTT、连接迁移 |
+| **JSP / JSTL** | **新项目不再使用**；Thymeleaf / 前后端分离取代 | 面试只需知道定位即可 |
+| **Servlet 6.0 异步** | `AsyncContext` 仍可用，但**虚拟线程**大幅简化阻塞 I/O 模型 | Boot 3.2+ 可配 `spring.threads.virtual.enabled=true` |
 | **WebSocket** | Jakarta WebSocket 2.1，Spring `@MessageMapping` + STOMP | 双向通信、心跳保活 |
 
 ## 为什么 Spring 要封装 Servlet
@@ -169,7 +169,7 @@ Servlet 是单例的，容器启动或首次请求时创建实例，调用 `init
 
 ### Q2: Filter 和 Interceptor 的区别？
 
-Filter 是 Servlet 规范的，作用于所有请求（包括静态资源），在 Servlet 之前执行；Interceptor 是 Spring MVC 的，只作用于 Controller 请求，可以访问 Spring 容器。执行顺序是 Filter → DispatcherServlet → Interceptor → Controller。
+Filter 属于 Servlet 规范，作用于所有请求（包括静态资源），在 `DispatcherServlet` 之前执行；原生由 Servlet 容器创建的 Filter 不能直接注入 Spring Bean，但在 Spring Boot 中将 Filter 注册为 Spring Bean（`@Component` / `FilterRegistrationBean`）或使用 `DelegatingFilterProxy` 即可正常注入。Interceptor 属于 Spring MVC，只作用于进入 `DispatcherServlet` 的请求，能直接拿到 `HandlerMethod` 等 Spring MVC 上下文。执行顺序是 `Filter → DispatcherServlet → Interceptor → Controller`。
 
 ### Q3: Cookie、Session、Token 各自的优缺点？
 

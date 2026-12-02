@@ -300,311 +300,81 @@ String user = userCtx.get();    // 获取当前线程的值
 userCtx.remove();               // 用完必须 remove！
 ```
 
-#### 内存泄漏风险
+#### 内存泄漏风险与 WeakRef/StrongRef 权衡
 
-`ThreadLocalMap` 的 key 是 `ThreadLocal` 的**弱引用**，value 是**强引用**：
+`ThreadLocalMap` 的 Entry 继承 `WeakReference<ThreadLocal<?>>`，即 **key 是弱引用，value 是强引用**：
 
-```
-ThreadLocalMap Entry:
-  key   → WeakReference(ThreadLocal 实例)   ← 若外部无强引用，GC 会回收 key（变成 null）
-  value → 强引用（用户数据）                 ← key 为 null 后，value 永远无法被访问，但不会被 GC
-```
+- **为什么 key 用弱引用？** 如果外部业务代码不再持有该 `ThreadLocal` 实例（例如局部创建的实例），但线程在线程池中被长期复用，若 key 为强引用，则 `Thread -> ThreadLocalMap -> Entry -> ThreadLocal` 会导致 `ThreadLocal` 实例本身永远无法被 GC。
+- **为什么 value 用强引用？** 存入 `ThreadLocal` 的业务对象通常没有其他强引用；若 value 也用弱引用，一次 GC 后 `get()` 就会莫名返回 `null`。
+- **遗留代价**：当 key 被 GC 回收后，Entry 变为 `(null, value)`。虽然 JDK 在 `get`/`set`/`remove`/`rehash` 时会顺手启发式清理 `key == null` 的陈旧 Entry，但前提是该线程后续再次操作 `ThreadLocalMap`——**并不可靠**。
 
-**泄漏场景：** 使用线程池时，线程复用不销毁，ThreadLocalMap 长期存在。若忘记调用 `remove()`，key 被 GC 后 value 会一直留在内存中。
-
-**最佳实践：**
+**最佳实践：** 在线程池环境中，每次使用完毕必须在 `finally` 中调用 `remove()`，既防内存泄漏，也防线程复用时把上一请求的上下文串到下一请求。
 
 ```java
-// 每次使用后在 finally 中 remove
 try {
     userCtx.set(currentUser);
     doWork();
 } finally {
-    userCtx.remove(); // 防止内存泄漏和线程复用时数据串用
+    userCtx.remove(); // 防止内存泄漏与线程复用数据串用
 }
 ```
 
-**使用场景：** 数据库连接（每个线程持有独立 Connection）、用户登录上下文（Spring Security 的 SecurityContextHolder）、MDC 日志追踪 ID。
+**典型使用场景：** 数据库连接/事务上下文、安全认证上下文（如 Spring Security `SecurityContextHolder`）、MDC 日志追踪 ID。
 
-#### 为什么 key 用 WeakReference，value 用 StrongReference？（**资深面试 Top 1**）
+::: warning ⚠️ 虚拟线程时代的替代：ScopedValue
+数百万虚拟线程各自维护可变 `ThreadLocalMap` 会带来显著内存开销，且容易出现跨任务污染。JDK 21 起引入、JDK 25 转正的 **`ScopedValue`** 提供不可变、作用域绑定的上下文传递：
 
-::: tip 💡 这是 Java 高级面试 **被问最多** 的设计题，**必须能 5 分钟答完整**
-:::
-
-##### 先理解引用关系全景图
-
-```
-                      Thread 对象（栈帧的根可达）
-                          │ 强引用
-                          ↓
-                    ThreadLocalMap
-                          │
-                  ┌───────┴───────┐
-                  │  Entry[i]      │
-                  │ ┌──────────┐   │  ★ WeakRef
-                  │ │  key  ◯───┼───────────────→ ThreadLocal 实例
-                  │ ├──────────┤   │                    ↑ 强引用
-                  │ │ value ●───┼─→ User Data            │
-                  │ └──────────┘   │            ┌────────┴────────┐
-                  └────────────────┘            │  业务代码        │
-                                               │ static ThreadLocal│
-                                               └─────────────────┘
-```
-
-##### 设计 1：**为什么 key 用 WeakRef？** —— 防止"忘记 remove 时"的 ThreadLocal 实例泄漏
-
-假设 **key 也用强引用**：
-```
-Thread → ThreadLocalMap → Entry → strong key → ThreadLocal 实例
-```
-- 一旦业务代码不再持有 `ThreadLocal`（如方法局部变量），但 **Thread 还活着**（线程池复用）
-- 链路 `Thread → ThreadLocalMap → Entry → strong key` 仍然强引用 ThreadLocal
-- **ThreadLocal 永远不能被 GC** —— 即使你已经不用它了
-- 结果：**ThreadLocal 实例本身泄漏**
-
-**改用 WeakRef 后**：
-- 业务代码不再引用 ThreadLocal → 唯一的引用只剩下 ThreadLocalMap Entry 的 WeakRef
-- **下次 GC 时 WeakRef 被自动清理**，key 变成 null
-- ThreadLocal 实例被回收，**避免类级别的泄漏**
-
-##### 设计 2：**为什么 value 用 StrongRef？** —— 保证业务能正常用到 value
-
-假设 **value 也用 WeakRef**：
 ```java
-ThreadLocal<User> ctx = new ThreadLocal<>();
-ctx.set(new User("alice"));    // 这里 new User 没有其他强引用
-// ... GC 发生 ...
-ctx.get();                      // 返回 null！！！业务逻辑彻底坏掉
+private static final ScopedValue<User> USER = ScopedValue.newInstance();
+
+ScopedValue.where(USER, currentUser).run(() -> {
+    doWork(); // 作用域内读取 USER.get()，离开 run() 自动解绑，无需手动 remove
+});
 ```
-- 大多数 `ThreadLocal.set(new X())` 的 value 是**临时创建的对象**，没有外部强引用
-- 用 WeakRef 会让 GC 之后 value 莫名其妙变成 null
-- **value 必须是强引用**，否则 ThreadLocal 无法可靠工作
-
-##### 设计的真实代价：value 泄漏
-
-WeakRef key 解决了"ThreadLocal 实例泄漏"，但**留下了"value 泄漏"**：
-
-```
-GC 后：Entry[i] = (null, value)   ← key 已被回收
-       但 ThreadLocalMap → Entry → strong value 链仍在
-       value 永远无法访问也永远不会被回收，直到线程死亡
-```
-
-##### JDK 的"挽救机制"：每次 set / get / remove 顺手清理
-
-Java 团队意识到这个问题，所以在 `ThreadLocalMap` 中实现了**启发式清理**：
-
-| 触发时机 | 做什么 |
-|---------|--------|
-| `get(key)` | 找到 hash 槽时，若发现 key 为 null，**顺手把这个 Entry 的 value 置 null** |
-| `set(key, value)` | 探测过程中遇到 key=null 的"过期 Entry"，**用新 Entry 替换** |
-| `remove(key)` | **直接清理当前槽** + 触发清理后续 null key 槽 |
-| `rehash()` | 容量调整时全表扫一遍清空 null key 槽 |
-
-**结论**：JDK 已经尽力了，但**清理不彻底**（依赖运气：取决于你后续是否还访问 ThreadLocal）。**业务代码必须主动 `remove()`，这是契约不是建议**。
-
-##### 完整设计权衡总结
-
-| 引用类型 | 实际做法 | 不这样做的代价 |
-|---------|---------|--------------|
-| **key = WeakRef** | ✅ Java 选择 | 用 StrongRef → ThreadLocal 实例本身永远不能 GC |
-| **key = SoftRef** | ❌ 不用 | 太晚回收（内存不足才回收）；解决不了泄漏 |
-| **value = StrongRef** | ✅ Java 选择 | 用 WeakRef → GC 后 value 莫名变 null，业务崩溃 |
-| **value = WeakRef** | ❌ 不用 | 同上 |
-
-##### 标准答题模板（背下来）
-
-> **"ThreadLocalMap 的 key 用 WeakReference，是为了防止 ThreadLocal 实例自身泄漏 —— 业务不再持有时 GC 能回收。value 用 StrongReference，是因为 value 通常是用户创建的临时对象，如果用 WeakRef 会导致 `get()` 莫名返回 null。**
->
-> **但这个设计留下一个尾巴：key 被回收后，value 因为强引用还在 ThreadLocalMap 里。JDK 在 set/get/remove 时会顺手清理这些 key=null 的 Entry，但不彻底——所以业务代码必须主动调用 `remove()`，尤其是在线程池场景下。**
->
-> **JDK 21 之后这个问题在虚拟线程 + ScopedValue 范式下从根本上消失了：ScopedValue 的作用域是 try-with-resources 语义，离开 Lambda 自动清理。"**
-
-#### 使用场景
-
-数据库连接（每个线程持有独立 Connection）、用户登录上下文（Spring Security 的 `SecurityContextHolder`）、MDC 日志追踪 ID、`DateTimeFormatter` 缓存。
-
-::: warning ⚠️ 虚拟线程时代的 ThreadLocal 新考点（JDK 21+）
-
-> 虚拟线程够轻量，一个进程可能同时存在数百万个，每个线程都背负一个 `ThreadLocalMap` 会造成：
-> ① **内存爆炸**：100 万虚拟线程 × 每线程 1KB ThreadLocal 数据 = 1GB 额外开销；
-> ② **语义变化**：传统线程池时代 "一线程贯穿多请求" 的模型在虚拟线程下变成 "一虚拟线程一请求"，ThreadLocal 的 "跨调用联动" 用法意义不大。
->
-> **JDK 21 引入的替代品：ScopedValue（JEP 446 Preview / JEP 481 Second Preview）**——不可变、生命周期严格限定在一个 Lambda 范围内，定位虚拟线程的轻量最佳选择：
->
-> ```java
-> private static final ScopedValue<User> USER = ScopedValue.newInstance();
->
-> ScopedValue.where(USER, currentUser).run(() -> {
->     // 范围内的代码可用 USER.get() 读取；退出后自动清理。
->     doWork();
-> });
-> // 优点：① 不可变→线程安全 ② 无需手动 remove（隐含清理） ③ 嵌套作用域天然支持
-> ```
->
-> **面试高频追问**：虚拟线程 + ThreadLocal 有什么问题？→ 答 **内存、语义、生命周期**三点，并提 `ScopedValue` 作为 JDK 21+ 推荐替代。
-
 :::
 
 ---
 
 ### 并发容器
 
-#### ConcurrentHashMap（JDK 8）
-
-JDK 7 用 Segment 分段锁（16 个段），JDK 8 改为 **CAS + synchronized**，锁粒度降到单个数组桶：
-
-```java
-// put 核心逻辑（简化）
-if (桶为空) {
-    CAS 方式插入节点；           // 无锁竞争时零开销
-} else {
-    synchronized (桶头节点) {    // 只锁单个桶，其他桶并发不受影响
-        插入链表或红黑树；
-    }
-}
-```
-
-**与 HashMap 的区别：** 线程安全；不允许 null key/value；`size()` 返回近似值（并发下精确计数成本高）。
-
-#### CopyOnWriteArrayList
-
-写时复制：每次修改（add/remove/set）都复制整个底层数组，写完后替换引用。
-
-```java
-// 读操作无锁，并发性能极高
-// 写操作加锁 + 数组复制，适合读多写少
-CopyOnWriteArrayList<String> list = new CopyOnWriteArrayList<>();
-```
-
-**缺点：** 大数组写操作内存开销大；读操作不保证实时一致性（读的是旧快照）。
-
-#### BlockingQueue 家族
+- **`ConcurrentHashMap`（JDK 8+）**：空桶 CAS 写入、非空桶 `synchronized` 锁桶首节点，不允许 `null` 键值，`size()` 基于 `baseCount + CounterCell[]` 返回弱一致近似值（详见 [Java 集合框架](./java-collections)）。
+- **`CopyOnWriteArrayList`**：读完全无锁，写时加锁复制整份底层数组，适合**读极多、写极少**的监听器/配置白名单列表，读视图为弱一致快照。
+- **`BlockingQueue` 家族**：
 
 | 实现 | 特点 | 典型场景 |
 |------|------|---------|
-| `ArrayBlockingQueue` | 有界、基于数组、公平可选 | 线程池 workQueue，限流 |
-| `LinkedBlockingQueue` | 可选有界（默认 `Integer.MAX_VALUE`）、基于链表 | `FixedThreadPool` 的默认队列（注意 OOM！） |
-| `SynchronousQueue` | 容量为 0，每次 put 必须等 take | `CachedThreadPool` 的队列，任务直接移交 |
-| `PriorityBlockingQueue` | 按优先级排序的无界队列 | 带优先级的任务调度 |
-| `DelayQueue` | 元素到期才可取出 | 延迟任务、缓存过期 |
+| `ArrayBlockingQueue` | 有界、基于数组、可选公平 | 线程池 `workQueue`、背压限流（生产首选） |
+| `LinkedBlockingQueue` | 默认无界（`Integer.MAX_VALUE`）、读写双锁 | 吞吐高，**务必显式指定容量**防 OOM |
+| `SynchronousQueue` | 容量 0，生产消费直接交接 | `CachedThreadPool` 底层 |
+| `PriorityBlockingQueue` / `DelayQueue` | 无界优先级 / 到期出队 | 优先级调度 / 延迟任务 |
 
 ---
 
 ### CompletableFuture
 
-`CompletableFuture` 是 JDK 8 引入的异步编排工具，解决了 `Future.get()` 阻塞和多任务协同的问题。
-
-#### 异步编排
-
-```java
-// thenApply：串行转换（有返回值）
-CompletableFuture<String> future = CompletableFuture
-    .supplyAsync(() -> fetchUserId())           // 异步获取用户 ID
-    .thenApply(id -> fetchUserName(id))         // 用 ID 查名字（串行）
-    .thenApply(name -> "Hello, " + name);       // 拼接字符串
-
-// thenCompose：串行，下一步也是 CompletableFuture（防止嵌套）
-CompletableFuture<String> future2 = CompletableFuture
-    .supplyAsync(() -> fetchUserId())
-    .thenCompose(id -> CompletableFuture.supplyAsync(() -> fetchUserName(id)));
-
-// thenCombine：并行合并两个独立任务的结果
-CompletableFuture<Integer> priceF = CompletableFuture.supplyAsync(() -> getPrice());
-CompletableFuture<Integer> stockF = CompletableFuture.supplyAsync(() -> getStock());
-CompletableFuture<String> result = priceF.thenCombine(stockF,
-    (price, stock) -> "价格: " + price + ", 库存: " + stock);
-
-// allOf：等待所有任务完成
-CompletableFuture.allOf(priceF, stockF).join();
-```
-
-#### 异常处理
+`CompletableFuture`（JDK 8+）用于声明式异步编排：
+- 串行转换用 `thenApply`（同步函数）或 `thenCompose`（扁平化嵌套 `CompletableFuture`）；
+- 并行聚合用 `thenCombine`（两个任务）或 `allOf`（多任务）；
+- 异常处理用 `exceptionally`（仅失败降级）或 `handle`（成功/失败均回调）。
 
 ```java
-CompletableFuture<String> future = CompletableFuture
-    .supplyAsync(() -> {
-        if (Math.random() > 0.5) throw new RuntimeException("失败");
-        return "成功";
-    })
-    // exceptionally：发生异常时返回默认值（只处理异常）
-    .exceptionally(ex -> "降级结果: " + ex.getMessage())
-    // handle：无论成功失败都执行（类似 finally，可访问结果和异常）
-    .handle((result, ex) -> {
-        if (ex != null) return "处理异常: " + ex.getMessage();
-        return result;
-    });
+CompletableFuture<Integer> priceF = CompletableFuture.supplyAsync(() -> getPrice(), bizPool);
+CompletableFuture<Integer> stockF = CompletableFuture.supplyAsync(() -> getStock(), bizPool);
+CompletableFuture<String> summary = priceF
+    .thenCombine(stockF, (price, stock) -> "价格: " + price + ", 库存: " + stock)
+    .orTimeout(2, TimeUnit.SECONDS)
+    .exceptionally(ex -> "降级结果: " + ex.getMessage());
 ```
 
-**注意：** 默认使用 `ForkJoinPool.commonPool()`，生产环境建议传入自定义线程池，避免影响其他任务。
+**注意：** 未传自定义线程池时默认使用全局共享的 `ForkJoinPool.commonPool()`，在其中执行阻塞 I/O 会拖累整个 JVM 的异步任务。
 
 ---
 
 ## 现代并发工具与高性能模式
 
-JDK 8 之后引入了一系列**针对高并发场景的专用工具**，能在特定场景下把性能再压榨一个数量级。2025-2026 年大厂 Java 面试中**"AtomicLong 不够用怎么办"、"读多写少用什么锁"、"为什么 Disruptor 比 BlockingQueue 快"** 是高频追问。
-
 ### LongAdder 原理：分段累加的设计
 
-`LongAdder`（JDK 8）是 `AtomicLong` 的高并发替代品。在 64 核机器上**计数性能可比 AtomicLong 高 5-10 倍**。
-
-#### 为什么 AtomicLong 在高并发下会慢
-
-```
-所有线程都 CAS 同一个 long 变量
-        ↓
-高并发下大量 CAS 失败 → 重试自旋 → CPU 空转
-        ↓
-吞吐量 / 核数曲线变成"先上升后下降"
-```
-
-#### LongAdder 的解法：分段+按需扩容
-
-```
-AtomicLong（单点竞争）:
-  Thread1 ↘
-  Thread2 → [base]      ← 所有线程争一个变量
-  Thread3 ↗
-
-LongAdder（分段写入 + 求和读取）:
-  Thread1 → [Cell 0]
-  Thread2 → [Cell 1]    ← 不同线程落到不同 Cell（按哈希）
-  Thread3 → [Cell 2]    ← 完全无竞争
-  ...
-  sum() = base + Σ Cell  ← 读取时再求和
-```
-
-#### 关键源码思想
-
-```java
-public void add(long x) {
-    Cell[] as; long b, v; int m; Cell a;
-    if ((as = cells) != null || !casBase(b = base, b + x)) {
-        // base 上 CAS 失败 → 走 Cell 数组
-        boolean uncontended = true;
-        if (as == null
-            || (m = as.length - 1) < 0
-            || (a = as[getProbe() & m]) == null   // 按线程哈希定位 Cell
-            || !(uncontended = a.cas(v = a.value, v + x))) {
-            longAccumulate(x, null, uncontended); // 扩容 Cell 数组
-        }
-    }
-}
-```
-
-#### 何时**不**用 LongAdder
-
-| 场景 | 选什么 |
-|------|------|
-| 低并发计数 | `AtomicLong` 内存占用更小（1 个 long）|
-| **需要"读后立即更新"原子操作** | `AtomicLong`（`incrementAndGet()` 返回新值）|
-| 高并发只写、读少 | **LongAdder 首选** |
-
-::: tip 💡 一句话辨析
-
-> **"AtomicLong 是单点 CAS，所有线程争同一个变量；LongAdder 是分段写、汇总读，把竞争分散到多个 Cell。但 LongAdder 的 sum() 不是强一致的——读取瞬间可能不等于真实值，所以不能用于"读后立即决策"的场景。"**
-
-:::
+高并发下 `AtomicLong` 所有线程争抢同一个 `base` 变量，大量 CAS 失败自旋导致吞吐下降。`LongAdder`（JDK 8）采用 **`base + Cell[]` 分段散列写入 + `sum()` 汇总读取**，大幅降低热点竞争；但 `sum()` **不是强一致快照**，也没有“改完立刻返回精确新值”的语义，因此适合统计计数，不适合库存扣减或全局序列号生成。
 
 ### StampedLock：读多写少的乐观读神器
 
@@ -807,7 +577,7 @@ public class ProducerConsumerDemo {
         LongAdder produced = new LongAdder();
         LongAdder consumed = new LongAdder();
         LongAdder rejected = new LongAdder();
-        volatile boolean running = true;
+        var running = new java.util.concurrent.atomic.AtomicBoolean(true); // 局部变量不能用 volatile
 
         // ====== 监控线程 ======
         ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor(
@@ -824,7 +594,7 @@ public class ProducerConsumerDemo {
             final int pid = i;
             producerPool.submit(() -> {
                 long seq = 0;
-                while (running) {
+                while (running.get()) {
                     Task t = new Task(seq++, "p" + pid + "-" + seq);
                     try {
                         // 满则等待最多 100ms,超时则计入拒绝
@@ -874,7 +644,7 @@ public class ProducerConsumerDemo {
         Thread.sleep(Duration.ofSeconds(RUN_SECONDS).toMillis());
         System.out.println("[main] stop signal sent");
 
-        running = false;                                        // 1) 生产者退出循环
+        running.set(false);                                     // 1) 生产者退出循环
         producerPool.shutdown();
         producerPool.awaitTermination(5, TimeUnit.SECONDS);
 
@@ -901,45 +671,13 @@ public class ProducerConsumerDemo {
 }
 ```
 
-**重点解读**：
-
-| 设计点 | 为什么 |
-|--------|--------|
-| **`offer(t, 100ms)` 而非 `put()`** | 队列满时**有限等待 + 计数**，不会让生产者无限阻塞 → 实现背压可观测 |
-| **批量 `drainTo(batch, 63)`** | 第一条阻塞拿到后顺手取一批，**锁竞争减少 64×** |
-| **毒丸（Poison Pill）退出** | 消费者**自然处理完队列剩余消息再退出**，不丢任务（vs `interrupt()` 会丢未处理的） |
-| **`LongAdder` 计数** | 高并发计数比 `AtomicLong` 性能高 5-10×（分段累加） |
-| **`shutdown()` + `awaitTermination()`** | 两步走优雅关闭，给业务时间完成；超时再 `shutdownNow()` 兜底 |
-| **守护线程做监控** | 主流程退出时监控自动跟着退出，不卡进程 |
-
-#### 4 种线程池拒绝策略对比（追问必备）
-
-当线程池满 + 队列满，新任务怎么办？**RejectedExecutionHandler** 决定：
-
-```java
-new ThreadPoolExecutor(2, 4, 60L, TimeUnit.SECONDS,
-    new ArrayBlockingQueue<>(100),
-    new ThreadPoolExecutor.CallerRunsPolicy());   // ★ 选一种
-```
-
-| 策略 | 行为 | 适合 |
-|------|------|------|
-| **`AbortPolicy`**（默认）| 抛 `RejectedExecutionException` | 失败必须感知 |
-| **`CallerRunsPolicy`** | **让提交者自己执行**（变相限流）| 不能丢任务（如日志写入） |
-| **`DiscardPolicy`** | 静默丢弃 | 可丢的监控数据 |
-| **`DiscardOldestPolicy`** | 丢队列最老任务，腾位置给新任务 | 只关心最新数据（如行情） |
-
-::: warning ⚠️ 生产推荐 `CallerRunsPolicy`
-1. 失败有反压（提交者被卡住，自然慢下来）
-2. 不会悄无声息丢任务
-3. 但要确保**提交者线程能接受偶尔被业务卡住**——一般业务线程都可以；如果提交者是 EventLoop / Netty IO 线程**绝对不能**用 CallerRuns
-:::
+> **工程细节**：`offer(t, 100ms)` 提供有界背压与拒绝计数；`drainTo` 批量消费降低队列锁竞争；毒丸确保剩余消息消费完再退出；若提交者是 Netty EventLoop 等 I/O 线程，切忌使用 `CallerRunsPolicy` 以免阻塞事件循环。
 
 ---
 
 ### 现代版生产者-消费者：CompletableFuture / 虚拟线程
 
-**JDK 21+ 时代**，传统"线程池 + BlockingQueue"在很多场景被两个新方案替代。**面试 2026 高频追问**：「**有了虚拟线程，还需要 BlockingQueue 吗？**」
+**JDK 21+ 时代**，传统"线程池 + BlockingQueue"在很多场景被两个新方案补充。**面试高频追问**：「**有了虚拟线程，还需要 BlockingQueue 和并发限制吗？**」
 
 #### 版本 A：CompletableFuture 异步编排
 
@@ -949,19 +687,17 @@ new ThreadPoolExecutor(2, 4, 60L, TimeUnit.SECONDS,
 public class CompletableFutureDemo {
 
     public static void main(String[] args) {
-        // 业务线程池（IO 密集型用大池，CPU 密集型用 ForkJoinPool.commonPool 即可）
         ExecutorService pool = Executors.newFixedThreadPool(16);
-
         List<Long> userIds = List.of(1L, 2L, 3L, 4L, 5L);
 
-        // fan-out: 并行查 5 个用户
+        // fan-out: 先提交全部异步任务，收集所有 Future
         List<CompletableFuture<User>> futures = userIds.stream()
             .map(id -> CompletableFuture.supplyAsync(() -> fetchUser(id), pool)
                 .orTimeout(3, TimeUnit.SECONDS)                  // 单个任务超时
                 .exceptionally(ex -> User.empty(id)))            // 兜底
             .toList();
 
-        // fan-in: 等全部完成后聚合
+        // fan-in: 再统一等待聚合
         List<User> users = futures.stream()
             .map(CompletableFuture::join)
             .filter(u -> !u.isEmpty())
@@ -982,56 +718,83 @@ public class CompletableFutureDemo {
 }
 ```
 
-**与传统生产者-消费者的区别**：
+#### 版本 B：虚拟线程（JDK 21+）—— 避开守护线程退出与 Stream 串行化两大坑
 
-| 维度 | 传统 BlockingQueue | CompletableFuture |
-|------|------------------|-------------------|
-| **任务数** | 流式无限 | **已知有限**（数组 / 列表） |
-| **生产-消费解耦** | 生产/消费独立线程 | 任务在 `supplyAsync` 时就关联好线程池 |
-| **结果获取** | 消费者无返回值 | 天然有 `Future<T>` 返回值 |
-| **错误处理** | 各自 try-catch | `exceptionally / handle` 链式 |
-| **适合** | 持续投递的事件流 | 批量并行 + 聚合 |
-
-#### 版本 B：虚拟线程 + 直接 `Thread.startVirtualThread`（JDK 21+）
-
-虚拟线程的革命：**每个任务一个线程**变得免费——**抛弃线程池 + 队列**，直接 spawn：
+虚拟线程天然是 **daemon 线程**：如果只 `join` 分发线程而放任工作虚拟线程后台运行，主线程退出后 JVM 会直接终止尚未完成的工作线程。因此应通过 `try (var executor = Executors.newVirtualThreadPerTaskExecutor())` 统一管理所有子任务生命周期，并用 **`Semaphore`** 限制对下游 DB / RPC 的最大并发（虚拟线程不再靠“线程池大小”限流）：
 
 ```java
 public class VirtualThreadDemo {
 
     public static void main(String[] args) throws InterruptedException {
-        // ① 持续投递的事件流：用虚拟线程替代生产者-消费者
-        BlockingQueue<Task> queue = new LinkedBlockingQueue<>();
+        BlockingQueue<Task> queue = new ArrayBlockingQueue<>(1024); // 有界队列做背压
+        Semaphore downstreamLimit = new Semaphore(64);              // 限制下游并发，防止打垮依赖
 
-        // 生产者：1 个虚拟线程持续生产
-        Thread producer = Thread.ofVirtual().name("vt-producer").start(() -> {
-            for (long i = 0; i < 10_000; i++) {
-                queue.offer(new Task(i, "p-" + i));
-            }
-            queue.offer(POISON_PILL);
-        });
-
-        // 消费者：每条消息起一个虚拟线程（不再需要"消费者池"！）
-        Thread.ofVirtual().name("vt-dispatcher").start(() -> {
-            try {
-                while (true) {
-                    Task t = queue.take();
-                    if (t == POISON_PILL) return;
-                    // 每条消息一个虚拟线程处理 —— JDK 21 之前绝对不敢这么写
-                    Thread.startVirtualThread(() -> handle(t));
+        // try-with-resources 会等待所有已提交的虚拟工作线程全部结束才退出
+        try (var workerExec = Executors.newVirtualThreadPerTaskExecutor()) {
+            Thread producer = Thread.ofVirtual().name("vt-producer").start(() -> {
+                try {
+                    for (long i = 0; i < 10_000; i++) {
+                        queue.put(new Task(i, "p-" + i));
+                    }
+                    queue.put(POISON_PILL);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                 }
-            } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        }).join();
+            });
+
+            // 分发循环：把工作提交给 workerExec，而不是裸调 Thread.startVirtualThread 丢给 daemon 自生自灭
+            while (true) {
+                Task t = queue.take();
+                if (t == POISON_PILL) break;
+                workerExec.submit(() -> {
+                    try {
+                        downstreamLimit.acquire();
+                        try {
+                            handle(t);
+                        } finally {
+                            downstreamLimit.release();
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            producer.join();
+        } // ★ 离开作用域自动 shutdown + awaitTermination，确保全部虚拟工作线程执行完毕
     }
 
-    /** ② 批量任务并行：直接用 newVirtualThreadPerTaskExecutor */
-    public static List<User> batchFetch(List<Long> ids) {
+    /** ② 批量任务并行：必须分两步（先收集 Future 再统一 get），并用 Semaphore 保护下游 */
+    public static List<User> batchFetch(List<Long> ids, int maxConcurrency) {
+        Semaphore limit = new Semaphore(maxConcurrency);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            return ids.stream()
-                .map(id -> executor.submit(() -> fetchUser(id)))
-                .map(f -> { try { return f.get(); } catch (Exception e) { return User.empty(); } })
+            // ★ 第一步：先收集全部 Future，触发所有任务并发提交
+            // 千万不要写成 ids.stream().map(executor::submit).map(Future::get).toList()！
+            // Stream 是惰性逐元素求值的，连写两次 map 会变成“提交第 1 个 -> 阻塞等第 1 个完成 -> 再提交第 2 个”的完全串行！
+            List<Future<User>> futures = ids.stream()
+                .map(id -> executor.submit(() -> {
+                    limit.acquire();
+                    try {
+                        return fetchUser(id);
+                    } finally {
+                        limit.release();
+                    }
+                }))
                 .toList();
-        }   // try-with-resources 自动 shutdown + awaitTermination
+
+            // ★ 第二步：全部提交后再统一获取结果
+            List<User> results = new ArrayList<>(futures.size());
+            for (Future<User> f : futures) {
+                try {
+                    results.add(f.get());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    results.add(User.empty());
+                } catch (ExecutionException e) {
+                    results.add(User.empty());
+                }
+            }
+            return results;
+        }
     }
 
     record Task(long id, String payload) {}
@@ -1296,22 +1059,36 @@ if (limiter.tryAcquire(1, 50, TimeUnit.MILLISECONDS)) {
 
 #### 分布式：Redis + Lua 手写令牌桶（面试高频手写题）
 
-**核心思路**：把"桶状态（剩余令牌数 + 上次补令牌时间）"放 Redis Hash，每次请求用 **Lua 脚本** 原子地完成"惰性补令牌 + 扣减 + 写回"。
+**核心思路**：把“桶状态（剩余令牌数 + 上次补令牌时间戳）”存到 Redis Hash，每次请求用 **Lua 脚本** 原子地完成“统一时间源惰性补令牌 + 扣减 + 动态续期写回”。
+
+**两个常见 Bug 必须避免**：
+1. **不能依赖各应用节点本地时钟**：不同机器时钟偏移或 NTP 回拨，会导致 `now - lastTs` 异常甚至把 `ts` 写回更早时间，引起**重复补发令牌**。应统一使用 Redis 服务端 `TIME` 命令，并在回拨时保证时间戳单调不减（`effectiveNow = math.max(now, lastTs)`）。
+2. **不能硬编码 `PEXPIRE 60000`**：若满桶恢复时间 `ceil(capacity / rate)` 超过 60 秒，键提前过期会直接把空桶重置为满桶，导致限流被击穿；应按 `ceil(capacity / rate)` 动态计算安全 TTL（例如取 2 倍满桶时间，且设置合理下限）。
 
 ```lua
--- KEYS[1] = bucket:userId
--- ARGV   = capacity, rate(每秒令牌), now_ms, requested
+-- KEYS[1] = bucket:{userId}
+-- ARGV    = capacity, rate(每秒令牌数，> 0), requested
 local capacity  = tonumber(ARGV[1])
 local rate      = tonumber(ARGV[2])
-local now       = tonumber(ARGV[3])
-local requested = tonumber(ARGV[4])
+local requested = tonumber(ARGV[3])
 
-local data = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+-- 统一使用 Redis 服务端时间（毫秒），消除多应用节点时钟漂移
+-- Redis 5+ 默认按效果复制（effects replication），在 Lua 中调用 TIME 再写入是安全的
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+local data   = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
 local tokens = tonumber(data[1]) or capacity
 local lastTs = tonumber(data[2]) or now
 
+-- 防时钟回拨：绝不把 ts 往回写，避免后续请求重复补发令牌
+local effectiveNow = now
+if effectiveNow < lastTs then
+    effectiveNow = lastTs
+end
+
 -- 惰性补令牌（不开后台线程）
-local delta = math.max(0, now - lastTs) * rate / 1000
+local delta = (effectiveNow - lastTs) * rate / 1000.0
 tokens = math.min(capacity, tokens + delta)
 
 local allowed = 0
@@ -1320,8 +1097,12 @@ if tokens >= requested then
     allowed = 1
 end
 
-redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', now)
-redis.call('PEXPIRE', KEYS[1], 60000)
+-- 动态计算安全 TTL：至少覆盖满桶恢复时间 ceil(capacity / rate) 的 2 倍（最小 1 秒）
+local fillSeconds = math.ceil(capacity / rate)
+local ttlMs = math.max(1000, fillSeconds * 2 * 1000)
+
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', effectiveNow)
+redis.call('PEXPIRE', KEYS[1], ttlMs)
 return allowed
 ```
 
@@ -1331,45 +1112,20 @@ return allowed
 @Component
 public class DistributedRateLimiter {
     private final StringRedisTemplate redis;
-    private final DefaultRedisScript<Long> script;          // 加载上面的 Lua
+    private final DefaultRedisScript<Long> script; // 加载上面的 Lua
 
-    public boolean tryAcquire(String key, int capacity, int rate, int permits) {
+    public boolean tryAcquire(String key, int capacity, double rate, int permits) {
         Long ok = redis.execute(script,
-            List.of("bucket:" + key),
+            List.of("bucket:{" + key + "}"),       // Cluster 模式下加 hash tag
             String.valueOf(capacity),
             String.valueOf(rate),
-            String.valueOf(System.currentTimeMillis()),
             String.valueOf(permits));
         return ok != null && ok == 1L;
     }
 }
 ```
 
-#### 关键设计点（面试加分）
-
-| 维度 | 要点 |
-|------|------|
-| **原子性** | 必须 Lua —— `GET → 计算 → SET` 三步走会产生并发覆盖 |
-| **时间源** | 用客户端 `now` 可能时钟漂移，用 Redis `TIME` 命令更稳但有 RTT |
-| **惰性补令牌** | 不开后台定时任务 —— 用 `now - lastTs` 反推应补多少，省 CPU |
-| **降级** | Redis 挂了 → 回退本地 Guava RateLimiter（双层防线） |
-| **热 Key** | 同一 userId 打到同一槽 → **本地预扣 N 个 + 批量同步**（类 Sentinel cluster-flow） |
-| **Cluster 模式** | Lua 涉及多 key 时必须 hash tag：`bucket:{userId}` |
-| **生产替代** | **Redisson `RRateLimiter`** / **Sentinel 集群流控** / **Resilience4j RateLimiter** |
-
-#### 生产框架对比
-
-| 框架 | 算法 | 分布式 | 适用 |
-|------|------|-------|------|
-| **Guava RateLimiter** | 令牌桶 | ❌ | 单机限流、防自家爬虫 |
-| **Bucket4j** | 令牌桶 | ✅（Hazelcast/Ignite/Redis） | 优雅 API、生产推荐 |
-| **Redisson `RRateLimiter`** | 令牌桶 | ✅ | 已用 Redis 的项目 |
-| **Sentinel** | 滑动窗口 + 令牌桶 + 漏桶 | ✅ 集群流控 | 阿里系、Spring Cloud Alibaba |
-| **Resilience4j RateLimiter** | 信号量 + 时间窗口 | ❌（自己接 Redis） | 函数式风格、与 CircuitBreaker 同体系 |
-
-::: tip 一句话答题
-**"单机用 Guava，多实例必须 Redis+Lua 令牌桶；生产直接上 Sentinel / Bucket4j 别造轮子；时钟漂移和 Redis 宕机要有双层降级。"**
-:::
+**工程落地要点**：Redis 故障时回退本地 Guava `RateLimiter` 做双层降级；热点 Key 可结合本地令牌预批（batch fetch）减少网络 RTT；生产环境优先直接采用 **Bucket4j / Redisson `RRateLimiter` / Sentinel 集群流控**。
 
 ### 选型速查（生产黄金一张表）
 
@@ -1383,200 +1139,39 @@ public class DistributedRateLimiter {
 | 本地缓存 | **Caffeine**（替代 Guava）|
 | CPU 密集分治计算 | **ForkJoinPool** + 自定义实例 |
 | 库级原子字段 + 内存屏障 | **VarHandle**（替代 Unsafe）|
-| 单机限流 | **Guava `RateLimiter`** / **Bucket4j** |
-| 分布式限流 | **Redis + Lua 令牌桶** / **Sentinel** / **Redisson `RRateLimiter`** |
-| 异步编排 | `CompletableFuture` / `StructuredTaskScope`（JDK 21+）|
+| 单机 / 分布式限流 | **Guava / Bucket4j**、**Redis + Lua / Sentinel / Redisson** |
+| 异步编排 / 虚拟线程 | `CompletableFuture` / `Executors.newVirtualThreadPerTaskExecutor()` + `Semaphore` |
 
 ---
 
 ## 面试常问 & 怎么答
 
-<div class="dig-questions">
-  <div class="dig-questions__header">
-    <span>📝 面试真题</span>
-    <span style="font-size: 12px; opacity: 0.8;">4 道高频</span>
-  </div>
-  <div class="dig-questions__item">
-    <span>1. 线程池的核心参数有哪些？执行流程是什么？</span>
-    <span class="dig-tag dig-tag--hard" style="margin: 0;">困难</span>
-  </div>
-  <div class="dig-questions__item">
-    <span>2. AQS 是什么？ReentrantLock 怎么基于 AQS 实现的？</span>
-    <span class="dig-tag dig-tag--hard" style="margin: 0;">困难</span>
-  </div>
-  <div class="dig-questions__item">
-    <span>3. CAS 是什么？有什么问题？</span>
-    <span class="dig-tag dig-tag--medium" style="margin: 0;">中等</span>
-  </div>
-  <div class="dig-questions__item">
-    <span>4. ThreadLocal 原理？为什么会内存泄漏？</span>
-    <span class="dig-tag dig-tag--medium" style="margin: 0;">中等</span>
-  </div>
-</div>
+下面不再重复前文基础定义，只聚焦面试官最常用来区分深度的**反例与边界追问**：
 
-### Q1: 线程池的核心参数有哪些？执行流程是什么？
+### 1. 线程池：为什么“核心线程先满 → 队列满 → 才扩非核心线程”？如果队列无界会发生什么？
 
-**7 个参数：** corePoolSize（核心线程数）、maximumPoolSize（最大线程数）、keepAliveTime + unit（非核心线程空闲存活时间）、workQueue（任务队列）、threadFactory（线程工厂）、handler（拒绝策略）。
+- **机制**：`ThreadPoolExecutor` 优先用队列缓冲突发请求，只有队列放不下才创建额外线程。
+- **反例与追问**：如果像 `Executors.newFixedThreadPool` 那样使用无界 `LinkedBlockingQueue`，`maximumPoolSize` 形同虚设，任务无限堆积导致堆 OOM；反过来，如果是**低延迟 I/O 场景**（如 Tomcat / Dubbo 业务池），标准策略会先把任务塞进长队列导致 P99 飙升，因此 Tomcat 定制了 `TaskQueue`（线程未达最大数时优先扩容线程，而不是死等队列满）。
 
-**执行流程：**
-1. 线程数 < corePoolSize → 创建核心线程直接执行
-2. 队列未满 → 任务入队等待
-3. 队列已满且线程数 < maximumPoolSize → 创建非核心线程执行
-4. 全满 → 触发拒绝策略
+### 2. AQS 与锁：为什么非公平锁吞吐高于公平锁？公平锁有哪些代价？
 
-**为什么不用 Executors？** `newFixedThreadPool` 用无界队列可能堆积任务导致 OOM；`newCachedThreadPool` 最大线程数无限制可能创建大量线程导致 OOM。
+- **机制**：AQS 通过 `volatile int state` + CLH 双向等待队列协调争抢。非公平锁在 `lock()` 入口先直接 CAS 抢一次锁，抢不到再入队；公平锁则通过 `hasQueuedPredecessors()` 检查队头是否有等待者。
+- **反例与追问**：刚释放锁的线程释放后，新到达的线程此刻正在 CPU 上运行，立即抢到锁可以直接执行并释放，省去一次唤醒队头线程的内核上下文切换；而公平锁强制挂起新线程、唤醒队头线程，高竞争下切换开销明显更高，但也因此避免线程饥饿。
 
-### Q2: AQS 是什么？ReentrantLock 怎么基于 AQS 实现的？
+### 3. CAS 与 LongAdder：什么时候不能用 LongAdder 替代 AtomicLong？
 
-**AQS** 是 `AbstractQueuedSynchronizer`，并发工具类的底层框架，核心是：
-- `volatile int state`：表示锁状态
-- CLH 双向等待队列：存放等待线程
+- **机制**：CAS 靠硬件指令 `CMPXCHG` 比较并交换，存在 **ABA 问题**（需 `AtomicStampedReference` 加版本戳）和**高并发自旋开销**；`LongAdder` 通过 `base + Cell[]` 分段散列写竞争。
+- **反例与追问**：`LongAdder.sum()` 遍历求和时**不加全局锁，不是强一致快照**，也没有 `compareAndSet` / `incrementAndGet` 返回精确新值的语义。因此像**库存扣减、全局递增序号生成**这类需要强一致或“改完立刻用结果决策”的场景必须用 `AtomicLong` / 锁，而统计埋点/QPS 计数才用 `LongAdder`。
 
-**ReentrantLock 的实现：**
-- `lock()`：调用 `tryAcquire()`，用 CAS 将 state 从 0 改为 1；若 state > 0 且当前线程是持有者则重入（state 累加）；失败则进入 CLH 队列挂起
-- `unlock()`：调用 `tryRelease()`，state 递减，减到 0 时唤醒队列头部线程
+### 4. 虚拟线程：把固定线程池换成虚拟线程后，为什么下游数据库反而被打挂了？
 
-**公平锁 vs 非公平锁：** 公平锁 `tryAcquire()` 会先检查 CLH 队列是否有等待线程；非公平锁直接 CAS 抢锁，减少线程切换开销。
+- **机制**：虚拟线程将并发承载能力从数百提升到数十万，移除了“线程池大小”这层隐式并发上限。
+- **反例与追问**：线程池过去顺带起到了限流作用；改用 `newVirtualThreadPerTaskExecutor()` 后必须用 **`Semaphore`** 显式限制对 DB/下游 RPC 的并发数，同时避免 Stream `.map(submit).map(get)` 写成串行，并在 JDK 21–23 中避开 `synchronized` 内阻塞 I/O（改用 `ReentrantLock`；JDK 24 JEP 491 已解决 pinning）。
 
-### Q3: CAS 是什么？有什么问题？
+### 5. ThreadLocal：既然 key 是弱引用，为什么还会内存泄漏？
 
-**CAS** 是 Compare-And-Swap，硬件级别的原子指令。读取当前值与期望值比较，相等才更新，失败则自旋重试。`AtomicInteger.incrementAndGet()` 底层就是 CAS 循环。
-
-**三个问题：**
-1. **ABA 问题：** 值从 A 改成 B 再改回 A，CAS 无法感知。解决：`AtomicStampedReference`（带版本号）
-2. **自旋开销：** 竞争激烈时大量自旋 CPU 空转。解决：改用 `LongAdder`（分段累加，减少竞争）
-3. **只能保证单个变量的原子性：** 多变量需要 `synchronized` 或 `AtomicReference` 封装对象
-
-### Q4: ThreadLocal 原理？为什么会内存泄漏？
-
-**原理：** 每个 `Thread` 对象持有一个 `ThreadLocalMap`，以 `ThreadLocal` 实例的弱引用为 key，以线程私有数据为 value。调用 `get()`/`set()` 都是在操作当前线程自己的 Map，线程间完全隔离。
-
-**内存泄漏原因：**
-- key 是弱引用，外部无强引用时 GC 会回收 ThreadLocal 对象，key 变为 null
-- value 是强引用，key 为 null 后 value 永远无法被访问，也无法被 GC
-- 线程池中线程长期存活，ThreadLocalMap 不销毁，泄漏持续积累
-
-**解决方案：** 使用完毕后在 `finally` 块中调用 `threadLocal.remove()`，彻底清除 entry。
-
----
-
-## 深度图解
-
-### AQS 核心流程
-
-```mermaid
-flowchart TD
-    A["线程调用 lock / acquire"] --> B{"tryAcquire\n尝试获取锁"}
-    B -->|"state=0，CAS 成功"| C["🔒 获取锁成功\n设置 exclusiveOwnerThread"]
-    B -->|失败| D["addWaiter\n创建 Node 加入 CLH 队列"]
-    D --> E{"前驱节点是 head?"}
-    E -->|是| F["再次 tryAcquire"]
-    F -->|成功| C
-    F -->|失败| G["shouldParkAfterFailedAcquire\n设置前驱 SIGNAL 状态"]
-    G --> H["LockSupport.park\n阻塞当前线程"]
-    E -->|否| G
-    H -->|"unpark 唤醒"| E
-
-    C --> I["执行临界区代码"]
-    I --> J["release / unlock"]
-    J --> K["unparkSuccessor\n唤醒队列头部节点"]
-    K --> H
-```
-
-**CLH 队列节点 waitStatus 含义：**
-
-| 状态值 | 名称 | 含义 |
-|--------|------|------|
-| 0 | 初始 | 节点刚入队 |
-| 1 | CANCELLED | 因超时或中断取消，需从队列移除 |
-| -1 | SIGNAL | 后继节点需要被唤醒 |
-| -2 | CONDITION | 节点在条件队列中等待 |
-| -3 | PROPAGATE | 共享模式下需传播唤醒 |
-
----
-
-### 线程池任务执行完整流程
-
-```mermaid
-flowchart TD
-    A["提交任务\nsubmit / execute"] --> B{"线程数 < corePoolSize?"}
-    B -->|是| C["创建核心线程执行"]
-    B -->|否| D{"workQueue 未满?"}
-    D -->|是| E["任务加入等待队列"]
-    D -->|否| F{"线程数 < maximumPoolSize?"}
-    F -->|是| G["创建非核心线程执行"]
-    F -->|否| H["触发拒绝策略"]
-
-    H --> H1["AbortPolicy\n抛出异常（默认）"]
-    H --> H2["CallerRunsPolicy\n调用者线程执行"]
-    H --> H3["DiscardPolicy\n静默丢弃"]
-    H --> H4["DiscardOldestPolicy\n丢弃队列最旧任务"]
-
-    C --> I["任务完成"]
-    G --> I
-    E --> I
-    I --> J{"队列有剩余任务?"}
-    J -->|是| K["继续取任务执行"]
-    J -->|否| L{"空闲超过 keepAliveTime\n且是非核心线程?"}
-    L -->|是| M["回收线程"]
-    L -->|否| N["继续等待"]
-```
-
----
-
-### CAS 与 ABA 问题
-
-```mermaid
-sequenceDiagram
-    participant T1 as 线程T1（慢）
-    participant T2 as 线程T2（快）
-    participant V as 共享变量 value
-
-    Note over V: 初始 value = A
-    T1->>V: 读取旧值 A（准备 CAS A→C）
-    T2->>V: CAS A→B（成功）
-    T2->>V: CAS B→A（成功，改回 A）
-    Note over V: value = A，但已经历 A→B→A
-    T1->>V: CAS A→C（成功❓ — T1 误判没有变化）
-```
-
-**解决方案：AtomicStampedReference（版本戳）**
-
-```java
-AtomicStampedReference<String> ref = new AtomicStampedReference<>("A", 0);
-
-// 线程T1读取值和版本
-String oldVal = ref.getReference();  // "A"
-int oldStamp = ref.getStamp();       // 0
-
-// 线程T2执行 A→B→A，版本变为 2
-// T1 再次 CAS，值相同但版本已变，失败
-boolean ok = ref.compareAndSet("A", "C", 0, 1); // false，stamp 已是 2
-```
-
----
-
-### ThreadLocal 内存泄漏原理
-
-```mermaid
-graph TD
-    Thread["Thread 对象"]
-    TLM["ThreadLocalMap"]
-    TL["ThreadLocal 对象"]
-    Val["Value（业务数据）"]
-    NULL["null（已被 GC）"]
-
-    Thread -->|"强引用"| TLM
-    TLM -->|"Entry key 弱引用"| TL
-    TLM -->|"Entry value 强引用"| Val
-    GCRoot["GC Root"] -.->|"无强引用"| TL
-    TL -->|"弱引用被 GC 回收"| NULL
-
-    Leak["⚠️ 内存泄漏\nkey=null，但 value 仍被强引用\n无法被 GC 回收"]
-    Val --> Leak
-```
-
-**规避规则：** 使用完 ThreadLocal 后必须调用 `remove()`，尤其在线程池场景（线程复用，ThreadLocalMap 长期存活）。
+- **机制**：弱引用只能保证外部不再引用 `ThreadLocal` 实例时 key 被回收，但 `Entry.value` 仍是强引用；线程池中的线程长期存活，若后续不再访问该 `ThreadLocalMap`，陈旧 Entry 无法被启发式清理。
+- **追问延伸**：除了在 `finally` 中调用 `remove()`，JDK 21+ 虚拟线程场景还应关注 `ScopedValue`（不可变、作用域结束自动清理，避免百万虚拟线程各持一份 `ThreadLocalMap`）。
 
 ---
 
@@ -1584,13 +1179,11 @@ graph TD
 
 | 见到这个关键词 | 先想到 |
 |-------------|------|
-| 线程池、任务队列、拒绝、OOM | `ThreadPoolExecutor` 7 参数 + 有界队列 |
-| 公平锁、可重入、条件变量 | `ReentrantLock` → AQS state + CLH 队列 |
-| 并发计数、许可、倒计时 | `Semaphore`/`CountDownLatch` → AQS 共享模式 |
-| 无锁、原子操作、自旋 | CAS → `AtomicXxx` / `LongAdder` |
-| ABA、版本号 | `AtomicStampedReference` |
-| 线程私有数据、用户上下文 | `ThreadLocal` → 记得 `remove()` |
-| 高并发 Map | `ConcurrentHashMap`（CAS + 桶级 synchronized） |
-| 读多写少、快照 | `CopyOnWriteArrayList` |
-| 生产者-消费者 | `BlockingQueue`（`ArrayBlockingQueue` 有界） |
-| 异步任务、回调、串并行编排 | `CompletableFuture` |
+| 线程池、任务队列、拒绝、OOM | `ThreadPoolExecutor` 7 参数 + 有界队列 + 明确拒绝策略 |
+| 公平锁、可重入、条件变量 | `ReentrantLock` → AQS `state` + CLH 队列 |
+| 并发计数、许可、倒计时 | `Semaphore` / `CountDownLatch` → AQS 共享模式 |
+| 无锁、高并发计数、ABA | CAS → `AtomicXxx` / `AtomicStampedReference` / `LongAdder` |
+| 线程上下文、线程池串数据 | `ThreadLocal`（`finally` 中 `remove`） / JDK 21+ `ScopedValue` |
+| 高并发 Map / 读多写少 | `ConcurrentHashMap` / `CopyOnWriteArrayList` / `StampedLock` |
+| 批量异步编排 / 虚拟线程限流 | `CompletableFuture` / `newVirtualThreadPerTaskExecutor` + `Semaphore` |
+| 分布式限流、时钟偏移、TTL | Redis + Lua（`TIME` 防漂移/回拨 + 按 `ceil(capacity / rate)` 动态续期） |

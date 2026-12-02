@@ -31,8 +31,8 @@ title: 容器隔离原理（Namespace + cgroup）
 │ └───────────────┘         │  │                            │
 └──────────────────────────┘  └──────────────────────────┘
 
-虚拟机: 隔离强、启动慢（30s+）、内存重（GB 级）
-容器:   隔离弱、启动快（< 1s）、内存轻（MB 级）、密度高 10×+
+虚拟机: 隔离强（独立内核）、启动较慢、内存开销大
+容器:   共享宿主机内核、启动快（毫秒~秒级）、内存开销小、单机部署密度高
 ```
 
 **容器的本质**：
@@ -79,12 +79,13 @@ ls -l /proc/$$/ns/
 
 ```bash
 # ① 用 unshare 创建多个 namespace 同时隔离
-sudo unshare --fork --pid --net --mount --uts --ipc /bin/bash
+# ⚠️ 必须加上 --mount-proc，否则新 PID namespace 里的 /proc 仍然挂载着宿主机的 procfs，ps 依然会看到宿主机所有进程
+sudo unshare --fork --pid --net --mount --uts --ipc --mount-proc /bin/bash
 
 # 进入新 namespace 后
 hostname my-container       # ★ 不影响宿主机
-ps -ef                       # 只看到 bash + ps 两个进程
-ip link                       # 只有 lo 设备（没有 eth0）
+ps -ef                      # 重新挂载 /proc 后，只看到本 namespace 内的 bash（PID 1）与 ps
+ip link                     # 只有 lo 设备（没有 eth0）
 
 # ② 模拟 chroot 改根目录
 mkdir /tmp/rootfs && debootstrap stable /tmp/rootfs
@@ -93,21 +94,23 @@ chroot /tmp/rootfs /bin/bash   # 现在 / 就是 /tmp/rootfs
 # 这就是一个最简单的"容器"
 ```
 
-### User Namespace —— 容器安全的核心
+### User Namespace —— 容器安全的重要纵深
 
-**最容易被忽略但最重要的 Namespace**：
+**容易被忽略但很关键的 Namespace**：
 
 ```text
 没有 user namespace 时:
    容器内 root (UID 0)  =  宿主机 root (UID 0)
-   → 容器逃逸 = 宿主机失守
+   → 一旦发生容器逃逸或误挂载敏感宿主路径，直接拥有宿主机 root 权限
 
 有 user namespace 时:
-   容器内 UID 0  →  宿主机 UID 100000（映射）
-   → 即使逃逸也只是无害用户
+   容器内 UID 0  →  宿主机非特权 UID（如 100000 映射段）
+   → 显著降权并缩小逃逸后的爆炸半径
 ```
 
-**K8s `runAsNonRoot: true`** + **User Namespace（K8s 1.30 GA）** 是 2026 安全标配。
+> **安全边界提醒**：User Namespace 能显著降低逃逸后的宿主机权限，但**绝不等于“逃逸也只是无害用户”**——容器依然与宿主机共享内核，内核提权漏洞、不当挂载的宿主机路径/设备、以及宿主机上普通用户可访问的本地资源或资源耗尽攻击（DoS）仍存在风险；同时在部分老内核或未收紧策略的环境中，开放非特权 User Namespace 本身也可能扩大内核攻击面。因此仍需与最小 Capabilities、seccomp、只读根文件系统及 LSM（AppArmor/SELinux）配合使用。
+>
+> **Kubernetes 版本状态**：Pod User Namespaces 在 **Kubernetes 1.30 仅为 Beta**（默认关闭，需启用特性门控；后续较新版本逐步推进至默认开启/GA，生产启用前请以目标集群版本和官方发布说明为准，并与支持 ID-mapped mounts 的容器运行时/内核配合）。
 
 ---
 
@@ -125,21 +128,26 @@ chroot /tmp/rootfs /bin/bash   # 现在 / 就是 /tmp/rootfs
 
 ### cgroup v2 实战
 
+> **前置条件**：在 cgroup v2 中，子目录能否写入 `cpu.max`、`memory.max`、`pids.max` 等控制器文件，取决于**父目录的 `cgroup.subtree_control` 已显式启用对应控制器**；如果由非 root 用户（如 rootless 容器）操作，还需先完成目录属主与 `cgroup.procs`/`cgroup.subtree_control` 的**权限委派（delegation）**。此外，遵循“无内部进程规则（no internal processes）”，非根父目录在向子树开启控制器前不能直接挂载普通进程。
+
 ```bash
-# 创建 cgroup
+# ① 先在父 cgroup 启用需要下发给子 cgroup 的控制器（若尚未启用）
+echo "+cpu +memory +pids" | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+
+# ② 创建子 cgroup
 sudo mkdir /sys/fs/cgroup/my-group
 
-# 限制 CPU（最多用 50% 单核）
-echo "50000 100000" > /sys/fs/cgroup/my-group/cpu.max
+# ③ 限制 CPU（每 100ms 最多使用 50ms，即 0.5 核）
+echo "50000 100000" | sudo tee /sys/fs/cgroup/my-group/cpu.max
 
-# 限制内存（最多 256MB）
-echo "256M" > /sys/fs/cgroup/my-group/memory.max
+# ④ 限制内存（最多 256MB）
+echo "256M" | sudo tee /sys/fs/cgroup/my-group/memory.max
 
-# 限制 PID 数（防 fork 炸弹）
-echo "100" > /sys/fs/cgroup/my-group/pids.max
+# ⑤ 限制 PID 数（防 fork 炸弹）
+echo "100" | sudo tee /sys/fs/cgroup/my-group/pids.max
 
-# 把进程加入 cgroup
-echo $$ > /sys/fs/cgroup/my-group/cgroup.procs
+# ⑥ 把进程加入 cgroup
+echo $$ | sudo tee /sys/fs/cgroup/my-group/cgroup.procs
 ```
 
 ### cgroup 关键控制器
@@ -316,14 +324,14 @@ cat upper/file.txt           # "modified"
 └──────────────────────────────────┘
 ```
 
-**关键事实（必背）**：
+**关键事实**：
 - ① **K8s 1.24+ 移除 dockershim**——直接用 containerd 或 CRI-O
 - ② **Docker 镜像 ≡ OCI 镜像**（标准化）
 - ③ **runc 是事实标准**（runtime-spec）
 - ④ **替代品**：
-  - **gVisor**：用户态内核拦截 syscall，**强隔离**（接近 VM），性能损失 30%
-  - **Kata Containers**：用轻量 VM 跑容器，**最强隔离**，启动慢
-  - **Firecracker**（AWS Lambda）：极轻量 VM，125ms 启动
+  - **gVisor**：用户态内核拦截 syscall，**隔离显著强于常规容器**，但密集系统调用/I/O 场景有明显额外开销
+  - **Kata Containers**：用轻量 VM 跑容器，**独立内核强隔离**，启动与内存开销高于 runc
+  - **Firecracker**（AWS Lambda）：面向 Serverless 的极轻量 microVM，毫秒级启动
 
 ---
 
@@ -348,40 +356,29 @@ java \
 
 详见 [K8s — Pod 故障 5 大模式 OOMKilled](../engineering-practice/kubernetes#pod-故障-5-大模式速查)。
 
-### Go 容器陷阱
+### Go 容器感知演进
 
 ```go
-// Go 默认 GOMAXPROCS = 宿主机 CPU 数（不感知容器 limit！）
-// 容器限 500m（半核），但 GOMAXPROCS 仍是 32 → 大量 context switch
+// Go 1.25 起：运行时已默认支持容器感知 GOMAXPROCS！
+// 在 Linux 上会自动读取 cgroup CPU 带宽限额并动态适配（除非显式设置了 GOMAXPROCS 环境变量或通过 GODEBUG 关闭）
 
-// ✅ 修复 1：用 automaxprocs 库（最简单）
+// Go 1.25 之前的版本：默认按宿主机逻辑核数设置 GOMAXPROCS，
+// 容器限 500m 但 GOMAXPROCS 仍是宿主机核数时容易引发过多调度与 CFS throttling
+// ✅ 旧版本修复：引入 automaxprocs 库
 import _ "go.uber.org/automaxprocs"
-
-// ✅ 修复 2：手工设
-runtime.GOMAXPROCS(getCgroupCPULimit())
 ```
 
 ---
 
-## 黄金答题模板（必背）
+## 核心隔离机制归纳与条件变化追问
 
-> **面试官：Docker 怎么实现隔离的？**
->
-> **答**：Docker = **Linux 内核机制 + 用户态打包**。核心 4 件套：
->
-> ① **Namespace**（6 种）—— 进程隔离（PID）、网络隔离（NET）、文件系统隔离（MNT）、UTS（hostname）、IPC、USER；K8s 1.30+ User Namespace GA 让容器 root ≠ 宿主机 root，是关键安全升级。
->
-> ② **cgroup v2** —— 限制 CPU / 内存 / IO / 进程数；K8s 1.25+ 默认 v2，统一层级结构。**最大坑是 CFS Throttling**——`cpu.cfs_period_us` 100ms 内用满就 throttle，导致 P99 暴涨。
->
-> ③ **Capabilities** —— 把 root 权限拆 40+ 项，容器默认 `--cap-drop=ALL` 后按需 `--cap-add`；K8s Pod Security Standard "restricted" 强制要求。
->
-> ④ **seccomp** —— syscall 白名单，Docker 默认禁了 40+ 个危险 syscall（mount/reboot/keyctl 等），K8s 必开 `RuntimeDefault`。
->
-> 加上 **OverlayFS 分层镜像**（COW + 多容器共享 base 层）+ **runc** 真正调用 clone/unshare 创建容器。
->
-> 强隔离场景换 **gVisor**（用户态拦截 syscall）或 **Kata Containers**（轻量 VM）。
->
-> **必踩坑**：① Java 旧版不识别容器内存导致 OOM——`-XX:+UseContainerSupport`；② Go 不识别 CPU limit——`go.uber.org/automaxprocs`；③ K8s CFS Throttling 看 `nr_throttled` 指标。
+容器的本质是带隔离与资源边界的 Linux 进程，核心由四层机制协同构成：**Namespace**（视图隔离）、**cgroup v2**（资源配额与计费）、**Capabilities + LSM（AppArmor/SELinux）**（最小权限）以及 **seccomp**（系统调用白名单）；镜像分层则依赖 **OverlayFS**，运行时链路为 `K8s → containerd → runc`（强隔离需求可换 gVisor / Kata）。
+
+**条件变化追问：**
+- **为什么只执行 `unshare --fork --pid /bin/bash` 后，在里面跑 `ps` 还能看到宿主机进程？** `ps` 读取的是 `/proc` 目录；如果不加 `--mount-proc` 重新挂载新 PID namespace 的 procfs，看到的就是沿用自宿主机的 `/proc`。
+- **开启 User Namespace 之后，是不是就能放心运行不可信代码了？** 不能。User Namespace 只是把容器内 UID 0 映射为宿主机非特权用户以降低权限，仍共享宿主机内核，无法免疫内核漏洞、危险挂载或宿主资源耗尽，强多租户不可信负载仍应评估 gVisor / Kata / microVM。
+- **为什么容器平均 CPU 利用率只有 30%，业务 P99 延迟却突然飙升？** 往往触发了 cgroup CPU 带宽限流（CFS throttling）：在 100ms 周期内突发用完 quota 后，剩余周期会被强制冻结，需检查 `cpu.stat` 中的 `nr_throttled` / `throttled_usec` 并评估是否放宽或取消 `limits.cpu`。
+- **升级到 Go 1.25+ 后，容器里还需要 `go.uber.org/automaxprocs` 吗？** 一般不再必须。Go 1.25 运行时已默认根据 Linux cgroup CPU 限额自动调整 `GOMAXPROCS`（并支持动态感知限额变化）；仅旧版 Go 或特殊手工覆盖场景才需额外处理。
 
 ---
 
@@ -390,11 +387,11 @@ runtime.GOMAXPROCS(getCgroupCPULimit())
 - **"Docker 怎么隔离"** → Namespace + cgroup + Capabilities + seccomp
 - **"K8s 怎么限 CPU"** → cgroup v2 `cpu.max`
 - **"Pod CPU 才 30% 但慢"** → CFS Throttling
-- **"容器内 root 是否安全"** → User Namespace 映射
+- **"容器内 root 是否安全"** → User Namespace 降权映射 + seccomp / LSM 纵深防御
 - **"Java OOMKilled"** → `-XX:+UseContainerSupport` + `MaxRAMPercentage`
-- **"Go 容器性能差"** → `automaxprocs` 设 GOMAXPROCS
+- **"Go 容器性能抖动"** → 核对 Go 版本（Go 1.25+ 默认容器感知 `GOMAXPROCS`；旧版用 `automaxprocs`）
 - **"K8s 安全合规"** → PSS restricted + seccomp RuntimeDefault + drop ALL caps
-- **"容器逃逸"** → User Namespace + AppArmor/SELinux + seccomp 三层防御
+- **"容器逃逸"** → User Namespace + AppArmor/SELinux + seccomp 三层防御（不可信租户上 gVisor/Kata）
 - **"K8s 为什么移除 dockershim"** → 1.24+ 直连 containerd（CRI 标准）
 - **"想要 VM 级隔离的容器"** → gVisor / Kata Containers / Firecracker
 - **"为什么镜像分层"** → OverlayFS COW + base 层共享省磁盘

@@ -184,8 +184,9 @@ public int fixedWindow(int[] nums, int k) {
 ### 完整代码
 
 ```java
+// 仅适用于 ASCII 字符（0~127）；若输入包含中文等非 ASCII 字符，请改用 HashMap<Character, Integer>
 public int lengthOfLongestSubstring(String s) {
-    int[] freq = new int[128];  // ASCII 字符频率
+    int[] freq = new int[128];  // 仅限 ASCII 字符频率
     int left = 0, maxLen = 0;
 
     for (int right = 0; right < s.length(); right++) {
@@ -204,6 +205,8 @@ public int lengthOfLongestSubstring(String s) {
     return maxLen;
 }
 ```
+
+> **字符集边界**：上面用 `int[128]` 替代 `HashMap` 是为了减少装箱开销，前提是输入保证为标准 ASCII 字符（如 LeetCode 3 / 76 的英文字母与符号）。若输入可能包含扩展字符或 Unicode（中文、emoji 等），直接下标访问会越界，应改用 `HashMap<Character, Integer>`（涉及增补平面字符时按 `codePoint` 统计）。
 
 ### 复杂度分析
 
@@ -270,7 +273,7 @@ public String minWindow(String s, String t) {
 ### 复杂度
 
 - **时间**：O(n + m)，n 为 s 长度，m 为 t 长度；每个字符最多被 left/right 各访问一次
-- **空间**：O(|Σ|)，need 数组大小固定 128
+- **空间**：O(|Σ|)，此处 `need` 数组大小固定 128，**仅适用于 ASCII 字符输入**；非 ASCII / Unicode 场景应改用 `HashMap<Character, Integer>` 维护需求计数
 
 ---
 

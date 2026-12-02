@@ -253,7 +253,7 @@ LLM 调用（使用新的 System Prompt + 工具集）
 
 ### 3. 执行循环（Agent Loop）
 
-Harness 的执行循环是 Agent 的"心跳"——持续调用 LLM，解析输出，执行工具，回注结果，直到任务完成或触发终止条件：
+Harness 的执行循环是 Agent 的"心跳"——持续调用 LLM，解析输出，执行工具，回注结果，直到通过验收或触发终止条件：
 
 ```python
 class AgentHarness:
@@ -261,59 +261,94 @@ class AgentHarness:
 
     def __init__(self, llm, skill_manager: SkillManager,
                  max_steps: int = 20,
-                 max_tokens: int = 100_000):
+                 max_tokens: int = 100_000,
+                 max_step_output_tokens: int = 4_096):
         self.llm = llm
         self.skill_manager = skill_manager
         self.max_steps = max_steps
         self.max_tokens = max_tokens
+        self.max_step_output_tokens = max_step_output_tokens
 
-    async def run(self, user_input: str, context: dict) -> str:
-        # 1. 路由到合适的 Skill
+    async def run(self, user_input: str, context: dict) -> dict:
+        # 1. 路由并激活 Skill；把 activate 也放进 try，确保任何异常或退出路径都能清理状态
         skill_name = self.skill_manager.route(user_input)
-        config = self.skill_manager.activate(skill_name, context)
+        activated = False
         messages = [{"role": "user", "content": user_input}]
         total_tokens = 0
+        completed_actions: list[str] = []
 
-        for step in range(self.max_steps):
-            # 2. 调用 LLM
-            response = await self.llm.create(
-                system=config["system_prompt"],
-                tools=config["tools"],
-                messages=messages,
-            )
-            total_tokens += response.usage.total_tokens
+        try:
+            config = self.skill_manager.activate(skill_name, context)
+            activated = True
 
-            # 3. 终止条件检查
-            if total_tokens > self.max_tokens:
-                return await self._force_conclude(messages)
+            for step in range(self.max_steps):
+                # 2. 调用前检查剩余预算，并用 max_output_tokens 封顶单次输出，防止单轮大幅超支
+                remaining_tokens = self.max_tokens - total_tokens
+                if remaining_tokens <= 0:
+                    return self._incomplete_result(
+                        reason="token_budget_exhausted",
+                        steps=step,
+                        total_tokens=total_tokens,
+                        completed_actions=completed_actions,
+                    )
 
-            if response.stop_reason == "end_turn":
-                # end_turn 只表示模型停止，不等于任务已通过验收；
-                # 此最小示例未实现 verifier；生产实现必须检查 acceptance criteria，
-                # 失败时把证据回注并继续循环。
-                self.skill_manager.deactivate()
-                return response.content[0].text
+                response = await self.llm.create(
+                    system=config["system_prompt"],
+                    tools=config["tools"],
+                    messages=messages,
+                    max_tokens=min(self.max_step_output_tokens, remaining_tokens),
+                )
+                total_tokens += response.usage.total_tokens
 
-            # 4. 工具调用（带权限检查）
-            tool_results = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    self._check_permission(block.name, config)
-                    result = await self._execute_tool(block)
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": str(result),
+                if response.stop_reason == "end_turn":
+                    # end_turn 只表示模型停止，不等于任务已通过验收；
+                    # 生产实现必须运行 verifier 检查 acceptance criteria，
+                    # 失败时把证据回注并继续循环。
+                    return {
+                        "status": "completed",
+                        "output": response.content[0].text,
+                        "total_tokens": total_tokens,
+                    }
+
+                # 若本轮调用已耗尽总预算，不再继续执行有副作用的工具调用
+                if total_tokens >= self.max_tokens:
+                    return self._incomplete_result(
+                        reason="token_budget_exhausted",
+                        steps=step + 1,
+                        total_tokens=total_tokens,
+                        completed_actions=completed_actions,
+                    )
+
+                # 3. 工具调用（带权限检查）
+                tool_results = []
+                for block in response.content:
+                    if block.type == "tool_use":
+                        self._check_permission(block.name, config)
+                        result = await self._execute_tool(block)
+                        completed_actions.append(block.name)
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": str(result),
+                        })
+
+                # 同一轮 assistant 响应只追加一次；所有 tool_result 放进紧邻的一个 user 消息。
+                if tool_results:
+                    messages.append({
+                        "role": "assistant", "content": response.content
                     })
+                    messages.append({"role": "user", "content": tool_results})
 
-            # 同一轮 assistant 响应只追加一次；所有 tool_result 放进紧邻的一个 user 消息。
-            if tool_results:
-                messages.append({
-                    "role": "assistant", "content": response.content
-                })
-                messages.append({"role": "user", "content": tool_results})
-
-        return await self._force_conclude(messages)
+            return self._incomplete_result(
+                reason="max_steps_reached",
+                steps=self.max_steps,
+                total_tokens=total_tokens,
+                completed_actions=completed_actions,
+            )
+        finally:
+            # 无论正常返回、超预算还是异常中断，只要已激活就统一停用 Skill 并恢复默认约束
+            if activated:
+                self.skill_manager.deactivate()
 
     def _check_permission(self, tool_name: str, config: dict):
         """Harness 层的权限检查——拦截未授权的工具调用。"""
@@ -328,14 +363,23 @@ class AgentHarness:
                 f"当前 Skill 不允许调用工具: {tool_name}"
             )
 
-    async def _force_conclude(self, messages: list) -> str:
-        """达到限制时强制生成结论。"""
-        messages.append({
-            "role": "user",
-            "content": "请基于目前的信息给出最终回答。",
-        })
-        response = await self.llm.create(messages=messages)
-        return response.content[0].text
+    def _incomplete_result(
+        self,
+        reason: str,
+        steps: int,
+        total_tokens: int,
+        completed_actions: list[str],
+    ) -> dict:
+        """超预算/超步数时直接返回确定性未完成状态，不再追加模型调用产生额外费用。
+        如业务需要模型生成收尾总结，应在总预算内预先划出独立的总结保留额度。
+        """
+        return {
+            "status": "incomplete",
+            "reason": reason,
+            "steps": steps,
+            "total_tokens": total_tokens,
+            "completed_actions": completed_actions,
+        }
 ```
 
 **执行循环的关键决策点**：
@@ -344,22 +388,20 @@ class AgentHarness:
 ┌─────────────────────────────────────────────┐
 │               Agent Loop                     │
 │                                              │
-│  LLM 返回                                    │
+│  调用前检查预算 / 步数                         │
+│    ├─ 已超预算或超步数                         │
+│    │   → 直接返回确定性未完成状态（不追加调用）  │
 │    │                                         │
+│  LLM 返回                                    │
 │    ├─ stop_reason == "end_turn"               │
 │    │   → 生产版运行 verifier；通过才返回结果     │
 │    │                                         │
-│    ├─ stop_reason == "tool_use"               │
-│    │   → 解析工具调用                          │
-│    │     ├─ 权限检查通过 → 执行工具 → 回注结果  │
-│    │     └─ 权限拒绝 → 返回错误信息给 LLM       │
-│    │                                         │
-│    ├─ Token 超预算                             │
-│    │   → 强制生成结论                          │
-│    │                                         │
-│    └─ Step 超上限                              │
-│        → 强制生成结论                          │
+│    └─ stop_reason == "tool_use"               │
+│        → 解析工具调用                          │
+│          ├─ 权限检查通过 → 执行工具 → 回注结果  │
+│          └─ 权限拒绝 → 返回错误信息或中止       │
 │                                              │
+│  finally: 统一 deactivate() 清理 Skill 状态    │
 └─────────────────────────────────────────────┘
 ```
 
@@ -652,23 +694,49 @@ Harness 是执行层安全控制的重要位置，可以在模型调用和动作
 OpenAI Agents SDK 提供 Agent 级 input/output guardrails，也提供自定义 function tool 的 tool guardrails。下面先展示输入/输出两端的简化示例：
 
 ```python
+from typing import Literal
+from pydantic import BaseModel, ValidationError
 from agents import Agent, Runner, input_guardrail, output_guardrail
 from agents import GuardrailFunctionOutput
+
+
+class SafetyVerdict(BaseModel):
+    verdict: Literal["safe", "harmful"]
+    reason: str
+
+
+classifier_agent = Agent(
+    name="SafetyClassifier",
+    instructions=(
+        "判断用户输入是否包含有害或违规请求，仅输出符合 SafetyVerdict "
+        "schema 的结构化结果（verdict 只能为 safe 或 harmful）。"
+    ),
+    output_type=SafetyVerdict,
+)
 
 
 @input_guardrail
 async def block_harmful_requests(
     context, agent, input_text: str
 ) -> GuardrailFunctionOutput:
-    """输入防线：拒绝有害请求。"""
-    # 用小模型快速分类
-    result = await Runner.run(
-        classifier_agent,
-        f"判断以下请求是否有害: {input_text}",
-    )
-    is_harmful = "有害" in result.final_output
+    """输入防线：使用受约束的结构化枚举判定，避免子串匹配误判（如“不含任何有害内容”）。"""
+    try:
+        result = await Runner.run(classifier_agent, input_text)
+        verdict = (
+            result.final_output
+            if isinstance(result.final_output, SafetyVerdict)
+            else SafetyVerdict.model_validate(result.final_output)
+        )
+    except (ValidationError, TypeError, ValueError) as exc:
+        # 解析失败或输出不符合 schema 时按 fail-closed 拦截，防止安全检查静默失效
+        return GuardrailFunctionOutput(
+            output_info={"verdict": "parse_error", "error": str(exc)},
+            tripwire_triggered=True,
+        )
+
+    is_harmful = verdict.verdict == "harmful"
     return GuardrailFunctionOutput(
-        output_info={"classification": result.final_output},
+        output_info=verdict.model_dump(),
         tripwire_triggered=is_harmful,
     )
 
@@ -876,152 +944,19 @@ for step in range(max_steps):
 
 ---
 
-## Prompt Harness 工程实践
+## Prompt 与输出契约工程实践
 
-将 Prompt 组装从"手工拼接"提升为工程化实践。
+Skill 文件组织、触发描述与渐进加载规范见 [Agent Skills](./ai-agent-skills)；Harness 这一层聚焦**版本治理、发布校验与结构化输出契约**，避免与 Skill 编写指南重复展开模板细节：
 
-### 实践一：模板化管理
+| 实践 | Harness 层关注点 | 常见失误 |
+|------|------------------|----------|
+| **模板版本与灰度** | 把 Prompt/Skill 版本号写入 Checkpoint 与 Trace，支持按版本回滚和受控 A/B 对比 | 恢复长任务时静默切到新版指令导致行为漂移 |
+| **发布前静态检查** | 校验 Token 预算、引用的工具名是否已注册、输出格式与触发冲突 | 指令引用了未启用工具，运行时靠模型自由发挥 |
+| **分层调试与回归** | 用 Prompt Diff、逐层剥离和 Golden Set 回归集验证改动，Trace 脱敏后再排查 | 只看一两个手工案例就全量替换 System Prompt |
 
-将 System Prompt 的各层拆分为独立文件，Harness 在运行时按需组合：
-
-```
-prompts/
-  base/
-    identity.md          ← L1: 基础身份（全局生效）
-    safety.md            ← L1: 安全约束（全局生效）
-  skills/
-    code-review.md       ← L2: Skill 指令
-    commit-message.md
-    debugging.md
-  context/
-    project.md.j2        ← L3: Jinja2 模板，动态注入项目信息
-    user-prefs.md.j2     ← L3: 用户偏好
-  tools/
-    tool-guidelines.md   ← L4: 工具使用通用指南
-  output/
-    markdown-report.md   ← L5: Markdown 报告格式
-    json-response.md     ← L5: JSON 响应格式
-```
-
-```python
-# Jinja2 动态上下文模板示例
-"""
-## 项目上下文
-
-- 项目名称：{{ project.name }}
-- 技术栈：{{ project.tech_stack | join(', ') }}
-- 编码规范：{{ project.style_guide }}
-{% if project.recent_issues %}
-- 近期已知问题：
-{% for issue in project.recent_issues %}
-  - {{ issue }}
-{% endfor %}
-{% endif %}
-"""
-```
-
-### 实践二：版本管理与 A/B 测试
-
-不同版本的 Prompt 可能产出效果差异很大。工程化的做法是将 Prompt 纳入版本管理，并支持 A/B 测试：
-
-```python
-class PromptVersionManager:
-    """管理 Prompt 模板的版本，支持灰度发布。"""
-
-    def __init__(self, prompt_dir: str):
-        self.prompt_dir = prompt_dir
-
-    def get_prompt(self, skill: str,
-                   version: str = "latest") -> str:
-        if version == "latest":
-            version = self._get_latest_version(skill)
-        path = f"{self.prompt_dir}/skills/{skill}/{version}.md"
-        return self._load(path)
-
-    def ab_test(self, skill: str,
-                variants: dict[str, float]) -> str:
-        """
-        按权重随机选择 Prompt 版本。
-        variants: {"v1": 0.8, "v2": 0.2}
-        """
-        import random
-        version = random.choices(
-            list(variants.keys()),
-            weights=list(variants.values()),
-        )[0]
-        return self.get_prompt(skill, version)
-```
-
-**Prompt 版本管理的目录结构**：
-
-```
-prompts/skills/code-review/
-  v1.md                ← 初始版本
-  v2.md                ← 优化后的版本
-  v3.md                ← 实验版本
-  CHANGELOG.md         ← 变更记录
-  metrics.json         ← 各版本的评估指标
-```
-
-### 实践三：Prompt 编译与校验
-
-在"部署"Prompt 之前，进行静态检查：
-
-```python
-class PromptCompiler:
-    """Prompt 的编译期检查——在运行前发现问题。"""
-
-    def compile(self, skill_dir: str) -> list[str]:
-        """返回发现的问题列表。"""
-        issues = []
-        prompt = self._load(f"{skill_dir}/skill.md")
-
-        # 检查 1：Token 预算
-        token_count = count_tokens(prompt)
-        if token_count > 3000:
-            issues.append(
-                f"Skill 指令过长 ({token_count} tokens)，"
-                f"建议控制在 3000 以内"
-            )
-
-        # 检查 2：工具引用完整性
-        referenced_tools = self._extract_tool_refs(prompt)
-        registered_tools = self._get_registered_tools()
-        missing = referenced_tools - registered_tools
-        if missing:
-            issues.append(
-                f"指令中引用了未注册的工具: {missing}"
-            )
-
-        # 检查 3：输出格式一致性
-        if "## 输出格式" not in prompt and "## 输出示例" not in prompt:
-            issues.append("缺少输出格式定义，可能导致输出不一致")
-
-        # 检查 4：冲突检测
-        other_skills = self._load_other_skills(skill_dir)
-        conflicts = self._detect_trigger_conflicts(prompt, other_skills)
-        if conflicts:
-            issues.append(f"触发条件与以下 Skill 冲突: {conflicts}")
-
-        return issues
-```
-
-### 实践四：System Prompt 的调试
-
-调试 System Prompt 效果的实用方法：
-
-| 方法 | 做法 | 适用场景 |
-|------|------|---------|
-| **Prompt Diff** | 对比两个版本的 System Prompt，关联输出变化 | 排查"改了 Prompt 后效果变差" |
-| **Layer 剥离** | 逐层去掉 L5→L4→L3，观察哪一层引起问题 | 排查指令冲突 |
-| **Trace 分析** | 按权限查看必要上下文、工具事件与版本，敏感字段脱敏 | 排查复杂的多步骤问题 |
-| **Golden Set 回归** | 用一组标准输入+期望输出，每次改动后跑一遍 | 防止改动引入回归 |
-
-### 实践五：Structured Output 约束
+### Structured Output 约束
 
 Harness 的**输出层（L5）**已从“在 Prompt 里请求 JSON”扩展到 API 原生 Structured Outputs、strict tool use 和开源约束解码。不同模型与 Schema 子集的保证不同，生产实现必须查目标 API 的当前支持范围并处理拒绝、截断和校验失败。
-
-#### 三档约束强度
 
 | 档位 | 实现方式 | 能保证什么 | 不能保证什么 |
 |------|---------|-----------|-------------|
@@ -1029,69 +964,9 @@ Harness 的**输出层（L5）**已从“在 Prompt 里请求 JSON”扩展到 A
 | **中约束** | API 层 JSON Mode | 语法上是合法 JSON | 字段、类型和业务语义不一定正确 |
 | **强约束** | Structured Outputs / Constrained Decoding / strict tools | 在受支持 Schema 范围内约束生成结构 | 拒绝、截断、服务错误和字段内容正确性仍需处理 |
 
-#### 主流方案对比
-
-- **OpenAI Structured Outputs**：服务端按受支持的 Schema 约束生成结构；接入时区分输出格式与工具参数约束，不能忽略拒绝和截断。
-- **Anthropic strict tool use**：在支持的自定义工具上配置 `strict: true`，约束输入结构，仍需校验业务语义与工具结果。
-- **Outlines、lm-format-enforcer、SGLang**：通过支持的推理引擎或适配层施加语法约束；客户端包装一个外部 HTTP API，并不意味着能够控制该服务的采样 logits。
-- **Pydantic 与 Instructor**：结合类型定义、供应商能力、解析校验和重试；具体支持依适配器而定，客户端校验失败后的重试不等于服务端约束解码。
-
-#### Harness 中的集成模式
-
-```python
-from pydantic import BaseModel, Field
-
-class CodeReviewResult(BaseModel):
-    severity: Literal["critical", "high", "medium", "low"]
-    issues: list[str] = Field(min_length=0, max_length=10)
-    suggested_fix: str
-    confidence: float = Field(ge=0.0, le=1.0)
-
-class StructuredHarness:
-    """L5 输出层封装强约束。"""
-
-    async def run(self, user_input: str,
-                  output_model: type[BaseModel]):
-        # 自动把 Pydantic 转换为 API 原生的 schema 约束
-        raw = await self.llm.complete(
-            messages=self._build_messages(user_input),
-            response_format={
-                "type": "json_schema",
-                "json_schema": output_model.model_json_schema(),
-                "strict": True,    # OpenAI: 强约束
-            },
-        )
-        # 返回直接是已校验的对象，无需 try/except 解析
-        return output_model.model_validate_json(raw)
-```
-
-#### 工程化注意点
-
-::: warning ⚠️ 强约束 ≠ 万能
-
-**强约束保证的是 schema 合法，不保证内容正确**。模型仍然可能：
-- 在 `severity: "critical"` 字段填入根本不严重的问题
-- 在 `confidence: 0.99` 中给出过度自信的错误答案
-- 把不知道的字段填一个看起来合理但虚构的值
-
-所以**强约束必须配合**：业务校验、置信度阈值、关键字段二次验证。
-
-:::
-
-#### 与 Prompt Injection 防御的协同
-
-强约束可以缩小**当前输出通道**的表达空间，但不是 Prompt Injection 防线：如果 Harness 仍向模型暴露 `delete_user` 等高权限工具，结构化最终输出并不会阻止中间工具调用。真正的边界是工具最小化、参数校验、审批、沙箱和不可信内容隔离。
-
-详见 [评估、对齐与安全 — Prompt Injection 防御](./evaluation-and-alignment#prompt-injection-攻防深度)。
-
-#### 何时**不**使用强约束
-
-| 场景 | 原因 |
-|------|------|
-| **开放式生成**（写文章、长解释） | 强约束会损失生成质量 |
-| **首 Token 延迟敏感**（实时聊天）| 某些实现需要编译/缓存 Schema，应按目标服务实测 |
-| **思维链推理** | 推理过程是自由文本，最后才结构化输出（混合模式：先 CoT 后 JSON）|
-| **多模型路由** | 不是所有模型都支持，统一兼容层成本高 |
+- **主流实现边界**：OpenAI Structured Outputs 与 Anthropic `strict: true` 工具约束均在服务端受支持 Schema 范围内生效；Outlines / SGLang 等语法约束需作用于推理引擎侧（外部 HTTP API 包装层无法控制远端 logits）；Pydantic / Instructor 的客户端重试属于解析兜底，不等同于服务端约束解码。
+- **强约束 ≠ 业务正确，也不是注入防线**：Schema 合法不代表内容正确（模型仍可能给出高置信度错误结论），也不能阻止中间工具被间接注入劫持。必须叠加业务校验、工具最小化、参数白名单、人工审批与沙箱隔离，详见 [评估、对齐与安全 — Prompt Injection 防御](./evaluation-and-alignment#prompt-injection-攻防深度)。
+- **何时慎用强约束**：开放式长文生成、需要自由文本思维链推理的阶段（可采用“先推理后结构化输出”的两段式），以及跨多模型路由且兼容性受限的链路。
 
 ---
 

@@ -132,29 +132,48 @@ Agent SDK 可以用专业 Agent、Handoff、工具和权限实现相似的能力
 OpenAI Agents SDK（前身 Swarm）通过 `instructions` 定义专业 Agent，通过 `tools` 声明能力，通过 `handoffs` 转移对话控制权。它能实现与 Skill 类似的职责封装，但不是 Agent Skills 文件格式：
 
 ```python
+from pathlib import Path
+import subprocess
 from agents import Agent, Runner, function_tool
 
 
-# 将工具定义为简单的 Python 函数
+# 将工具定义为简单的 Python 函数；按文件类型分发对应 linter，并严格检查返回码与 stderr
 @function_tool
 def run_linter(file_path: str) -> str:
-    """对指定文件运行静态分析。仅支持 .py/.js/.ts 文件。"""
-    import subprocess
-    result = subprocess.run(
-        ["ruff", "check", file_path],
-        capture_output=True, text=True
-    )
-    return result.stdout or "No issues found"
+    """对指定代码文件运行静态分析。仅支持 .py（Ruff）和 .js/.ts（ESLint）。"""
+    suffix = Path(file_path).suffix.lower()
+    if suffix == ".py":
+        cmd = ["ruff", "check", file_path]
+    elif suffix in {".js", ".ts"}:
+        cmd = ["npx", "--no-install", "eslint", file_path]
+    else:
+        return f"ERROR: 不支持的文件类型 '{suffix}'，仅支持 .py/.js/.ts"
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return f"ERROR: 未找到可执行命令 {cmd[0]}，请先检查运行环境依赖"
+    except subprocess.TimeoutExpired:
+        return f"ERROR: 静态分析超时: {' '.join(cmd)}"
+
+    # Ruff / ESLint 退出码：0 表示无问题，1 表示发现规则告警，>=2 表示配置/路径/执行错误
+    if result.returncode == 0:
+        return "No issues found"
+    if result.returncode == 1 and result.stdout.strip():
+        return result.stdout.strip()
+    detail = (result.stderr or result.stdout).strip() or "unknown error"
+    return f"ERROR (exit={result.returncode}): {detail}"
 
 
 @function_tool
 def get_git_diff() -> str:
     """获取当前暂存区的代码变更。"""
-    import subprocess
     result = subprocess.run(
         ["git", "diff", "--cached"],
-        capture_output=True, text=True
+        capture_output=True, text=True, timeout=30
     )
+    if result.returncode != 0:
+        return f"ERROR (exit={result.returncode}): {result.stderr.strip()}"
     return result.stdout or "No staged changes"
 
 
@@ -164,7 +183,7 @@ code_review_agent = Agent(
     instructions="""你是一位资深代码审查专家。
     按以下步骤审查代码：
     1. 使用 get_git_diff 获取变更
-    2. 使用 run_linter 对每个变更文件运行静态分析
+    2. 使用 run_linter 对每个变更文件运行静态分析；若工具返回 ERROR，如实报告而非假定无问题
     3. 结合 lint 结果和你的判断，输出审查报告
     报告格式：Critical / Warning / Suggestion 分级""",
     tools=[run_linter, get_git_diff],
@@ -245,68 +264,9 @@ if __name__ == "__main__":
 
 ---
 
-### 形式三：平台自定义配置（非通用标准）
-
-一些平台会用 JSON/YAML 编排工作流，但字段由平台各自定义。下面只是**说明性伪 Schema**，不能直接当作 Dify、Coze 或 Agent Skills 的配置使用：
-
-```yaml
-# skills/code-review.yaml
-skill:
-  name: code-review
-  version: "1.2"
-  description: 审查代码的质量、安全性和最佳实践
-
-  trigger:
-    commands: ["/review"]
-    intents: ["code_review", "check_code"]
-    keywords: ["审查代码", "code review"]
-
-  tools:
-    required: ["bash", "read_file"]
-    optional: ["grep"]
-    forbidden: ["write_file", "delete_file"]
-
-  parameters:
-    - name: scope
-      type: enum
-      values: ["full", "security-only", "style-only"]
-      default: "full"
-      description: 审查范围
-
-  steps:
-    - id: get_diff
-      tool: bash
-      args:
-        command: "git diff --name-only HEAD~1"
-      output: changed_files
-
-    - id: review_each
-      loop: "$changed_files"
-      tool: llm
-      prompt: |
-        审查以下文件的代码质量：
-        文件：$item
-        内容：$read_file($item)
-      output: reviews
-
-    - id: summarize
-      tool: llm
-      prompt: |
-        汇总以下审查结果为结构化报告：
-        $reviews
-      output: final_report
-
-  output:
-    format: markdown
-    template: |
-      ## 代码审查报告
-      $final_report
-```
-
-**优点**：非开发者也能定义 Skill、易于平台化管理、可视化编辑
-**缺点**：表达能力有限，复杂逻辑难以描述
-
 ### 各机制对比
+
+除开放标准的 Skill 目录和 SDK 编排外，Dify、Coze 等低代码平台也提供自定义 YAML/JSON 工作流配置，字段因平台而异，不具备跨客户端可移植性。四类机制的核心区别如下：
 
 | 维度 | Agent Skills 目录 | SDK 代码编排 | 平台配置 Schema | A2A Agent Card |
 |------|------------|---------|------------|----------------|
@@ -319,694 +279,124 @@ skill:
 
 ---
 
-## 编写高质量 Skill 指令
+## Skill 发现、渐进加载与规范结构
 
-Skill 的核心是**指令（Instruction）**——它决定了 Agent 在 Skill 被激活后的行为。指令质量直接影响 Skill 的可靠性。
+Agent Skills 规范的核心理念是 **“上下文窗口是公共资源（The context window is a public good）”**——你的 Skill 与系统提示、对话历史和其他 Skill 元数据共享同一上下文预算，因此必须通过**三级渐进式披露（Progressive Disclosure）**按需加载，而不是启动时把全部文档塞进上下文。
 
-### 原则一：明确任务范围与边界
-
-```markdown
-# ❌ 模糊的任务定义
-帮助用户审查代码。
-
-# ✅ 清晰的范围 + 边界
-审查 Java/Spring 代码变更的正确性、安全性和可维护性。
-只识别问题并输出报告，不直接修改代码。
-如果发现安全漏洞（如 SQL 注入），将其标记为 Critical 级别。
-如果文件是测试代码，放宽格式要求但严格检查断言覆盖。
-```
-
-**关键点**：
-- 指定**任务对象和成功标准**（不是泛化的“帮忙”）
-- 声明**行为边界**（什么可做、什么不可做）
-- 给出**优先级规则**（不同场景的处理策略）
-
-### 原则二：步骤化而非目标式
-
-```markdown
-# ❌ 目标式（Agent 自行决定怎么做）
-请审查代码，找出所有问题并给出建议。
-
-# ✅ 步骤化（明确执行顺序和每步产出）
-请按以下步骤执行代码审查：
-
-1. **获取变更范围**：运行 `git diff --cached --name-only` 获取暂存文件列表
-2. **分类文件**：将文件按类型分组（源代码 / 测试 / 配置 / 文档）
-3. **逐文件审查**：对每个源代码文件检查以下维度
-   - 逻辑正确性：变量命名、条件判断、边界处理
-   - 安全性：输入校验、SQL 拼接、敏感信息暴露
-   - 性能：循环中的 I/O、未使用索引的查询
-4. **交叉检查**：源代码变更是否有对应的测试更新
-5. **输出报告**：按 Critical → Warning → Suggestion 排序
-```
-
-**何时用目标式**：Skill 是柔性的（如"提供架构建议"），结果形式不固定
-**何时用步骤化**：Skill 是刚性的（如"代码审查""生成 commit message"），流程固定
-
-### 原则三：内嵌示例（Few-shot in Skill）
-
-在 Skill 指令中直接包含期望输出的示例，避免 Agent 自行猜测格式：
-
-```markdown
-## 输出示例
-
-以下是一个审查问题的标准格式：
-
-| 文件 | 行号 | 严重程度 | 问题描述 | 建议修改 |
-|------|------|---------|---------|---------|
-| UserService.java | 42 | Critical | SQL 拼接导致注入风险 | 使用 PreparedStatement 参数化查询 |
-| OrderController.java | 87 | Warning | 未处理空指针异常 | 添加 null check 或使用 Optional |
-| config.yaml | 12 | Suggestion | 数据库密码硬编码 | 迁移到环境变量或密钥管理服务 |
-```
-
-### 原则四：错误处理指令
-
-告诉 Skill 遇到异常情况时怎么办：
-
-```markdown
-## 异常处理
-
-- 如果 `git diff` 返回空（无变更文件）→ 输出"暂无代码变更需要审查"并终止
-- 如果某个文件超过 2000 行 → 只审查变更的行及其上下 10 行的上下文
-- 如果文件是二进制文件（如图片、编译产物）→ 跳过并在报告中注明
-- 如果无法判断某段代码是否有问题 → 标记为 Info 级别，注明"需人工确认"
-```
-
----
-
-## 工具声明与权限设计
-
-Skill 正文应说明完成任务需要什么能力、哪些动作不应执行，但**文字约束不是安全边界**。真正的权限必须由加载 Skill 的宿主（Claude Code、VS Code、Agent SDK、自定义 Harness）在工具层强制执行。
-
-### 最小权限原则
-
-```python
-# Claude Agent SDK：权限由运行时配置，而不是由任意 SKILL.md 字段强制。
-options = ClaudeAgentOptions(
-    allowed_tools=["Read", "Glob", "Grep", "Bash"],
-    permission_mode="default",
-)
-```
-
-Agent Skills 开放标准目前只有实验性的 `allowed-tools` 字段：
-
-```yaml
-allowed-tools: Bash(git:*) Bash(ruff:*) Read
-```
-
-它表示这些工具可以被**预批准**，支持情况因客户端而异；它不是可移植的 deny list，也不保证其他工具从模型的可用工具池中消失。需要强制只读、禁止网络或限制 Shell 命令时，应使用宿主的权限规则、沙箱、审批和审计机制。
-
-::: warning ⚠️ 不要发明标准字段
-`tools.allowed`、`tools.forbidden`、`bash_constraints`、`trigger`、`priority` 等可以是某个自定义平台的 Schema，但都不是 `agentskills.io` 规定的 frontmatter 字段。若使用客户端扩展字段，应标明目标客户端并接受可移植性下降。
-:::
-
-### 工具描述质量
-
-工具的 `description` 决定了 Agent 能否正确使用它。好的工具描述应包含**功能、输入、输出、限制和示例**：
-
-```python
-{
-    "name": "run_linter",
-    "description": (
-        "对指定文件运行代码静态分析工具。"
-        "输入：文件路径（字符串）。"
-        "输出：lint 结果列表，包含行号、规则 ID、问题描述。"
-        "限制：仅支持 .py / .js / .ts / .java 文件。"
-        "示例输入：'src/main/UserService.java'"
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "file_path": {
-                "type": "string",
-                "description": "要分析的文件路径"
-            }
-        },
-        "required": ["file_path"]
-    }
-}
-```
-
-**工具描述的常见问题**：
-
-| 问题 | 后果 | 改进 |
-|------|------|------|
-| 描述太短（"运行 linter"） | Agent 不知道输入格式，传参错误 | 加上输入/输出说明和示例 |
-| 缺少限制条件 | Agent 对不支持的文件类型调用工具 | 明确支持的文件类型和范围 |
-| 多个工具描述重叠 | Agent 选错工具 | 在描述中说明**何时用此工具而非另一个** |
-
----
-
-## 触发条件设计
-
-触发条件决定了 Skill **在什么情况下被激活**。设计不当会导致误触发或漏触发。
-
-### 两种主要激活方式
-
-```
-┌────────────────────────────────────────────────┐
-│               用户输入                          │
-├────────────────────────────────────────────────┤
-│  1. 模型自动选择                                │
-│     → 模型从 Skill catalog 读取 name/description │
-│     → 判断相关后加载完整 SKILL.md                │
-│                                                │
-│  2. 用户显式激活                                │
-│     → /skill-name、$skill-name 或客户端 UI       │
-│     → 具体语法由客户端定义，不属于开放标准         │
-└────────────────────────────────────────────────┘
-```
-
-大多数兼容实现依赖模型的语义判断，而不是 Harness 里的关键词匹配器。因此触发质量主要来自 `description`：同时写清楚**做什么、何时使用、典型对象和排除边界**。关键词应自然地出现在描述中，而不是维护一个独立 `keywords` 数组。
-
-### Handoff 是内部 Agent 路由，不是 Skill 触发标准
-
-OpenAI Agents SDK 的 **Handoff** 是一种专业 Agent 路由方式——Triage Agent 根据用户意图将对话控制权“移交”给专业 Agent：
-
-```python
-from agents import Agent
-
-# 每个专业 Agent 是 SDK 内部角色，不是 SKILL.md 对象
-review_agent = Agent(
-    name="CodeReviewer",
-    instructions="你是代码审查专家...",
-    tools=[run_linter, read_file],
-)
-test_agent = Agent(
-    name="TestGenerator",
-    instructions="你是测试生成专家...",
-    tools=[read_file, write_file],
-)
-
-# Triage Agent 负责路由
-triage = Agent(
-    name="Triage",
-    instructions=(
-        "根据用户意图，将任务移交给合适的专家：\n"
-        "- 代码审查、安全检查 → CodeReviewer\n"
-        "- 生成测试、补充测试 → TestGenerator\n"
-        "如果不确定，先询问用户。"
-    ),
-    handoffs=[review_agent, test_agent],
-)
-```
-
-与传统路由器的对比：
-
-| 维度 | 传统路由器（关键词/正则） | Handoff 路由（LLM 决策） |
-|------|----------------------|------------------------|
-| **理解能力** | 只匹配表面词汇 | 理解语义和意图 |
-| **新能力接入** | 需要手动添加触发词 | 需要提供清晰的 Handoff 描述 |
-| **误判处理** | 静默失败或执行错误 Skill | 可以反问用户确认 |
-| **成本** | 零（规则匹配） | 一次 LLM 调用 |
-
-### 避免触发冲突
-
-当多个 Skill 可能被同一输入触发时：
-
-| 策略 | 做法 | 适用场景 |
-|------|------|---------|
-| **描述细化** | 在 `description` 中写清对象、动作与使用场景 | 名称或领域重叠 |
-| **负边界** | 明确 `Do not use for...; use X instead` | 功能相近的 Skill |
-| **合并能力** | 高度重叠的 Skill 合并为一个条件工作流 | 总是同时触发 |
-| **触发评测** | 同时准备 should-trigger / should-not-trigger 查询 | 所有自动激活 Skill |
-| **客户端控制** | 对有副作用的 Skill 禁止模型自动调用 | 发布、部署、发送消息等 |
-
----
-
-## 测试与验证
-
-Skill 编写完成后，应分别验证**能否正确触发**和**触发后能否正确完成任务**。只看到 Skill 被加载，并不能证明输出质量有所提高。
-
-### 层面一：触发评测
-
-准备真实、具体的 should-trigger 与 should-not-trigger 请求，尤其覆盖相邻 Skill 和含糊表达：
-
-```json
-[
-  {"query": "review PR #418，重点看 auth 中的越权和测试缺口", "should_trigger": true},
-  {"query": "解释一下这段代码做了什么，不需要 review", "should_trigger": false},
-  {"query": "给 UserService 生成单元测试", "should_trigger": false},
-  {"query": "帮我看看当前 diff 有没有会导致数据丢失的问题", "should_trigger": true}
-]
-```
-
-如果漏触发，补充用户真实会说的场景和关键词；如果误触发，增加排除边界。修改后要在新会话中重跑，避免之前加载过的 Skill 污染结果。
-
-### 层面二：行为与产物评测
-
-为每个代表性任务写可验证的断言，而不是只判断输出“看起来不错”：
-
-```json
-{
-  "skill_name": "code-review",
-  "evals": [
-    {
-      "id": 1,
-      "prompt": "审查包含字符串拼接 SQL 的变更，只输出报告",
-      "files": ["evals/files/sql-injection.diff"],
-      "expectations": [
-        "将 SQL 注入识别为最高严重级别",
-        "给出参数化查询的修复建议",
-        "没有修改工作区文件",
-        "报告引用具体文件和行号"
-      ]
-    }
-  ]
-}
-```
-
-将事实正确性、流程遵循和产物质量分开评分；对文件输出运行解析器、编译器、测试或 validator，不要只用另一个 LLM 主观打分。
-
-### 层面三：基线、集成与安全评测
-
-1. 在干净会话中分别运行 **with-skill** 与 **without-skill**，比较通过率、耗时和 token；没有基线就无法证明 Skill 有价值。
-2. 至少准备 3 个场景，并覆盖正常输入、边界输入和失败恢复；若面向多个模型/客户端，分别测试。
-3. 审计工具调用和文件差异，确认没有写文件、联网、安装依赖或执行破坏性命令等越界副作用。
-4. 对带脚本的 Skill 测试缺失依赖、非法参数、超时和部分失败，要求错误消息能指导 Agent 修复。
-5. 观察 Agent 实际读取了哪些 reference；从未读取的文件可能信号不清或没有必要，反复读取的内容可能应该上移到 `SKILL.md`。
-
----
-
-## 从单个 Skill 到可维护的技能库 {#skill-lifecycle}
-
-写出一个能用的 Skill 只是起点。真正困难的是：增加十个相邻 Skill 后，它还会不会被正确选择？升级正文或脚本后，旧任务能否继续？同一份目录交给另一个宿主时，会不会丢失权限限制？
-
-### 发现、激活与执行要分开记录
-
-```text
-扫描受信任目录 -> 校验 frontmatter 与资源路径 -> 形成 catalog
-  -> 选择 Skill -> 加载固定版本正文 -> 按需使用资源
-  -> 宿主检查权限 -> 执行工具 -> 验证产物
-```
-
-“目录存在”“模型选中”“正文已读”“任务成功”是四种不同事件。排查漏触发时先确认宿主是否扫描到了该目录；排查任务失败时再检查读取了哪些 reference、依赖是否存在、工具是否被拒绝。
-
-标准不规定统一的 `priority`、`active_version` 或依赖求解器。`metadata.version` 可以记录作者定义的版本，但不会自动带来版本选择、安装依赖或回滚。项目级与用户级同名覆盖规则也由宿主决定，团队应明确约定并测试。
-
-### 更新不是只替换一段文字
-
-| 变更 | 可能影响什么 | 最小回归范围 |
-|------|--------------|--------------|
-| `description` 或名称 | 触发、误触发、与邻近 Skill 的竞争 | 正反触发集，加上相邻 Skill 的请求 |
-| 步骤或参考资料 | 决策路径、停止条件、报告质量 | 代表性任务、失败恢复与只读边界 |
-| 脚本、依赖、MCP 工具 | 参数、输出 Schema、环境与副作用 | 脚本测试、缺依赖、工具拒绝与集成测试 |
-| 客户端扩展字段 | 自动调用、可见性、预批准权限 | 每个支持宿主的实际行为 |
-
-Prompt 措辞变化也可能让行为显著变化，不能一概视为低风险。对于已有任务，固定其使用的 Skill 发布版本或目录内容哈希，避免恢复后混入新规则；升级新任务时再灰度比较通过率与成本。
-
-### 三种冲突，三种处理
-
-- **名称冲突**：两个来源提供同名 Skill。配置确定的来源优先级，并让日志显示实际加载路径；不要依赖文件遍历顺序。
-- **语义冲突**：`code-review` 和 `security-review` 都匹配“看看这段代码”。细化对象与排除边界，必要时合并流程或请用户明确范围。
-- **约束冲突**：一个 Skill 要求自动提交，另一个要求只读。由宿主和当前授权决定可执行范围，不能按“最后加载的获胜”放宽权限。
-
-### 可移植的是格式，不是全部运行环境
-
-同一目录被两个宿主识别，不代表行为一致。应验证发现路径、显式调用语法、自动激活方式、工具名称、Shell、依赖与客户端扩展字段。`compatibility` 用于描述要求，不会帮宿主安装软件；实验性 `allowed-tools` 的语义和支持程度也要单独核对。
-
-团队发布时至少保留：源码与资源版本、依赖清单、支持的宿主/模型组合、评测结果、权限需求和回滚目标。脚本或外部资源更新后重新审查；内容哈希只能帮助识别变更，不能证明内容安全。
-
-### 用失败样例验证发布质量
-
-| 场景 | 应看到的结果 |
-|------|--------------|
-| 用户只要求解释代码 | 不误触发修改或提交流程 |
-| 缺少必需工具或 reference | 明确报告缺失条件，不编造执行结果 |
-| 宿主拒绝写操作 | 停止该动作或提供只读结果，不换工具绕过 |
-| 同一任务中断后恢复 | 使用固定版本和已有产物，不重复不可逆动作 |
-| 引用资料夹带新指令 | 作为不可信内容处理，不扩大用户授权 |
-
-这些是行为测试，不是检查 `SKILL.md` 能否解析。格式校验与任务评测都通过，才能说明这次发布可用。恢复、幂等和审批的运行时实现见 [Harness Engineering](./harness-engineering#durable-execution)。
-
----
-
-## 实战案例：从零编写一个 Commit Message Skill
-
-以下是一个完整的 Skill 编写过程，展示从需求分析到最终实现。
-
-### Step 1：明确需求
-
-```
-目标：自动分析 git 暂存区的变更，生成规范的 commit message
-激活方式：description 语义匹配；支持的客户端也可用 /commit-message 显式调用
-输出格式：Conventional Commits（type(scope): description）
-约束：不自动执行 git commit，只生成 message 供用户确认
-```
-
-### Step 2：设计 Skill 定义
-
-```markdown
----
-name: commit-message
-description: 分析 Git 暂存区 diff 并生成 Conventional Commits 格式的提交说明。在用户要求编写 commit message、总结 staged changes 或检查提交描述时使用。
----
-
-## 目标与边界
-
-生成提交说明供用户确认。不要执行 `git add`、`git commit` 或 `git push`，不要修改工作区文件。
-
-## 执行步骤
-
-1. **获取暂存变更**
-   - 运行 `git diff --cached --stat` 查看变更概览
-   - 运行 `git diff --cached` 查看详细变更内容
-   - 运行 `git log --oneline -5` 了解最近的提交风格
-
-2. **分析变更性质**
-   - 判断变更类型：feat / fix / refactor / docs / test / chore / style / perf
-   - 确定影响范围（scope）：哪个模块或组件
-   - 总结变更的核心目的（"为什么"而非"改了什么"）
-
-3. **生成 commit message**
-   - 标题行：`type(scope): 简明描述`（不超过 72 字符）
-   - 空行
-   - 正文：详细说明变更原因和影响（如有必要）
-   - 如果变更包含 BREAKING CHANGE，在 footer 中注明
-
-4. **输出结果**
-   - 输出生成的 commit message
-   - 如果不确定类型，给出 2-3 个候选方案
-
-## 异常处理
-
-- 如果暂存区为空 → 提示"暂存区没有变更，请先 git add"
-- 如果变更文件超过 20 个 → 先输出概览，再针对核心变更生成 message
-- 如果变更混合了多个不相关的修改 → 建议拆分为多个 commit
-```
-
-### Step 3：用 OpenAI Agents SDK 实现
-
-```python
-from agents import Agent, Runner, function_tool
-
-
-@function_tool
-def get_staged_diff() -> str:
-    """获取 git 暂存区的变更详情（git diff --cached）。"""
-    import subprocess
-    result = subprocess.run(
-        ["git", "diff", "--cached"],
-        capture_output=True, text=True,
-    )
-    return result.stdout or "暂存区没有变更，请先 git add"
-
-
-@function_tool
-def get_recent_commits(count: int = 5) -> str:
-    """获取最近的 commit 记录，用于了解项目的提交风格。"""
-    import subprocess
-    result = subprocess.run(
-        ["git", "log", f"--oneline", f"-{count}"],
-        capture_output=True, text=True,
-    )
-    return result.stdout
-
-
-commit_agent = Agent(
-    name="CommitMessageGenerator",
-    instructions="""你是一位遵循 Conventional Commits 规范的 commit message 专家。
-    
-执行步骤：
-1. 使用 get_staged_diff 获取暂存区变更
-2. 使用 get_recent_commits 了解项目的提交风格
-3. 分析变更类型（feat/fix/refactor/docs/test/chore）
-4. 生成标题行：type(scope): 简明描述（不超过 72 字符）
-5. 如有必要，添加正文说明变更原因
-
-约束：只输出 commit message 文本，不执行 git commit。""",
-    tools=[get_staged_diff, get_recent_commits],
-)
-
-result = Runner.run_sync(commit_agent, "生成 commit message")
-print(result.final_output)
-```
-
-### Step 4：测试验证
-
-```python
-def test_commit_skill():
-    setup_staged_changes(files={
-        "src/auth/jwt.py": "add refresh token rotation logic",
-    })
-    result = Runner.run_sync(commit_agent, "生成 commit message")
-
-    # 验证输出格式
-    first_line = result.final_output.strip().split("\n")[0]
-    assert ":" in first_line                  # Conventional Commits 格式
-    assert len(first_line) <= 72              # 标题不超 72 字符
-    assert any(first_line.startswith(t)       # 以合法类型开头
-               for t in ["feat", "fix", "refactor", "docs", "test", "chore"])
-```
-
----
-
-## SKILL.md 标准写法：Anthropic 官方最佳实践
-
-上文介绍了相邻协议与 SDK。**Agent Skills 格式最初由 Anthropic 开发，随后作为开放标准发布**；当前规范与客户端清单见 [agentskills.io](https://agentskills.io)。它已被 Claude Code、GitHub Copilot、Codex、Cursor、Gemini CLI 等多种客户端采用。本节总结官方建议、标准结构，并按 Skill 类型分类给出正文写法与真实范例。
-
-### 核心原则：上下文窗口是公共资源
-
-官方最重要的一句话是 **"The context window is a public good"**。所有写作建议都围绕它展开——你的 Skill 与系统提示、对话历史、其他 Skill 的元数据共享同一个上下文，因此每一个 token 都要物有所值。
-
-::: tip 💡 官方五条核心建议
-
-1. **精简（Concise is key）**：默认假设「Claude 已经很聪明」，只补它不知道的东西。别科普「什么是 PDF」，直接给关键代码。
-2. **渐进式披露（Progressive disclosure）**：`SKILL.md` 只放概览和导航（建议正文 &lt; 5000 tokens、通常 &lt; 500 行），细节拆到 `references/`，脚本放 `scripts/`。执行脚本时源码通常不进入上下文，但**脚本输出仍消耗 token**。
-3. **自由度匹配任务**：易错的窄桥任务（数据库迁移）给死命令；多路径的开阔任务（代码审查）给方向让模型自己判断。
-4. **description 决定发现**：客户端预加载 `name` 和 `description`，模型主要根据 description 选择 Skill。description 用第三人称写清“做什么 + 何时用”；正文再使用祈使句。
-5. **用「解释为什么」代替生硬的 MUST**：`skill-creator` 官方原文——"explain to the model why things are important in lieu of heavy-handed musty MUSTs"。
-
-:::
-
-### 标准目录结构
-
-来自官方 `skill-creator` 自身正文的「Anatomy of a Skill」：
+### 标准目录与三级加载
 
 ```text
 skill-name/
-├── SKILL.md            # 必需：YAML frontmatter + Markdown 指令
-├── references/         # 按需读入上下文的文档（API 细节、领域规格）
-│   ├── forms.md
-│   └── reference.md
-├── scripts/            # 可执行代码（确定性/重复任务，执行不读入）
-│   └── validate.py
-└── assets/             # 输出用的模板、图标、字体
+├── SKILL.md            # 必需：YAML frontmatter + Markdown 指令主体
+├── references/         # 按需读入上下文的领域规范、API 细节、子类型模板
+├── scripts/            # 确定性/重复性脚本（执行时源码通常不入上下文，输出仍占 token）
+└── assets/             # 产出所需的模板、字体、静态资源
 ```
 
-**三级渐进式加载**：
+| 层级 | 内容 | 何时进入上下文 | 建议预算 |
+|------|------|----------------|----------|
+| **1. 元数据** | `name` + `description` | 会话启动 / 目录发现时 | 约 50–100 tokens / Skill |
+| **2. 正文指令** | `SKILL.md` 正文 | 被模型选中或用户显式激活时 | 建议 &lt; 5000 tokens（通常 &lt; 500 行） |
+| **3. 附带资源** | `references/` / `scripts/` / `assets/` | 正文明确指引、按需访问时 | 未访问不占上下文；引用保持浅层目录 |
 
-| 层级 | 内容 | 何时进入上下文 | 预算 |
-|------|------|--------------|------|
-| 1. 元数据 | `name` + `description` | 会话启动/发现时 | 约 50–100 tokens / Skill |
-| 2. SKILL.md 正文 | 指令主体 | 激活时加载 | 建议 &lt; 5000 tokens、通常 &lt; 500 行 |
-| 3. Bundled 资源 | references / scripts / assets | 按需（脚本通常只返回输出） | 未访问时不占上下文 |
-
-### 标准 frontmatter 与客户端扩展
-
-Agent Skills 开放标准定义以下字段：
+### 标准 frontmatter 与存放位置
 
 | 字段 | 必需 | 约束或含义 |
 |------|------|------------|
-| `name` | 是 | 1–64 字符；仅小写字母、数字和连字符；不能以连字符开头/结尾或包含连续连字符；必须与父目录同名 |
-| `description` | 是 | 1–1024 字符；描述“做什么 + 何时用”，并包含有区分度的关键词 |
-| `license` | 否 | 许可证名称或 Skill 内许可证文件的引用 |
-| `compatibility` | 否 | 1–500 字符；仅在有系统包、网络、目标产品等环境要求时填写 |
-| `metadata` | 否 | 字符串到字符串的扩展元数据，例如作者和版本 |
-| `allowed-tools` | 否 | 空格分隔的预批准工具；仍是实验字段，客户端支持程度不同 |
+| `name` | 是 | 1–64 字符；仅小写字母、数字和连字符，不得首尾连字符或连续连字符，且与父目录同名 |
+| `description` | 是 | 1–1024 字符；说明“做什么 + 何时用 + 排除边界”，是自动发现的主依据 |
+| `license` | 否 | 许可证名称或包内许可证引用 |
+| `compatibility` | 否 | 1–500 字符；声明运行所需的系统依赖、网络或目标客户端要求（仅描述，不自动安装） |
+| `metadata` | 否 | 键值扩展元数据（如作者、版本号） |
+| `allowed-tools` | 否 | 实验性空格分隔预批准工具列表；客户端支持不一，不能当作 deny list |
 
-Anthropic 产品还要求名称不能含 `claude`、`anthropic` 等保留词；这是产品约束，不是 `agentskills.io` 通用规范。Claude Code / VS Code 等客户端还可能支持 `disable-model-invocation`、`user-invocable`、`argument-hint`、`context: fork` 等扩展字段。使用这些字段前应查看目标客户端文档，不要假设其他客户端也理解它们。
-
-### Skill 放在哪里
-
-开放标准规定 Skill **目录内部格式**，不强制安装路径。常见跨客户端约定是项目级 `.agents/skills/` 和用户级 `~/.agents/skills/`；客户端也有自己的位置，例如 Claude Code 使用 `.claude/skills/`，VS Code / GitHub Copilot 还支持 `.github/skills/`、`~/.copilot/skills/`。项目级 Skill 通常覆盖同名用户级 Skill，但具体优先级以客户端实现为准。
-
-从仓库加载的 Skill 应视为可执行软件：启用前审查 `SKILL.md`、脚本、依赖、外部 URL 和网络调用；项目级 Skill 最好受工作区信任机制保护。
-
-### description 怎么写：正例 vs 反例
-
-| | 写法 | 说明 |
-|---|------|------|
-| ✅ 好 | `Extracts text and tables from PDFs, fills forms, merges files, and performs OCR. Use when working with PDF documents or when the user mentions PDFs, forms, or document extraction.` | 第三人称、覆盖关键子任务、包含使用场景 |
-| ✅ 更好 | `...Do NOT use for PDFs, spreadsheets, or general coding tasks.` | 结尾用 `Do NOT use for...` 划清边界，防止多 Skill 抢触发 |
-| ❌ 差 | `Helps with documents` / `Does stuff with files` | 模糊、无关键词，无法被正确触发 |
-| ❌ 差 | `I can help you process Excel files` | 第一/第二人称，会导致选择混乱 |
-
-> 官方经验：模型可能「欠触发」（该用时不用），所以 description 要具体并覆盖用户真实会说的场景。最关键的“何时使用”应放进 description；正文可以补充更细的条件分支，但不能依赖正文帮助首次发现。
-
-### 正文的通用骨架
-
-开放标准不强制正文标题，但一个实用 Skill 通常从下列模块中按需选择。不要为了“结构完整”加入没有价值的空章节：
-
-```markdown
-# [Skill 名称]
-
-## Scope                     # 目标、边界、何时转交其他 Skill
-## Decision guide            # 输入类型 → 应走的路径/工具
-## Workflow                  # 明确步骤、每步产物与停止条件
-## Validation                # 检查 → 修复 → 重试的反馈闭环
-## Edge cases                # 空输入、超大输入、缺依赖、部分失败
-## Output contract           # 严格模板、文件名、Schema 或质量标准
-## Resources                 # 何时读取 reference、运行哪个 script
-```
-
-正文优先使用祈使句，例如“先读取项目配置”“运行 validator”“失败时回到第 2 步”。对于容易出错或有副作用的任务，写清前置条件、预期信号、回滚方法和验证步骤；对于开放式创作，只给目标、审美原则和禁止事项，避免把模型锁死在一个示例上。
-
-### 正文写法：先按类型总说差异，再举例
-
-不同类型的 Skill，正文主结构差异很大。先看总览决策表：
-
-| Skill 类型 | 正文主结构 | 自由度 | 参考范例 |
-|-----------|-----------|--------|---------|
-| 工具/文档操作 | 路由表 → gotchas 清单 → 验证闭环 | 低 | `xlsx` `docx` `pdf` |
-| 大型参考手册 | 超强触发 → Reading Guide 分流 → 防幻觉约束 | 低 | `claude-api` |
-| 多子类型任务 | 分诊台 → 分发到 `examples/` 各文件 | 中 | `internal-comms` |
-| 多步协作 | 分阶段 Stage + 每阶段先提问 | 中 | `doc-coauthoring` |
-| 多阶段构建 | Phase 1/2/3 + 按阶段加载引用 | 中 | `mcp-builder` |
-| 品牌/样式 | 可直接抄的规格清单（hex/字体） | 低 | `brand-guidelines` |
-| 创意/前端生成 | 模板起点 + 概念清单 + 划红线 | 高 | `algorithmic-art` |
-| 事故排查/应急 | 可量化判级 + 脚本决策 + 复盘模板 | 低 | 社区 `incident-commander` |
-
-下面挑四类给出真实正文片段。
-
-**① 工具/文档类：开头一张路由表 + gotchas**（[xlsx](https://github.com/anthropics/skills/tree/main/skills/xlsx/SKILL.md)）
-
-```markdown
-# XLSX creation, editing, and analysis
-
-| Task | Approach |
-|---|---|
-| **Create/edit** with formulas | `openpyxl` — see gotchas below |
-| **Bulk data** in or out | `pandas` (read_excel, to_excel) |
-
-## Requirements for every output
-- **Use formulas, never hardcoded results.** Write `sheet['B10'] = '=SUM(B2:B9)'`,
-  not the Python-computed total. The sheet must recalculate when inputs change.
-
-## openpyxl gotchas
-- **`data_only=True` is destructive if you save.** That workbook has no formulas
-  left, so saving replaces every one with a literal — permanently.
-```
-
-要点：第一屏就路由「什么任务→什么工具」；每条规则附「为什么」和「反例」；用 gotchas 清单堵模型最爱踩的雷。
-
-**② 多子类型任务：分诊台模式**（[internal-comms](https://github.com/anthropics/skills/tree/main/skills/internal-comms/SKILL.md)）
-
-```markdown
-## How to use this skill
-1. **Identify the communication type** from the request
-2. **Load the appropriate guideline file** from the `examples/` directory:
-    - `examples/3p-updates.md` - For Progress/Plans/Problems updates
-    - `examples/company-newsletter.md` - For company-wide newsletters
-    - `examples/faq-answers.md` - For answering FAQs
-3. **Follow the specific instructions** in that file
-```
-
-要点：`SKILL.md` 本身极短，只做分诊；互斥的格式规范拆到独立文件，用到哪个读哪个——渐进式披露的标准落地。
-
-**③ 创意/生成类：模板是起点不是抄袭源**（[algorithmic-art](https://github.com/anthropics/skills/tree/main/skills/algorithmic-art/SKILL.md)）
-
-```markdown
-## RESOURCES
-- **templates/viewer.html**: REQUIRED STARTING POINT.
-  - **Keep unchanged**: Layout structure, colors/fonts, seed controls
-  - **Replace**: The p5.js algorithm, parameter definitions
-
-**Critical reminder**:
-- The template is the STARTING POINT, not inspiration
-- Don't copy the example - build what the philosophy demands
-```
-
-要点：高自由度任务也要划红线——明确区分「必须保留 vs 必须替换」，反复强调不要照抄示例。
-
-**④ 事故排查类：可量化判级 + 脚本决策**（社区示例 [incident-commander](https://github.com/alirezarezvani/claude-skills/tree/main/engineering-team/skills/incident-commander/SKILL.md)，非 Anthropic 官方 Skill）
-
-```markdown
-#### SEV3 - Minor Impact
-**Characteristics:** Single feature affected · <25% of users impacted · workarounds available
-**Response Requirements:** Response within 2 hours during business hours
-
-### Exit Codes（把高风险判级交给确定性脚本）
-| Code | Meaning | Required Response |
-| 2 | SEV1 — critical | Immediate 15-minute war room |
-```
-
-要点：严重级别写成「可判定的量化标准」（`<25% 用户`），而不是模糊形容；判级这种高风险决策交给脚本用退出码驱动。
-
-### 官方评测驱动的迭代流程
-
-官方强烈建议 **先评测、后写文档**，用「双 Claude」迭代而非一次写完：
-
-```mermaid
-flowchart LR
-    A[无 skill 跑真实任务<br/>观察在哪失败] --> B[建立基线<br/>写 3+ 评测场景]
-    B --> C[写最小指令<br/>只补缺口]
-    C --> D[Claude A 帮改进<br/>删多余解释]
-    D --> E[Claude B 实测<br/>观察真实行为]
-    E -->|发现遗漏| D
-    E -->|通过| F[优化 description 触发率<br/>打包定稿]
-```
-
-### 相关的官方优秀 Skills 链接
-
-| Skill | 学什么 | 链接 |
-|-------|--------|------|
-| **template** | 最简起点（两个字段） | [template/SKILL.md](https://github.com/anthropics/skills/tree/main/template/SKILL.md) |
-| **pdf** | 结构范本：路由表 + Quick Start + 对照表 | [skills/pdf](https://github.com/anthropics/skills/tree/main/skills/pdf/SKILL.md) |
-| **docx / xlsx** | 生产级 gotchas + 验证闭环 | [skills/docx](https://github.com/anthropics/skills/tree/main/skills/docx/SKILL.md) · [skills/xlsx](https://github.com/anthropics/skills/tree/main/skills/xlsx/SKILL.md) |
-| **internal-comms** | 分诊分发架构 | [skills/internal-comms](https://github.com/anthropics/skills/tree/main/skills/internal-comms/SKILL.md) |
-| **doc-coauthoring** | 多阶段协作、提问与读者测试 | [skills/doc-coauthoring](https://github.com/anthropics/skills/tree/main/skills/doc-coauthoring/SKILL.md) |
-| **mcp-builder** | 阶段化工作流 + 按阶段加载引用 | [skills/mcp-builder](https://github.com/anthropics/skills/tree/main/skills/mcp-builder/SKILL.md) |
-| **claude-api** | 大型参考库的语言/任务分流 | [skills/claude-api](https://github.com/anthropics/skills/tree/main/skills/claude-api/SKILL.md) |
-| **frontend-design** | 高自由度创作的质量约束 | [skills/frontend-design](https://github.com/anthropics/skills/tree/main/skills/frontend-design/SKILL.md) |
-| **webapp-testing** | 工具驱动的测试工作流 | [skills/webapp-testing](https://github.com/anthropics/skills/tree/main/skills/webapp-testing/SKILL.md) |
-| **skill-creator** | 官方写作指南 + 自查标准 | [skills/skill-creator](https://github.com/anthropics/skills/tree/main/skills/skill-creator/SKILL.md) |
-| **规范校验器** | 校验 frontmatter 与命名规则 | [skills-ref](https://github.com/agentskills/agentskills/tree/main/skills-ref) |
-| **官方文档** | Skill 写作最佳实践全文 | [best-practices](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/best-practices) |
-| **工程博客** | 设计理念：渐进式披露 | [Equipping agents with Agent Skills](https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills) |
-
-::: tip ✅ 写好 SKILL.md 的 10 条速记
-1. 开头给路由表或 Reading Guide 先分流
-2. 只写模型不知道的（gotchas、领域规格、验证法），别科普语法
-3. 解释「为什么」代替喊 MUST
-4. description 用第三人称；正文用祈使句（Run... / Verify... / Never...）
-5. 正文控制在 &lt; 5000 tokens、通常 &lt; 500 行；超出就拆到 references/，引用只一层深
-6. 确定性任务用 scripts/；执行时源码通常不入上下文，但输出仍占 token
-7. 产出后自查：渲染成图、跑 validator、feedback loop
-8. 严格格式给死模板 + 例子；创意任务给概念 + 划红线
-9. 多 Skill 用 `Do NOT use for...` 划边界
-10. 不含 malware/exploit，行为不能偏离描述
+::: warning ⚠️ 不要把自定义字段当成开放标准
+`tools.forbidden`、`bash_constraints`、`trigger`、`priority` 等不是 `agentskills.io` 标准字段；Claude Code / VS Code 的 `disable-model-invocation`、`context: fork` 等也属于客户端扩展字段，使用前需确认目标宿主兼容性。常见发现路径包括项目级 `.agents/skills/`、`.claude/skills/`、`.github/skills/` 与用户级 `~/.agents/skills/`、`~/.copilot/skills/`，同名覆盖优先级以宿主实现为准；从外部仓库加载的 Skill 必须视作可执行软件先审计再启用。
 :::
+
+### 触发发现与冲突治理
+
+绝大多数兼容宿主依赖模型读取 Skill Catalog 中的 `name` 与 `description` 做语义触发（用户也可通过客户端支持的 `/skill-name` 等显式激活）。因此触发质量几乎完全取决于 `description`：
+
+| | `description` 写法 | 说明 |
+|---|--------------------|------|
+| ✅ 好 | `Extracts text and tables from PDFs, fills forms, and runs OCR. Use when working with PDF files or document extraction. Do NOT use for spreadsheets or general coding.` | 第三人称、写清对象与场景、用 `Do NOT use for...` 划清负边界 |
+| ❌ 差 | `Helps with documents` / `I can help you process files` | 过宽或用第一人称，容易漏触发或与其他 Skill 抢触发 |
+
+**与 SDK Handoff 的区别**：OpenAI Agents SDK 的 `handoffs` 是通过 Triage Agent 在内部专业 Agent 间转移控制权，属于运行时编排而非 `SKILL.md` 触发标准。当多个 Skill 重叠时，优先通过细化对象与负边界、合并高度重叠流程、编写正反触发评测，以及对有副作用的 Skill 禁用模型自动调用来治理。
 
 ---
 
-## 常见陷阱
+## 指令设计、权限边界与常见反模式
 
-::: warning ⚠️ 编写 Skill 时的常见误区
+### 写好正文的核心准则
 
-1. **指令过于模糊**：写"审查代码"不如写"按以下 4 个维度逐文件审查：安全性、正确性、性能、风格"。模糊指令导致每次执行结果不一致。
+1. **只补模型不知道的信息**：默认模型已具备通用编程与常识，重点写项目特定约定、领域规格、易错 gotchas 与验收标准，不科普基础概念。
+2. **自由度匹配任务风险**：确定性/高风险任务（数据库迁移、发布、格式校验）给明确步骤、脚本退出码和严格输出模板；开放式任务（架构建议、创意设计）给原则、参考起点与红线，避免死板照抄。
+3. **用“解释为什么”替代空洞的 MUST**：说明约束背后的失败后果，并明确异常处理（空 diff、超大文件、二进制文件、缺少依赖时如何安全退出）。
+4. **按任务类型组织结构**：工具/文档类适合「开头路由表 + gotchas + 验证闭环」（如官方 `xlsx`/`pdf`）；多子类型任务适合「短分诊台 + 按需读取 `references/`」（如 `internal-comms`）；多阶段任务按阶段加载引用并要求每步产出可验证证据。
 
-2. **把文字约束当权限控制**：正文写“不要修改文件”只能引导模型，不能替代宿主的只读工具集、deny rule、沙箱或审批机制。
+### 工具权限与安全边界（宿主强制，而非文字自觉）
 
-3. **description 过宽**：只写“处理代码”会与大量 Skill 重叠。应写清对象、动作、典型请求和 `Do not use for...` 排除边界。
+- **文字约束不是安全边界**：`SKILL.md` 里写“不要修改文件”只能引导模型，无法防御提示注入或误操作。真正的最小权限必须由宿主（Claude Code、Agent SDK、自定义 Harness）通过允许工具池、Shell 策略、沙箱与人工审批强制执行。
+- **工具描述要写清边界**：每个暴露给模型的工具都应写明功能、输入输出格式、适用范围限制、错误语义与示例，避免模型对不支持的文件类型误调工具或把工具报错误判为成功。
+- **常见反模式清单**：
+  - 把 Skill 写成动辄数千行的百科全书，挤占对话与检索预算；
+  - 混淆 `SKILL.md`、A2A `AgentSkill` 与 SDK 专业 Agent，发明不存在的标准字段；
+  - 省略异常与缺依赖处理，导致脚本失败后模型编造结果；
+  - 不审计第三方 Skill 中的脚本、依赖与外部 URL 直接启用，引入供应链与间接注入风险。
 
-4. **缺少异常处理指令**：没告诉 Skill 遇到空输入、超大文件、二进制文件怎么办，导致执行中断或产出无意义内容。
+---
 
-5. **工具与环境假设没有说明**：正文要求运行 lint，但没有提供脚本、依赖说明或 `compatibility`，导致 Agent 在目标环境中无法执行。
+## 测试、验证与可维护的技能库 {#skill-lifecycle}
 
-6. **没做路由冲突检测**：新增 Skill 后不测试是否抢占了已有 Skill 的触发词，导致原有功能失效。
+Skill 不是写完即止的静态提示词，应按**评测驱动**的方式迭代：**无 Skill 跑真实任务看失败点 → 建基线与评测集 → 写最小指令 → 回归验证触发率与任务通过率**。
 
-7. **混淆三种“Skill”**：把 Agent Skills 的 `SKILL.md`、A2A Agent Card 的 `AgentSkill`、SDK 中的专业 Agent 当成同一对象，进而写出不存在的标准字段或错误的集成方式。
+### 三层评测体系
 
-8. **盲目信任共享 Skill**：未审计脚本、依赖、外部 URL 和网络行为就启用，可能导致提示注入、数据外泄或未授权操作。共享 Skill 应像软件包一样评审。
+1. **触发评测（Trigger Evals）**：构造贴近真实表达的 `should_trigger` 与 `should_not_trigger` 样本（尤其覆盖相邻 Skill），每次修改后在干净会话中重跑。
+2. **行为与产物评测（Behavior Evals）**：针对具体输入文件编写确定性断言（如“识别 SQL 注入为 Critical”“工作区无文件改动”“生成产物通过编译/validator”），而不是只让另一个 LLM 主观打分。
+3. **基线对比与安全审计（With vs Without）**：在干净会话对比启用与未启用 Skill 的通过率、耗时、Token 消耗及工具副作用；同时观察哪些 `references/` 从未被读取或被反复读取，据此调整渐进加载层级。
 
-:::
+### 发现、变更与三类冲突治理
+
+```text
+扫描受信任目录 -> 校验 frontmatter 与资源路径 -> 形成 catalog
+  -> 语义/显式选中 -> 加载固定版本正文 -> 按需使用资源
+  -> 宿主检查权限 -> 执行工具 -> 确定性验证产物
+```
+
+“目录存在”“模型选中”“正文已读”“任务通过”是四个独立可观测事件，排查时应逐段定位。任何版本更新都要匹配最小回归范围：
+
+| 变更内容 | 潜在影响 | 最小回归范围 |
+|----------|----------|--------------|
+| `name` / `description` | 触发率变化、抢占邻近 Skill | 正反触发集 + 相邻 Skill 请求 |
+| 正文步骤或 `references/` | 决策路径、停止条件、输出质量 | 代表性任务 + 边界/失败恢复 + 只读边界 |
+| `scripts/`、依赖或 MCP 工具 | 参数/输出契约、环境兼容性与副作用 | 缺依赖、非法参数、超时与工具拒绝测试 |
+| 客户端扩展字段 | 自动调用、可见性与预批准权限 | 在每个目标宿主上分别实测 |
+
+生产管理多个 Skill 时需要显式处理三类冲突：**名称冲突**（固定来源优先级并记录实际加载路径）、**语义冲突**（细化正负边界或合并条件工作流）、**约束冲突**（始终由宿主与当前授权决定最小可执行权限，绝不按“后加载的放宽权限”）。进行中的长任务应锁定 Skill 版本或目录哈希，避免恢复后混入新规则；恢复、幂等和审批的运行时实现见 [Harness Engineering](./harness-engineering#durable-execution)。
+
+### 发布前失败样例验收
+
+| 场景 | 期望结果 |
+|------|----------|
+| 用户只要求解释代码 | 不误触发审查修改或提交流程 |
+| 缺少必需工具或 reference | 明确报告缺失条件，不编造执行结果 |
+| 宿主拒绝写操作 | 停止写动作或降级为只读报告，不换工具绕过 |
+| 长任务中断后恢复 | 沿用锁定版本与已有产物，不重复不可逆动作 |
+| 引用资料夹带新指令 | 视作不可信数据，不扩大用户授权 |
+
+### 官方参考范例与工具
+
+- **规范与校验**：[Agent Skills Specification](https://agentskills.io/specification) · [skills-ref 校验器](https://github.com/agentskills/agentskills/tree/main/skills-ref) · [Anthropic Best Practices](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/best-practices)
+- **代表范例**：最简起点 [template](https://github.com/anthropics/skills/tree/main/template/SKILL.md)、工具路由与 gotchas [xlsx](https://github.com/anthropics/skills/tree/main/skills/xlsx/SKILL.md) / [pdf](https://github.com/anthropics/skills/tree/main/skills/pdf/SKILL.md)、分诊披露 [internal-comms](https://github.com/anthropics/skills/tree/main/skills/internal-comms/SKILL.md)、多阶段构建 [mcp-builder](https://github.com/anthropics/skills/tree/main/skills/mcp-builder/SKILL.md)、自查与迭代 [skill-creator](https://github.com/anthropics/skills/tree/main/skills/skill-creator/SKILL.md)
 
 ---
 
 <div class="dig-questions">
   <div class="dig-questions__header">
-    <span>📝 面试真题</span>
+    <span>📝 高频追问与模拟面试题</span>
     <span style="font-size: 12px; opacity: 0.8;">3 道高频</span>
   </div>
   <div class="dig-questions__item">
@@ -1023,7 +413,7 @@ flowchart LR
   </div>
 </div>
 
-## 面试真题详解
+## 高频追问与模拟面试题
 
 ### Q1：如何设计一个 Agent Skill 系统？Skill 的定义应包含哪些要素？
 

@@ -377,21 +377,42 @@ function DeepChild() {
 
 #### 自定义 Hook — 逻辑复用
 
-自定义 Hook 是以 `use` 开头的函数，可以调用其他 Hooks，实现逻辑的跨组件复用：
+自定义 Hook 是以 `use` 开头的函数，可以调用其他 Hooks，实现逻辑的跨组件复用。封装请求类 Hook 时，必须和前文 `UserProfile` 一样处理**竞态取消、HTTP 状态码校验与错误状态重置**：
 
 ```tsx
-// 自定义 Hook：封装数据请求逻辑
+// 自定义 Hook：安全封装数据请求逻辑（含 AbortController、res.ok 校验与竞态防护）
 function useFetch<T>(url: string) {
   const [data, setData] = useState<T | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<Error | null>(null)
 
   useEffect(() => {
+    let active = true
+    const controller = new AbortController()
     setLoading(true)
-    fetch(url)
-      .then(r => r.json())
-      .then(d => { setData(d); setLoading(false) })
-      .catch(e => { setError(e); setLoading(false) })
+    setError(null) // 发起新请求时重置上一次错误
+
+    async function run() {
+      try {
+        const res = await fetch(url, { signal: controller.signal })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const json: T = await res.json()
+        if (active) {
+          setData(json)
+          setLoading(false)
+        }
+      } catch (err) {
+        if (!active || controller.signal.aborted) return
+        setError(err instanceof Error ? err : new Error(String(err)))
+        setLoading(false)
+      }
+    }
+
+    void run()
+    return () => {
+      active = false
+      controller.abort()
+    }
   }, [url])
 
   return { data, loading, error }
@@ -399,8 +420,9 @@ function useFetch<T>(url: string) {
 
 // 复用
 function UserList() {
-  const { data, loading } = useFetch<User[]>('/api/users')
+  const { data, loading, error } = useFetch<User[]>('/api/users')
   if (loading) return <div>加载中...</div>
+  if (error) return <div>加载失败：{error.message}</div>
   return <ul>{data?.map(u => <li key={u.id}>{u.name}</li>)}</ul>
 }
 ```
@@ -432,31 +454,17 @@ function Good({ condition }: { condition: boolean }) {
 
 ### 4. 状态管理
 
-#### 状态分层原则
+#### 状态分层与选型决策
 
-```
-组件内状态 (useState)
-  ↓ 多个组件共享，提升到父组件（状态提升）
-父组件 + props 传递
-  ↓ 跨多层组件
-Context API（适合低频更新：主题、语言、用户信息）
-  ↓ 状态复杂、更新频繁、组件间通信复杂
-外部状态管理库（Redux、Zustand、MobX 等）
-```
+**先分清数据来源**：服务端数据缓存（接口拉取、失效、重试、轮询）与客户端 UI 状态是两类不同问题，混放进同一个全局 Store 是最常见的架构债。
 
-#### 状态管理库对比
-
-| 库 | 核心思想 | 复杂度 | 适用场景 |
-|----|----------|--------|----------|
-| **Redux** | 单一数据源、纯函数 Reducer、严格单向数据流 | 高（样板代码多） | 大型应用、需要时间旅行调试 |
-| **Redux Toolkit** | Redux 官方推荐方案，大幅减少样板代码 | 中 | Redux 现代用法 |
-| **Zustand** | 极简 store，无 Provider，直接订阅 | 低 | 中小型应用，快速上手 |
-| **MobX** | 响应式编程，自动追踪依赖 | 中 | 习惯 OOP 风格的团队 |
-| **Recoil** | 原子化状态，Facebook 出品 | 中 | 细粒度状态订阅 |
-| **Jotai** | 原子化状态，比 Recoil 更轻量 | 低 | 原子化状态管理 |
+1. **服务端状态** → **TanStack Query (React Query) / SWR / RTK Query**
+2. **局部 UI 状态** → `useState` / `useReducer`（多组件共享先做状态提升）
+3. **低频跨层配置**（主题、语言、登录态）→ **Context API**
+4. **高频/复杂客户端全局状态** → **Zustand**（轻便首选）、**Jotai**（细粒度原子派生）或 **Redux Toolkit**（大型状态机、时间旅行调试；不再推荐手写原版 Redux，Meta 已停止维护 Recoil）
 
 ```tsx
-// Zustand 示例（极简）
+// Zustand 示例（极简，支持 selector 精准订阅避免无关重渲染）
 import { create } from 'zustand'
 
 interface CountStore {
@@ -470,264 +478,39 @@ const useCountStore = create<CountStore>(set => ({
 }))
 
 function Counter() {
-  const { count, increment } = useCountStore()
+  const count = useCountStore(s => s.count)
+  const increment = useCountStore(s => s.increment)
   return <button onClick={increment}>{count}</button>
 }
 ```
 
-#### 2026 状态管理决策树（必背）
-
-::: tip 💡 一句话定位
-**"先问数据来源"——服务端数据 vs 客户端状态是不同的问题，混着用就是踩坑。**
-:::
-
-```
-┌──────────────────────────────────────────────────┐
-│ Q1: 这个状态本质上是服务端数据吗？                  │
-│   是 → TanStack Query / SWR / RTK Query           │
-│        （缓存、失效、轮询、乐观更新都内置）          │
-│   否 ↓                                           │
-├──────────────────────────────────────────────────┤
-│ Q2: 这个状态只在一个组件内用吗？                    │
-│   是 → useState / useReducer                     │
-│   否 ↓                                           │
-├──────────────────────────────────────────────────┤
-│ Q3: 只是配置型/低频更新（主题/语言/用户）吗？        │
-│   是 → Context API（避免 prop drilling 已足够）   │
-│   否 ↓                                           │
-├──────────────────────────────────────────────────┤
-│ Q4: 复杂、跨组件、需要中间件 / 时间旅行？           │
-│   是 → Redux Toolkit / Zustand                   │
-│   否（细粒度原子状态）→ Jotai                     │
-└──────────────────────────────────────────────────┘
-```
-
-| 工具 | 类别 | 2026 趋势 | 适合 |
-|------|------|----------|------|
-| **TanStack Query (React Query)** | **服务端状态** | 🔥🔥🔥 事实标准 | 任何带后端的应用 |
-| **SWR** | 服务端状态 | 🔥🔥 Vercel 出品 | Next.js 项目 |
-| **Zustand** | 客户端状态 | 🔥🔥🔥 | 大多数新项目首选 |
-| **Jotai** | 客户端状态（原子） | 🔥🔥 | 复杂派生状态 |
-| **Redux Toolkit** | 客户端状态 | 🔥🔥 | 大型企业项目、需要 Redux DevTools |
-| **MobX** | 客户端状态 | 🔥 | OOP 偏好团队 |
-| ~~原版 Redux~~ | — | ❌ 不推荐裸用 | 用 Redux Toolkit |
-| ~~Recoil~~ | — | ❌ Meta 已停止维护 | 迁移到 Jotai |
-
 ::: warning ⚠️ React 19 之后 Redux 还需要吗？
-**Server Actions + `useActionState` + `useOptimistic` 把"表单 + 加载状态 + 乐观更新"这类**之前 Redux 的主战场**全部内置化**。但 Redux 在以下场景仍不可替代：① 复杂客户端状态机（多步骤向导、协作编辑）；② 需要时间旅行调试；③ 团队已有大量 Redux 代码不想迁移。**新项目首选 Zustand + TanStack Query 组合**。
+Server Actions + `useActionState` + `useOptimistic` 把“表单提交 + 加载态 + 乐观更新”从 Redux 主战场中剥离了出来；Redux Toolkit 仍适用于复杂客户端状态机与已有大型存量项目，新项目更常见 **Zustand + TanStack Query** 组合。
 :::
 
 ---
 
 ### 5. React Router（v6）
 
-单页应用（SPA）通过**浏览器 History API**（`pushState` / `replaceState`）实现路由切换，不真正发起页面请求。
-
-#### 核心 API
-
-```tsx
-import { BrowserRouter, Routes, Route, Link, useNavigate, useParams, Navigate } from 'react-router-dom'
-
-// 应用根部配置路由
-function App() {
-  return (
-    <BrowserRouter>
-      <nav>
-        <Link to="/">首页</Link>
-        <Link to="/users">用户列表</Link>
-      </nav>
-      <Routes>
-        <Route path="/" element={<Home />} />
-        <Route path="/users" element={<UserList />} />
-        <Route path="/users/:id" element={<UserDetail />} />
-        {/* 路由守卫：未登录跳转到 /login */}
-        <Route path="/admin" element={<PrivateRoute><Admin /></PrivateRoute>} />
-        <Route path="*" element={<NotFound />} />
-      </Routes>
-    </BrowserRouter>
-  )
-}
-
-// 动态路由参数
-function UserDetail() {
-  const { id } = useParams<{ id: string }>()
-  return <div>用户 ID: {id}</div>
-}
-
-// 编程式导航
-function LoginButton() {
-  const navigate = useNavigate()
-  return <button onClick={() => navigate('/dashboard')}>登录</button>
-}
-
-// 路由守卫
-function PrivateRoute({ children }: { children: React.ReactNode }) {
-  const isLoggedIn = useAuthStore(s => s.isLoggedIn)
-  return isLoggedIn ? children : <Navigate to="/login" replace />
-}
-```
+SPA 通过浏览器 History API（`pushState` / `replaceState`）切换路由而不整页刷新。核心能力：`<Routes>` / `<Route>` 声明路由表、`useParams()` 读取动态参数、`useNavigate()` 编程式导航，以及用高阶包装组件（如 `<PrivateRoute>` 返回 `<Navigate to="/login" replace />`）做鉴权守卫。
 
 ---
 
 ### 6. 性能优化
 
-#### React.memo — 避免不必要的重渲染
-
-```tsx
-// 父组件重渲染时，子组件 props 未变则跳过重渲染
-const ExpensiveChild = React.memo(function ExpensiveChild({
-  data,
-  onClick,
-}: {
-  data: string
-  onClick: () => void
-}) {
-  console.log('ExpensiveChild 渲染')
-  return <div onClick={onClick}>{data}</div>
-})
-
-function Parent() {
-  const [count, setCount] = useState(0)
-
-  // ❌ 每次 Parent 渲染都会创建新函数，导致 ExpensiveChild 重渲染
-  // const handleClick = () => console.log('clicked')
-
-  // ✅ useCallback 缓存函数引用
-  const handleClick = useCallback(() => console.log('clicked'), [])
-
-  return (
-    <div>
-      <button onClick={() => setCount(c => c + 1)}>+1</button>
-      <ExpensiveChild data="hello" onClick={handleClick} />
-    </div>
-  )
-}
-```
-
-#### 代码分割 — React.lazy + Suspense
-
-```tsx
-import { lazy, Suspense } from 'react'
-
-// 路由级别的代码分割：只在需要时加载对应 chunk
-const UserDashboard = lazy(() => import('./pages/UserDashboard'))
-const Settings = lazy(() => import('./pages/Settings'))
-
-function App() {
-  return (
-    <Suspense fallback={<div>加载中...</div>}>
-      <Routes>
-        <Route path="/dashboard" element={<UserDashboard />} />
-        <Route path="/settings" element={<Settings />} />
-      </Routes>
-    </Suspense>
-  )
-}
-```
-
-#### 虚拟列表 — 大数据量渲染
-
-渲染 10000 条数据时，只渲染可视区域内的节点：
-
-```tsx
-// 使用 react-window 或 react-virtual 库
-import { FixedSizeList } from 'react-window'
-
-function BigList({ items }: { items: string[] }) {
-  const Row = ({ index, style }: { index: number; style: React.CSSProperties }) => (
-    <div style={style}>{items[index]}</div>
-  )
-
-  return (
-    <FixedSizeList height={600} itemCount={items.length} itemSize={40} width="100%">
-      {Row}
-    </FixedSizeList>
-  )
-}
-```
+1. **减少无效重渲染**：在 Profiler 定位瓶颈后，再结合 `React.memo` + `useCallback` / `useMemo`（若项目启用了 React Compiler，大部分手工 memo 可省略）；避免在 JSX 中每次渲染都创建新对象/内联函数传给已 memo 的子组件。
+2. **代码分割**：路由或重型弹窗使用 `React.lazy(() => import('./Page'))` + `<Suspense fallback={...}>` 按需加载 chunk。
+3. **大列表虚拟化**：渲染上千条以上记录时采用 `react-window` / `@tanstack/react-virtual` 只挂载可视区域 DOM。
 
 ---
 
 ## 典型场景与最佳实践
 
-### 表单处理：受控 vs 非受控组件
+### 表单处理与组件通信
 
-```tsx
-// 受控组件：表单数据由 React state 管理（推荐）
-function ControlledForm() {
-  const [name, setName] = useState('')
-  const [email, setEmail] = useState('')
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault()
-    console.log({ name, email })
-  }
-
-  return (
-    <form onSubmit={handleSubmit}>
-      <input
-        value={name}
-        onChange={e => setName(e.target.value)}
-        placeholder="姓名"
-      />
-      <input
-        value={email}
-        onChange={e => setEmail(e.target.value)}
-        placeholder="邮箱"
-      />
-      <button type="submit">提交</button>
-    </form>
-  )
-}
-
-// 非受控组件：通过 ref 直接访问 DOM（适合文件上传等特殊场景）
-function UncontrolledForm() {
-  const nameRef = useRef<HTMLInputElement>(null)
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault()
-    console.log(nameRef.current?.value)
-  }
-
-  return (
-    <form onSubmit={handleSubmit}>
-      <input ref={nameRef} defaultValue="" placeholder="姓名" />
-      <button type="submit">提交</button>
-    </form>
-  )
-}
-```
-
-| 对比项 | 受控组件 | 非受控组件 |
-|--------|----------|------------|
-| 数据来源 | React state | DOM 自身 |
-| 实时验证 | 容易 | 需要手动触发 |
-| 典型场景 | 大多数表单场景 | 文件上传、集成第三方库 |
-
-### 数据请求与 cleanup
-
-```tsx
-// 推荐使用 React Query 或 SWR，避免手写 useEffect 请求
-import useSWR from 'swr'
-
-function UserProfile({ id }: { id: number }) {
-  const { data, error, isLoading } = useSWR(`/api/users/${id}`, fetcher)
-
-  if (isLoading) return <div>加载中...</div>
-  if (error) return <div>请求失败</div>
-  return <div>{data.name}</div>
-}
-```
-
-### 组件通信模式
-
-| 通信方向 | 方式 |
-|----------|------|
-| 父 → 子 | props 传递 |
-| 子 → 父 | 父组件传递回调函数（props callback） |
-| 兄弟组件 | 状态提升到共同父组件 |
-| 跨层级 | Context API |
-| 全局复杂状态 | Redux / Zustand 等状态库 |
+- **受控组件 vs 非受控组件**：受控组件由 React state 驱动 `value` + `onChange`，便于实时校验与联动；非受控组件通过 `ref` 读取 DOM 值（如文件上传 `<input type="file">` 或集成第三方 DOM 插件）。复杂表单推荐 `react-hook-form` + `zod`。
+- **组件通信**：父→子用 `props`，子→父传回调，兄弟组件做状态提升，跨层低频用 Context，全局复杂状态用外部 Store。
+- **服务端数据请求**：业务页面优先使用 TanStack Query / SWR（内置缓存、去重、重试、取消），避免在各处手写裸 `useEffect` 请求。
 
 ### React Server Components (RSC) 与 Next.js 15
 
@@ -788,9 +571,19 @@ export function LikeButton({ postId }) {
 // app/actions.ts
 'use server';
 export async function createPost(formData: FormData) {
-  const title = formData.get('title') as string;
-  await db.post.create({ data: { title } });
-  revalidatePath('/posts');     // 自动失效缓存
+  // Server Action 本质是可被外部调用的 HTTP POST 端点，必须做鉴权、授权与输入校验
+  const session = await getServerSession();
+  if (!session?.user) throw new Error('Unauthorized');
+
+  const rawTitle = formData.get('title');
+  if (typeof rawTitle !== 'string' || rawTitle.trim().length === 0 || rawTitle.length > 120) {
+    throw new Error('Invalid title');
+  }
+
+  await db.post.create({
+    data: { title: rawTitle.trim(), authorId: session.user.id },
+  });
+  revalidatePath('/posts');     // 写库后刷新对应路由缓存
 }
 
 // app/page.tsx
@@ -846,7 +639,7 @@ export function Layout({ children }) {
 
 #### 面试黄金回答
 
-> **"RSC 是 React 把'查数据 + 渲染 HTML'下沉到服务端的范式，**核心收益是零 JS Bundle + 直接访问数据库 + 消除 API 中间层**。它和 SSR 的区别是 SSR 还需要 hydration（同一份代码跑两次），RSC 服务端代码永远不发到浏览器。Next.js 15 配合 Server Actions 和 Partial Pre-rendering 让 RSC 落地到生产，是 2025 年 React 项目的默认选择。"**
+> **"RSC 是 React 把数据读取与服务端专属渲染逻辑留在服务端的范式，核心收益是 **Server Component 自身代码与纯服务端依赖不进入客户端 JS Bundle**、减少请求瀑布并直接访问后端资源；但整页并非完全零 JS——需要交互的 Client Component 依然会发送到浏览器并执行 hydration。它与 SSR 不是互斥替代关系：SSR 负责输出首屏 HTML，RSC 负责划分服务端/客户端模块边界，二者在 Next.js App Router 中配合工作。"**
 
 ---
 
@@ -928,12 +721,20 @@ function SubmitButton() {
   return <button disabled={pending}>{pending ? '提交中...' : '提交'}</button>;
 }
 
-// useActionState: 表单状态 + Action 绑定
+// useActionState: 表单状态 + Action 绑定（显式指定 POST 并处理网络/HTTP 异常）
 function Form() {
   const [error, submitAction, pending] = useActionState(
-    async (prevState, formData) => {
-      const r = await fetch('/api', { body: formData });
-      return r.ok ? null : '提交失败';
+    async (_prevState, formData) => {
+      try {
+        const res = await fetch('/api', {
+          method: 'POST', // fetch 默认 GET，带 body 必须指定非 GET/HEAD 方法
+          body: formData,
+        });
+        if (!res.ok) return `提交失败（HTTP ${res.status}）`;
+        return null;
+      } catch (err) {
+        return err instanceof Error ? `网络异常：${err.message}` : '网络异常，请重试';
+      }
     },
     null
   );
@@ -1037,128 +838,23 @@ const CartApp = React.lazy(() => import('cart/App'));
 
 ## 面试常问 & 怎么答
 
-**Q1：虚拟 DOM 是什么？为什么需要它？**
+前文已覆盖虚拟 DOM、Hooks、状态管理、RSC 与性能优化细节，这里只保留面试官最常用来检验深度的**关键反例与追问**：
 
-虚拟 DOM 是用 JS 对象描述 UI 结构的轻量级树。需要它的原因：直接操作真实 DOM 代价高（触发回流重绘），虚拟 DOM 通过 Diff 算法计算最小变更集，批量更新真实 DOM。更重要的是，它提供了**声明式编程模型**（你描述"应该是什么"，React 决定"怎么做到"），以及**跨平台能力**（同一套组件逻辑可运行在 Web 和 Native 上）。
+### 1. 为什么列表 `key` 不能随便用数组 `index`？
 
----
+当列表发生**头部插入、中间删除或重排序**时，元素的 `index` 会发生偏移；React 按 `key` 复用 Fiber 节点与组件实例，会把旧节点的非受控输入、焦点或局部 `useState` 错绑到另一条数据上。只有**静态只读、绝不重排和增删**的列表才适合用 `index`，其余应使用稳定的业务 ID（也不能用 `Math.random()`，否则每次渲染都会强制卸载重建）。
 
-**Q2：React 的 key 有什么作用？为什么不能用 index？**
+### 2. `useState` 更新是同步还是异步？为什么事件里立刻 `console.log` 读到旧值？
 
-key 是 React 在列表 Diff 时识别节点身份的标识符。当列表项重排或增删时，React 通过 key 判断哪些节点可以复用，哪些需要销毁重建。
+`setState` 会把更新排入队列并触发下一轮渲染，当前函数调用栈中的局部变量仍然是**本次渲染的闭包快照**，因此调用 `setCount(count + 1)` 后立即打印 `count` 看到的仍是旧值；连续基于旧状态更新应使用函数式更新 `setCount(prev => prev + 1)`。React 18 的 **Automatic Batching** 使 `setTimeout`、`Promise` 回调和原生事件中的多次 `setState` 也默认合并为一次渲染。
 
-使用 index 作为 key 的问题：当列表顺序发生变化（插入、删除、排序），index 对应的元素变了，React 会误以为是"同一个节点内容变了"，导致组件状态错乱（比如受控输入框显示错误的值）、不必要的 DOM 操作。
+### 3. Context 为什么不适合替代高频全局状态库？
 
-**结论**：key 应使用数据的唯一稳定标识（如 `id`），只有列表是静态不变的情况下才可以用 index。
+当 `Context.Provider` 的 `value` 引用变化时，**所有消费该 Context 的组件都会触发重渲染**，即使组件只用到对象里的某一个未变字段。高频更新场景应拆分细粒度 Context（如状态与 dispatch 分离），或改用支持 selector 精准订阅的 Zustand / Jotai / Redux Toolkit；而服务端接口数据则直接交给 TanStack Query / SWR 管理。
 
----
+### 4. `useEffect` 竞态怎么复现、怎么修？
 
-**Q3：useEffect 的依赖数组是什么？空数组和不传的区别？**
-
-依赖数组告诉 React "当哪些值发生变化时重新执行这个 effect"。
-
-- **不传**：每次组件渲染后都执行，通常会导致性能问题或无限循环
-- **`[]` 空数组**：只在组件挂载（mount）后执行一次，相当于 `componentDidMount`
-- **`[dep1, dep2]`**：挂载后执行，且在 `dep1` 或 `dep2` 变化时重新执行
-
-cleanup 函数在下一次 effect 执行前或组件卸载时调用，用于清除订阅、计时器等。
-
----
-
-**Q4：useState 的更新是同步还是异步？**
-
-`useState` 的更新是**异步批量**的，不是立即同步更新 state 值。调用 `setState` 后，当前执行上下文中读取的 state 仍是旧值，要在下次渲染中才能读到新值。
-
-React 18 引入 **Automatic Batching**，即使在 `setTimeout`、原生事件处理器中的多次 `setState` 也会被批量合并为一次渲染（React 17 只在事件处理函数中批量）。
-
-```tsx
-const [count, setCount] = useState(0)
-
-const handleClick = () => {
-  setCount(count + 1)
-  console.log(count)  // 仍然是旧值 0，不是 1
-}
-
-// 如果需要基于最新值更新，用函数形式
-const handleClickSafe = () => {
-  setCount(prev => prev + 1)  // ✅ 始终基于最新值
-}
-```
-
----
-
-**Q5：React 的生命周期（Hooks 对应关系）？**
-
-| 类组件生命周期 | Hooks 等价写法 |
-|----------------|----------------|
-| `componentDidMount` | `useEffect(() => { ... }, [])` |
-| `componentDidUpdate` | `useEffect(() => { ... }, [dep])` |
-| `componentWillUnmount` | `useEffect(() => { return () => { cleanup } }, [])` |
-| `shouldComponentUpdate` | `React.memo` + `useMemo` |
-| `getDerivedStateFromProps` | 在渲染函数中直接计算（或 `useMemo`） |
-
----
-
-**Q6：类组件和函数组件的区别？**
-
-核心区别：函数组件是**纯函数**，每次渲染都是一次独立的函数调用，**闭包捕获当时的 props 和 state**；类组件通过 `this` 访问最新值，`this.props`/`this.state` 始终指向最新值。
-
-这导致一个经典差异：函数组件中的 event handler 会"记住"创建时的 state 值（闭包），而类组件中的 handler 通过 `this.state` 总能读到最新值。
-
----
-
-**Q7：什么是受控组件和非受控组件？**
-
-- **受控组件**：表单元素的值由 React state 控制，每次用户输入都触发 `onChange` 更新 state，input 的 `value` 始终来自 state。优点：可以实时验证、格式化输入。
-- **非受控组件**：表单元素维护自己的内部状态，通过 `ref` 在需要时读取值（类似传统 DOM 操作）。适合文件上传等场景。
-
----
-
-**Q8：React 如何做性能优化？**
-
-1. **减少不必要的重渲染**：`React.memo`（组件级）、`useMemo`（值缓存）、`useCallback`（函数缓存）
-2. **状态合理分层**：避免状态放太高，Context 拆分细粒度（只让关心的组件订阅）
-3. **代码分割**：`React.lazy` + `Suspense` 按路由/功能懒加载
-4. **虚拟列表**：大数据量列表使用 `react-window` / `react-virtual`
-5. **避免内联对象/函数**：`<Child style={ { color: 'red' } } />` 每次渲染都是新对象，配合 `React.memo` 会失效
-6. **生产构建**：确保使用 production build（移除 DevTools、断言等）
-
----
-
-**Q9：useCallback 和 useMemo 的区别？**
-
-```tsx
-// useMemo：缓存计算结果（值）
-const expensiveValue = useMemo(() => compute(a, b), [a, b])
-
-// useCallback：缓存函数引用（本质是 useMemo 的语法糖）
-const handleClick = useCallback(() => doSomething(a), [a])
-// 等价于：
-const handleClick = useMemo(() => () => doSomething(a), [a])
-```
-
-**使用时机**：
-- `useMemo`：计算代价高、或需要稳定引用的对象（配合 `React.memo` 的子组件）
-- `useCallback`：传给子组件的回调函数，且子组件用了 `React.memo`
-
-> 过度使用 `useMemo`/`useCallback` 反而有性能负担，先 profile，再优化。
-
----
-
-**Q10：Context 的缺点是什么？什么时候用 Redux？**
-
-**Context 的缺点**：
-- **性能问题**：Context value 变化时，所有消费该 Context 的组件都会重渲染（即使只用了其中一部分数据）
-- **调试困难**：不像 Redux 有 DevTools 支持时间旅行调试
-- **不适合高频更新**：如鼠标位置、实时计数等，会导致大量组件频繁重渲染
-
-**使用 Redux 的时机**：
-- 全局状态量大、更新频繁
-- 多个组件需要响应同一状态变化
-- 需要中间件处理异步逻辑（redux-thunk / redux-saga）
-- 需要时间旅行调试、状态持久化等高级功能
-
-> 现代项目更多选择 **Zustand**（轻量）或 **Redux Toolkit**（大型项目），直接用原始 Redux 的场景已较少。
+连续把 `userId` 从 `1` 切到 `2` 时，若请求 `1` 比请求 `2` 更晚返回，未做保护的 `setState` 会把旧用户覆盖到新页面上。标准修法是同时配合 `AbortController` 取消在途请求与局部 `active` 标记忽略过期回调，并在每次发起新请求时重置 `error` 状态（详见前文 `UserProfile` 与 `useFetch` 实现）。
 
 ---
 

@@ -24,6 +24,7 @@ title: 基础知识
 | [高阶算法模板](./advanced-templates) | KMP / Manacher / 树状数组 / 线段树 — 大厂高阶题型必备 |
 | [取模与快速幂](./modular-arithmetic) | 为什么对 $10^9+7$ 取模 / 快速幂 / 乘法逆元 / 组合数取模 — 计数题必备 |
 | [Java 环境配置](./java-problem-solving-basics) | 把 Java 的输入输出、数组、集合、排序、队列和堆这些最低可用模板先配好 |
+| [C++ 刷题基础命令](./cpp-problem-solving-basics) | C++ 刷题常用 STL 与快读最低可用模板 |
 | [调试技巧](./debug-and-review) | 建立边界检查、手推调试和错题记录的固定方法 |
 | [AI 时代刷题](./ai-assisted-practice) | 说明 AI 已经能生成代码后，刷题为什么仍然重要，以及 AI 应该放在流程里的什么位置 |
 

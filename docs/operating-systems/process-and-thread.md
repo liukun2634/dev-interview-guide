@@ -71,9 +71,9 @@ root   1234 D     [nfs_writeback]    ← NFS 服务器宕了，进程卡死
 ```
 
 **D 状态危险性**：
-- ❌ **`kill -9` 杀不掉**（不响应信号）
-- ❌ 占用 CPU 槽位，**计入 load average**（导致看似 CPU 不忙但 load 飙到 100+）
-- ❌ 通常意味着 **底层硬件 / 内核 bug**，必须重启
+- ❌ **`kill -9` 杀不掉**（处于不可中断内核等待，待唤醒后才处理挂起信号）
+- ❌ **不占用 CPU 执行**，但 Linux 会把 D 状态任务**计入 load average**（导致看似 CPU 利用率很低、却出现 load 飙到 100+ 的现象）
+- ❌ 长时间卡在 D 状态通常意味着**底层存储/NFS 故障或内核驱动异常**，往往只能恢复后端存储或重启节点
 
 **排查命令**：
 ```bash
@@ -157,7 +157,7 @@ signal(SIGCHLD, SIG_IGN);  // ★ 让内核自动回收子进程
 2. **更新 PCB** - 将进程状态从 Running 改为 Ready / Blocked
 3. **选择下一个进程** - 调度器从就绪队列选取
 4. **恢复上下文** - 从新进程的 PCB 中加载寄存器等状态
-5. **切换内存映射** - 切换页表（进程切换时），刷新 TLB
+5. **切换内存映射** - 切换页表（进程切换时；若硬件未启用 PCID/ASID，则需刷新 TLB）
 
 ### 引发上下文切换的原因
 
@@ -170,9 +170,9 @@ signal(SIGCHLD, SIG_IGN);  // ★ 让内核自动回收子进程
 
 进程上下文切换比线程上下文切换开销大，主要差异在于：
 
-- **页表切换：** 进程有独立页表，切换时需加载新页表
-- **TLB 刷新：** Translation Lookaside Buffer 缓存了页表项，进程切换时需全量失效
-- **缓存污染：** 新进程的工作集与原进程不同，CPU 缓存命中率下降
+- **页表切换：** 进程有独立页表，切换时需切换页表基址寄存器（如 x86 的 CR3）
+- **TLB 失效开销：** 传统无硬件标记时进程切换需要全量刷新 TLB；现代 CPU 支持 **PCID**（x86-64）或 **ASID**（ARM）为 TLB 表项打上地址空间标识，可避免每次切换都全量刷空 TLB，但 TLB 容量有限，进程工作集变化仍会导致额外 TLB miss
+- **缓存冷启动（污染）：** 新进程的工作集与原进程不同，CPU L1/L2 缓存命中率下降
 
 ## 进程间通信 (IPC)
 
@@ -264,10 +264,10 @@ pthread_mutex_unlock(&lock);
             ↓ 调度模型                ↑
 ┌──────────────────────────────────────────────────┐
 │  内核线程       1:1        每个用户线程对应一个内核线程  │
-│  (1:1 KSE)               POSIX pthread / Java Thread (老)│
+│  (1:1 KSE)               Linux NPTL / 旧 LinuxThreads / Java 平台线程 │
 ├──────────────────────────────────────────────────┤
 │  用户态线程     N:1        多用户线程映射到 1 个内核线程 │
-│  (N:1)                   早期 Java Green Threads / Linux 旧 LinuxThreads│
+│  (N:1)                   早期 Java Green Threads / GNU Pth │
 ├──────────────────────────────────────────────────┤
 │  虚拟线程/协程  M:N        M 个用户线程 ↔ N 个内核线程  │
 │  (M:N)                   Go goroutine / Java VirtualThread / Kotlin Coroutine│
@@ -315,26 +315,24 @@ try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
 
 :::
 
-### 上下文切换开销实测
+### 上下文切换开销对比（量级参考）
 
-| 切换类型 | 典型耗时 | 涉及操作 |
+| 切换类型 | 常见量级（取决于硬件与缓存状态） | 涉及操作 |
 |---------|---------|---------|
-| 进程切换 | **3-5 μs** | TLB flush + 页表切换 + 寄存器保存 |
-| 内核线程切换 | **1-2 μs** | 寄存器保存 + 栈切换（同进程不刷 TLB）|
-| 虚拟线程 / 协程切换 | **~100 ns** | 用户态保存上下文，**比内核切换快 10-30×** |
-| 函数调用 | ~1 ns | 仅入栈 |
+| 进程切换 | 微秒级 | 页表切换 + TLB/缓存冷启动 + 寄存器保存与内核调度 |
+| 内核线程切换 | 亚微秒～微秒级 | 寄存器与栈切换 + 内核调度（同进程共享地址空间，不切页表）|
+| 虚拟线程 / 协程切换 | 几十～百纳秒级 | 纯用户态保存少量寄存器与栈/continuation，省去内核态陷入 |
+| 函数调用 | 纳秒级 | 仅调用栈帧切换 |
 
-::: tip 💡 一个能记住一辈子的数字
+> **关键前提**：协程/虚拟线程的优势主要体现在**高并发 I/O 密集型**场景（大量等待网络/数据库响应、内存占用与切换开销大幅降低）；如果是**纯 CPU 密集型计算**，硬件核数决定并发上限，换成协程/虚拟线程并不会提升计算吞吐。
 
-> **协程/虚拟线程切换比内核线程快 10-30 倍**，所以高并发 IO 场景下用它们能让吞吐量提升数倍——根本原因是省掉了内核态切换的开销。
+### 核心模型归纳与条件变化追问
 
-:::
+四种模型的差异核心在**调度归属与多核利用**：1:1（如 Linux NPTL、旧 LinuxThreads、Java 平台线程）由内核调度，能利用多核但线程栈与切换成本高；N:1（如早期 Green Threads）无法利用多核且单阻塞卡全组；M:N（Go goroutine、Kotlin 协程、Java 21+ 虚拟线程）把轻量级执行单元映射到少量载体内核线程上，兼顾高并发与多核利用。
 
-### 面试黄金回答模板
-
-> **"四种并发模型本质是'谁来调度'：内核线程让 OS 调度，1:1 简单但创建昂贵；用户态线程纯应用调度但不能利用多核已淘汰；现代主流是 M:N 模型——Go goroutine、Kotlin 协程、Java 21 虚拟线程都是。**
-> 
-> **协程和虚拟线程的关键差异在编程模型**：协程要 suspend/async 关键字'染色'，虚拟线程是原生 Thread API、业务代码零改动。所以 Java 后端在 JDK 21+ 之后，写 IO 密集型服务就用虚拟线程，**直接把传统 `每请求一线程` 模型推到百万并发**。"
+**条件变化追问：**
+- **既然虚拟线程很轻，是不是可以把 CPU 密集型任务也全改成“每任务一虚拟线程”？** 不适合。CPU 密集型任务的并发度受物理核数限制，虚拟线程同样占用载体线程（carrier thread）且无法提高单核算力，反而增加调度与堆上 continuation 开销；CPU 密集任务仍建议用与核数匹配的固定线程池。
+- **在 JDK 21 中使用虚拟线程时，如果业务代码里用 `synchronized` 包住网络 I/O 会怎样？** 在 JDK 21–23 中可能发生 **Pinning**（虚拟线程钉死载体内核线程，导致并发度退化）；需改用 `ReentrantLock`，或升级到 **JDK 24+**（JEP 491 已解决 `synchronized` 导致的 pinning 问题）。
 
 ---
 
@@ -484,32 +482,49 @@ class ReadWriteCounter {
 | **拿不到放回**（活锁）| 拿到一支后如果拿不到第二支就放回 → 可能活锁 |
 | **奇偶分离** | 奇数号先拿左，偶数号先拿右 → 同样破坏循环 |
 
-#### Java 解法（资源分级）
+#### Java 解法（资源分级，注意处理 `identityHashCode` 冲突）
 
 ```java
 class Philosopher implements Runnable {
+    // 兜底全局锁：仅当两个对象发生极低概率的 identityHashCode 碰撞时使用，保证全序不死锁
+    private static final Object TIE_LOCK = new Object();
+
     private final Object leftFork, rightFork;
     private final int id;
+
     Philosopher(int id, Object left, Object right) {
         this.id = id;
-        // 资源分级: 先拿编号小的
-        if (System.identityHashCode(left) < System.identityHashCode(right)) {
-            this.leftFork = left; this.rightFork = right;
-        } else {
-            this.leftFork = right; this.rightFork = left;
-        }
+        this.leftFork = left;
+        this.rightFork = right;
     }
+
     public void run() {
-        while (true) {
-            synchronized (leftFork) {
+        int leftHash = System.identityHashCode(leftFork);
+        int rightHash = System.identityHashCode(rightFork);
+
+        while (!Thread.currentThread().isInterrupted()) {
+            if (leftHash < rightHash) {
+                synchronized (leftFork) {
+                    synchronized (rightFork) { eat(); }
+                }
+            } else if (leftHash > rightHash) {
                 synchronized (rightFork) {
-                    eat();
+                    synchronized (leftFork) { eat(); }
+                }
+            } else {
+                // 哈希冲突兜底：先获取全局 TIE_LOCK 串行化冲突对的加锁顺序
+                synchronized (TIE_LOCK) {
+                    synchronized (leftFork) {
+                        synchronized (rightFork) { eat(); }
+                    }
                 }
             }
         }
     }
 }
 ```
+
+> 生产中更推荐直接给资源分配**唯一单调 ID**（如 `fork.getId()`）比较排序；如果用 `System.identityHashCode()`，必须处理相等碰撞分支，否则碰撞时两线程仍可能按相反顺序加锁导致死锁。
 
 ### 信号量 vs 互斥锁
 

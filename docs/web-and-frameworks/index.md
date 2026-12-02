@@ -19,7 +19,7 @@ Web 与框架这一章覆盖从 HTTP 请求到后端响应再到前端渲染的�
 ```
 浏览器/客户端
   ↓ HTTP 请求
-Tomcat/Netty（Servlet 容器）
+【传统 Servlet 栈】Tomcat / Jetty / Undertow（Servlet 容器）
   ↓ Filter 链（编码、CORS、安全）
 DispatcherServlet（Spring MVC 前端控制器）
   ↓ HandlerMapping（找到哪个 Controller 处理）
@@ -30,7 +30,7 @@ Service（业务逻辑，@Transactional 事务控制）
   ↓ 调用 DAO/Repository 层
 数据访问层（JPA/MyBatis → 数据库）
   ↑ 返回数据
-Service → Controller → @ResponseBody → JSON 序列化
+Service → Controller → @ResponseBody（HandlerAdapter 内完成 JSON 序列化）
   ↑ Interceptor 链（postHandle / afterCompletion）
   ↑ Filter 链
   ↑ HTTP 响应
@@ -38,6 +38,8 @@ Service → Controller → @ResponseBody → JSON 序列化
   ↓ 前端框架（React/Angular）接收 JSON
   ↓ 状态管理 → 组件渲染 → 用户看到页面
 ```
+
+> **栈区分提示**：**Netty 不是 Servlet 容器**，它是基于 NIO 的异步事件驱动网络框架。Spring 生态中存在两条并行 Web 栈：基于 Servlet 容器（Tomcat / Jetty / Undertow）的 **Spring MVC**，以及基于 Reactor Netty（无 Servlet API / `DispatcherServlet`）的响应式非阻塞栈 **Spring WebFlux**。
 
 面试中能画出这张图并说清每一层的职责，就已经展示了对 Web 架构的系统理解。
 
@@ -144,7 +146,7 @@ Spring 面试题有两个层次：
 
 | 对比项 | A | B | 核心区别 |
 |--------|---|---|---------|
-| Filter vs Interceptor | Servlet 层 | Spring MVC 层 | Filter 先执行，Interceptor 能访问 Spring 容器 |
+| Filter vs Interceptor | Servlet 层 | Spring MVC 层 | Filter 先执行、覆盖所有请求（经 Spring 托管或 `DelegatingFilterProxy` 也可注入 Bean）；Interceptor 只作用于 MVC 请求并可访问 `HandlerMethod` |
 | @Controller vs @RestController | 返回视图 | 返回 JSON | @RestController = @Controller + @ResponseBody |
 | JPA vs MyBatis | ORM 全自动映射 | SQL 半自动映射 | JPA 简单 CRUD 省事，MyBatis 复杂 SQL 灵活 |
 | REQUIRED vs REQUIRES_NEW | 加入当前事务 | 新建独立事务 | 内层回滚是否影响外层 |
@@ -171,9 +173,9 @@ Spring 面试最爱问"XX 什么时候会失效"。理解失效原因就是理�
 | @Async 自调用失效 | 同上，也是 AOP 代理 |
 | private 方法上的 @Transactional 无效 | JDK 动态代理基于接口，CGLIB 要求方法可继承 |
 | @Cacheable 在同一个类中调用无效 | 同样是代理问题 |
-| Filter 中无法注入 Spring Bean | Filter 由 Servlet 容器管理，不是 Spring Bean |
+| 原生 Filter 中注入 Spring Bean 为 null | 直接交给 Servlet 容器实例化的 Filter 不受 Spring 管理（需注册为 Spring Bean / `FilterRegistrationBean` 或经 `DelegatingFilterProxy` 桥接） |
 
-一个原理（AOP 代理）解释了五个失效场景。面试时说"这些本质上都是同一个原因"会非常加分。
+一个原理（AOP 代理）解释了前四个失效场景，再区分 Servlet 容器与 Spring 容器的边界。面试时能按根因归类会非常加分。
 
 ---
 
@@ -183,7 +185,7 @@ Spring 面试最爱问"XX 什么时候会失效"。理解失效原因就是理�
 
 | 类别 | 核心内容 | 面试频率 | 详细页面 |
 |------|---------|---------|---------|
-| Web 基础 | Servlet、HTTP、Cookie/Session/Token | 🔥🔥 | [Web 基础](./web-basics) |
+| Java Web 基础（Servlet / Tomcat） | Servlet、Filter/Listener、HTTP、Cookie/Session/Token | 🔥🔥 | [Java Web 基础（Servlet / Tomcat）](./web-basics) |
 | Spring 核心 | IoC/DI、AOP、Bean 生命周期、循环依赖 | 🔥🔥🔥 | [Spring 核心](./spring-core/) |
 | Spring MVC | DispatcherServlet 流程、参数绑定、异常处理 | 🔥🔥🔥 | [Spring MVC](./spring-mvc/) |
 | Spring Boot | 自动配置原理、Starter、配置体系 | 🔥🔥🔥 | [Spring Boot](./spring-boot/) |
@@ -228,7 +230,7 @@ Spring 面试最爱问"XX 什么时候会失效"。理解失效原因就是理�
 
 ```
 第一阶段（基础，必须掌握）：
-  Web 基础 → Spring 核心（IoC/AOP/Bean）
+  Java Web 基础（Servlet / Tomcat）→ Spring 核心（IoC/AOP/Bean）
 
 第二阶段（核心，面试重点）：
   Spring MVC → Spring Boot → 数据访问与事务

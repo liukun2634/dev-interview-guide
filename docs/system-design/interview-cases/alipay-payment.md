@@ -9,7 +9,7 @@ title: 支付宝支付系统设计
 
 ## 题目背景
 
-**面试官原话：**
+**模拟面试题目：**
 > "请设计一个支付系统，类似支付宝。需要支持用户之间转账、用户给商户付款。重点考虑高并发下的数据一致性，以及资金安全。"
 
 **业务背景：**  
@@ -61,8 +61,8 @@ graph TB
         NOTIFICATION["通知服务<br/>回调商户/发短信"]
     end
 
-    subgraph TCC["TCC 事务协调"]
-        TCC_COORD["TCC 协调者<br/>Seata AT/TCC模式"]
+    subgraph TCC["内部账务协调（站内余额场景）"]
+        TCC_COORD["TCC 协调者<br/>仅协调站内可控账务"]
         TCC_LOG["事务日志<br/>记录 Try/Confirm/Cancel"]
     end
 
@@ -72,8 +72,8 @@ graph TB
     end
 
     subgraph DB["数据层"]
-        ACCOUNT_DB["账务主库<br/>（双写保障）"]
-        ACCOUNT_DB_BACKUP["账务备库<br/>（同步写入）"]
+        ACCOUNT_DB["账务库主集群<br/>（共识/半同步多副本）"]
+        ACCOUNT_DB_BACKUP["异地灾备账务库<br/>（Binlog/Outbox 同步）"]
         TRADE_DB["交易库<br/>（分库分表）"]
         IDEMPOTENCY_REDIS["幂等 Redis<br/>TTL 7天"]
     end
@@ -86,7 +86,7 @@ graph TB
 
     subgraph Reconcile["对账系统"]
         RECONCILE_JOB["T+1 对账 Job<br/>凌晨 2:00"]
-        DIFF_HANDLER["差错处理工单<br/>自动 / 人工"]
+        DIFF_HANDLER["差错处理工单<br/>证据核验 / 审批调账"]
         LEDGER_FILE["银行清算文件<br/>SFTP 获取"]
     end
 
@@ -98,14 +98,14 @@ graph TB
     LIMITER --> TRADE
     TRADE --> REALTIME_RISK
     TRADE --> TCC_COORD
+    TRADE --> CHANNEL
     TCC_COORD --> ACCOUNT
-    TCC_COORD --> CHANNEL
     TCC_COORD --> TCC_LOG
     CHANNEL --> BANK_A
     CHANNEL --> BANK_B
     CHANNEL --> UNIONPAY
     ACCOUNT --> ACCOUNT_DB
-    ACCOUNT --> ACCOUNT_DB_BACKUP
+    ACCOUNT_DB -.->|"同步/CDC复制"| ACCOUNT_DB_BACKUP
     TRADE --> TRADE_DB
     IDEMPOTENCY --> IDEMPOTENCY_REDIS
     TRADE --> NOTIFICATION
@@ -118,86 +118,95 @@ graph TB
 
 ## 核心设计决策
 
-### 决策一：分布式事务——TCC 模式
+### 决策一：支付事务模型——区分站内余额与外部银行渠道
 
-**问题：** 一笔付款涉及多个操作：扣买家账户 → 加卖家账户 → 通知商户 → 更新订单状态。任何一步失败都必须回滚，但这些操作分布在不同服务、不同数据库。
+**问题：** 一笔付款既可能是“站内买家余额 → 站内卖家余额”，也可能是“外部银行卡扣款 → 商户入账”。两类路径的外部协议完全不同，**不能把 TCC 机械套用到外部银行渠道**。
 
-**方案对比：**
+**核心区分：**
+
+| 支付路径 | 参与者边界 | 推荐事务/状态模型 | 关键原因 |
+|----------|------------|------------------|----------|
+| **站内余额支付 / 转账** | 买家账户、卖家账户均受内部账务系统控制，支持冻结/解冻语义 | **TCC（Try-Confirm-Cancel）** 或单账务库本地事务 | 内部账务支持显式冻结资源，避免跨服务长时间持数据库锁 |
+| **外部银行 / 卡组织渠道** | 外部银行通常**不提供** Try/Confirm/Cancel 三段接口，只提供扣款/代扣/预授权及查单接口 | **交易状态机 + 渠道幂等键 + 异步回调 + 主动查单 + 对账** | 银行返回 `pending`（受理中）不等于 Try 成功；接口超时更**不等于失败**，严禁当成失败直接取消或让用户无幂等重付 |
+
+**方案对比（站内跨服务账务）：**
 
 | 方案 | 优点 | 缺点 | 适用 |
 |------|------|------|------|
-| **XA 2PC（强一致）** | 实现简单，DB原生支持 | 全局锁，性能差10x；协调者宕机可能永久阻塞 | 低并发金融系统 |
-| **SAGA（补偿事务）** | 无全局锁，高性能 | 中间状态可见，补偿逻辑复杂 | 长流程业务（订单状态流转） |
-| **TCC（Try-Confirm-Cancel）** | 无全局锁，业务侵入可控，一致性强 | 需要业务实现3个接口 | **支付核心链路首选** |
-| **本地消息表** | 最终一致，简单 | 不保证实时，有延迟 | 通知、积分等非核心 |
+| **XA 2PC（强一致）** | DB 原生支持 | 全局锁阻塞，吞吐低；协调者故障易遗留悬挂锁 | 低并发系统 |
+| **SAGA（补偿事务）** | 无冻结接口，适合长流程 | 中间状态可见，补偿需处理资金冲正与退回 | 长流程履约编排 |
+| **TCC（Try-Confirm-Cancel）** | 无数据库长锁，冻结语义清晰，最终一致 | 业务需实现 3 个接口及幂等/空回滚/防悬挂 | **站内跨库账务核心链路** |
+| **本地消息表 / Outbox** | 实现简洁、解耦 | 异步最终一致，有延迟 | 商户通知、积分、营销等非核心链路 |
 
-**TCC 详细实现：**
+**1）站内余额支付的 TCC 实现（仅限可控内部账务）：**
 
 ```mermaid
 sequenceDiagram
     participant Coord as TCC 协调者
     participant Buyer as 买家账务服务
     participant Seller as 卖家账务服务
-    participant Bank as 银行渠道服务
 
-    Note over Coord,Bank: Phase 1: Try（资源预留）
+    Note over Coord,Seller: Phase 1: Try（资源预留）
 
-    Coord->>Buyer: Try：冻结买家余额 100元
-    Buyer->>Buyer: UPDATE account SET frozen=frozen+100, available=available-100
-    Buyer-->>Coord: Try 成功（冻结资源已预留）
+    Coord->>Buyer: Try：冻结买家余额 100 元（available-=100, frozen+=100）
+    Buyer-->>Coord: Try 成功（资金已冻结）
 
-    Coord->>Seller: Try：预备收款账户（创建待入账记录）
+    Coord->>Seller: Try：创建卖家待入账冻结单（in_transit+=100）
     Seller-->>Coord: Try 成功
 
-    Coord->>Bank: Try：提交银行扣款申请（异步）
-    Bank-->>Coord: 受理成功（pending状态）
+    Note over Coord,Seller: Phase 2a: Confirm（所有 Try 成功后）
 
-    Note over Coord,Bank: Phase 2a: Confirm（所有Try成功后）
-
-    Coord->>Buyer: Confirm：从冻结余额中实际扣除 100元
-    Buyer->>Buyer: UPDATE account SET frozen=frozen-100（冻结→扣除）
+    Coord->>Buyer: Confirm：实扣冻结余额（frozen-=100）并记账务流水
     Buyer-->>Coord: Confirm 成功
 
-    Coord->>Seller: Confirm：将待入账转为实际余额
-    Seller->>Seller: UPDATE account SET available=available+100
+    Coord->>Seller: Confirm：待入账转为可用余额（in_transit-=100, available+=100）
     Seller-->>Coord: Confirm 成功
 
-    Coord->>Bank: Confirm：确认银行扣款
-    Bank-->>Coord: 扣款成功
+    Note over Coord,Seller: Phase 2b: Cancel（任意 Try 失败时触发）
 
-    Note over Coord,Bank: Phase 2b: Cancel（任意Try失败时触发）
-
-    Coord->>Buyer: Cancel：解冻买家余额（如果 Try 成功了）
-    Buyer->>Buyer: UPDATE account SET frozen=frozen-100, available=available+100
-    Coord->>Seller: Cancel：删除待入账记录
-    Coord->>Bank: Cancel：撤销银行申请（如果已提交）
+    Coord->>Buyer: Cancel：解冻买家余额（若 Try 已执行）
+    Coord->>Seller: Cancel：冲销待入账记录
 ```
 
-**空回滚与幂等防护：**
+**2）外部银行渠道支付的状态机流程（非 TCC）：**
+
+```text
+交易状态流转：INIT -> CHANNEL_PROCESSING -> SUCCESS / FAILED
+```
+1. 交易服务落盘支付单（生成全局唯一 `channel_req_no`），状态置为 `CHANNEL_PROCESSING`；
+2. 渠道服务携带 `channel_req_no` 请求银行扣款：
+   - 银行返回明确成功 → 幂等推进交易单至 `SUCCESS`，再驱动卖家入账与商户通知；
+   - 银行返回明确业务失败（如余额不足、密码错）→ 推进至 `FAILED`；
+   - 银行返回 `pending`（受理中）或发生**网络超时** → **保持 `CHANNEL_PROCESSING` 未知态**，既不直接给卖家入账，也不立即判定失败；
+3. 后台任务按退避间隔使用同一 `channel_req_no` **主动向银行查单**，结合银行异步回调收敛至终态；极端未决单由 T+1 清算对账兜底。
+
+**空回滚、防悬挂与幂等防护（单库同一本地事务内裁决）：**
 ```java
-// TCC Cancel 接口必须处理"未执行 Try 就收到 Cancel"的场景（网络分区）
+// TCC Cancel 接口必须在同一本地事务内做状态裁决与解冻，防止并发重入或中途崩溃导致重复解冻
+@Transactional(rollbackFor = Exception.class)
 @Override
 public boolean cancel(BusinessActionContext ctx) {
     String tradeNo = ctx.getActionContext("trade_no").toString();
-    
-    // 查询 Try 阶段是否执行过（通过事务记录表判断）
-    TccRecord record = tccRecordRepo.findByTradeNo(tradeNo);
+
+    // 使用 SELECT ... FOR UPDATE 锁住事务记录（或靠 uk_trade_no 唯一键冲突裁决）
+    TccRecord record = tccRecordRepo.findByTradeNoForUpdate(tradeNo);
     if (record == null) {
-        // 空回滚：Try 从未执行（或事务记录未写入），直接返回成功
-        // 同时插入一条"已Cancel"记录，防止后续 Try 执行（防悬挂）
-        tccRecordRepo.insert(TccRecord.canceledRecord(tradeNo));
+        // 空回滚：Try 从未执行，插入一条 CANCELED 记录防悬挂（后续 Try 插入 uk_trade_no 冲突时直接拒绝）
+        tccRecordRepo.insertIgnore(TccRecord.canceledRecord(tradeNo));
         return true;
     }
-    
+
     if (TccStatus.CANCELED.equals(record.getStatus())) {
         // 幂等：已经 Cancel 过，直接返回成功
         return true;
     }
-    
-    // 真正的 Cancel 逻辑
-    accountService.unfreeze(ctx.getActionContext("user_id"), 
-                           ctx.getActionContext("amount"));
-    tccRecordRepo.updateStatus(tradeNo, TccStatus.CANCELED);
+
+    // CAS 将状态从 TRYING 推进到 CANCELED；仅更新成功（影响行数 == 1）时才执行解冻，杜绝并发双解冻
+    int transitioned = tccRecordRepo.compareAndUpdateStatus(tradeNo, TccStatus.TRYING, TccStatus.CANCELED);
+    if (transitioned == 1) {
+        accountService.unfreeze(ctx.getActionContext("user_id"),
+                                ctx.getActionContext("amount"));
+    }
     return true;
 }
 ```
@@ -247,45 +256,40 @@ trade_no = 时间戳(41bit) + 机房ID(5bit) + 机器ID(10bit) + 序列号(8bit)
 
 **T+1 对账流程：**
 
+> **先统一差异口径（避免“长款/短款”歧义）**：不同金融机构的“长款/短款”常因站在“银行清算资金视角”还是“业务账面视角”而相反，因此在工程系统中建议统一以**集合差枚举 + 交易方向（收款/退款/代付）**命名，下文以**收单/代扣入账方向**为例，统一以**渠道实际清算资金**为基准描述：
+> - **渠道长款（`CHANNEL_ONLY`：银行有、我方无或记失败）**：银行实际已扣款清算，但我方漏记账或记为失败（多收了用户/渠道的钱）；
+> - **渠道短款（`INTERNAL_ONLY`：我方有、银行无）**：我方记为支付成功并可能已入账，但银行清算文件无此成功记录（应收未收）。
+
 ```mermaid
 flowchart TD
     A["凌晨 2:00<br/>对账 Job 启动"] --> B["获取银行清算文件<br/>via SFTP"]
-    B --> C["解析银行文件<br/>→ 银行流水集合 B"]
-    C --> D["查询支付宝内部流水<br/>→ 内部流水集合 A"]
-    D --> E{"集合比对<br/>A ∩ B = ? "}
+    B --> C["解析银行文件<br/>→ 渠道流水集合 B"]
+    C --> D["查询内部账务流水<br/>→ 内部流水集合 A"]
+    D --> E{"按 trade_no + 交易方向比对"}
 
-    E -->|"A中有，B中无"| F["长款<br/>支付宝多收了钱"]
-    E -->|"B中有，A中无"| G["短款<br/>支付宝少收了钱"]
-    E -->|"A中有，B中有<br/>但金额不符"| H["金额差错"]
-    E -->|"A中有，B中有<br/>金额相符"| I["正常，核对通过"]
+    E -->|"B中有，A中无/失败"| F["CHANNEL_ONLY（渠道长款）<br/>银行已清算，我方未记成功"]
+    E -->|"A中有，B中无"| G["INTERNAL_ONLY（渠道短款）<br/>我方记成功，银行未清算"]
+    E -->|"A与B均有但金额不符"| H["AMOUNT_MISMATCH（金额差错）<br/>高危异常，严禁自动平账"]
+    E -->|"A与B均有且金额/方向一致"| I["核对通过"]
 
-    F --> J["自动生成差错工单<br/>发送给运营团队"]
+    F --> J["写入差错工单表<br/>关联原始报文与查单证据"]
     G --> J
     H --> J
-    J --> K{"差错金额 < 1元？"}
-    K -->|"是"| L["系统自动处理<br/>（误差范围内）"]
-    K -->|"否"| M["人工审核<br/>SLA 4小时处理"]
-    M --> N["差错处理完成<br/>更新流水状态"]
+    J --> K{"是否跨日未达账<br/>或明确可核验的单边状态差？"}
+    K -->|"是（经查单/T+2清算确认）"| L["按交易方向执行幂等补单/退款<br/>并保留审计流水"]
+    K -->|"否（含所有金额差错）"| M["冻结相关结算 + 人工复核审批<br/>调取原请求/渠道回执核验后调账"]
 ```
 
-**三种差错类型及处理方式：**
+**对账差异分类与处理决策表（以收款方向为例）：**
 
-| 差错类型 | 定义 | 常见原因 | 处理方式 |
-|----------|------|----------|----------|
-| **长款（支付宝多了钱）** | 支付宝记录了收款，但银行未付款 | 银行接口超时后重试，银行已扣款但回调未到达 | 主动联系银行核查；如确认多收，退款给用户 |
-| **短款（支付宝少了钱）** | 银行付款了，但支付宝未收到 | 银行回调丢失；支付宝系统异常导致未记账 | 触发补偿记账；向银行请求对账确认 |
-| **未达账** | 两边都有记录但状态不匹配 | 跨日交易（23:59提交，00:01完成）导致日期归属不同 | 按银行实际到账日期更新支付宝流水状态 |
+| 差异类型 | 明确定义 | 常见原因 | 证据核验与处理流程 |
+|---------|---------|---------|-------------------|
+| **`CHANNEL_ONLY`（渠道长款）** | 渠道清算成功，我方无记录或状态为失败/处理中 | 回调丢失、超时查单未完成 | 1. 核查内部所有状态交易单及原始请求报文，向渠道再次查单确认终态与交易方向；<br>2. 若对应订单有效且未超时关闭 → 幂等补记成功并推进履约；<br>3. 若订单已取消/重复扣款/无匹配订单 → 发起**原路退款**并记录退款凭证，不占压用户资金 |
+| **`INTERNAL_ONLY`（渠道短款）** | 我方记录成功，渠道当日清算文件无记录 | 跨日切账（未达账）、错记成功、渠道撤单 | 1. 立即调用渠道查单接口确认交易终态；<br>2. 若为跨日交易（如 23:59 提交、次日清算）→ 标记**未达账**挂起，待 T+2 清算文件核销；<br>3. 确认渠道确实未扣款成功 → 生成异常工单，拦截/冻结对应商户待结算资金并人工核查冲正 |
+| **`AMOUNT_MISMATCH`（金额差错）** | 双方均有成功记录，但金额或币种不一致 | 手续费净额/全额口径差异、汇率换算、单位（分/元）Bug 或报文异常 | **严禁简单按银行金额自动平账！**<br>1. 立即告警并冻结该笔关联结算；<br>2. 核对原始签名请求金额、渠道回执、手续费拆账规则及交易方向（收款 vs 退款）；<br>3. 确认真实错误归属后，走双人审批的财务调账/差额退补或向银行发起争议申诉（Chargeback/调单） |
+| **`STATUS_MISMATCH`（状态未收敛）** | 内部仍为 `CHANNEL_PROCESSING`，渠道已达终态 | 回调丢失且定时查单尚未完成 | 核验渠道终态与金额一致后，按终态推进内部状态机并触发后续记账或关闭流程 |
 
-**对账差异处理决策表：**
-
-| 差异类型 | 说明 | 处理流程 |
-|---------|------|---------|
-| **内部有，银行无（短款）** | 我方记录了支付成功，银行无对应记录 | 1. 重新查询银行接口（trade_no 查询）<br>2. 确认银行未到账 → 挂起，等待 T+2 银行补发清算文件<br>3. T+2 仍无记录 → 人工工单 + 暂时冻结用户账户 |
-| **银行有，内部无（长款）** | 银行记录了扣款，我方无对应订单 | 1. 查询内部所有状态订单（含失败/超时订单）<br>2. 找到匹配订单 → 更新状态为成功并入账<br>3. 未找到匹配 → **立即退款给用户**（不能占用用户资金） |
-| **金额不一致** | 双方都有记录但金额不同 | 1. 以**银行金额为准**（银行是资金权威方）<br>2. 内部金额偏大 → 退差价给用户<br>3. 内部金额偏小 → 补充入账差额 |
-| **状态不一致** | 内部显示处理中，银行已完成 | 1. 以银行最终状态为准更新内部状态<br>2. 触发后续业务流程（发货/服务开通） |
-
-> **核心原则**：出现资金差异时，**宁可我方损失，不可让用户受损**。长款必须退还，短款需调查，金额差以银行为准。
+> **核心原则**：任何差错处理都必须基于**交易方向、渠道终态与原始交易凭证**双重核验，严禁设置“小额自动平账”或“金额差一律以单方为准自动退补”，防止程序 Bug 或恶意篡改被静默掩盖。
 
 ---
 
@@ -337,49 +341,37 @@ public Trade findByTradeNo(String tradeNo) {
 
 ---
 
-### 决策五：资金安全——双写机制
+### 决策五：资金安全——账务高持久与跨库容灾
 
-**问题：** 账务数据是最核心的资产，不能有任何丢失。
+**问题：** 账务数据是最核心的资产，不能因为单机磁盘损坏或单机房故障造成已提交账务丢失。
 
-**双写方案：**
-```
-写请求 → 主库（account_db_master）写入
-        → 备库（account_db_backup）同步写入
-        ← 两者都返回成功，才向上层返回成功
-```
+> **常见反模式警告**：不要在应用层用普通 `@Transactional` 去同时写两个独立数据源（`masterDataSource` 和 `backupDataSource`）！Spring 默认 `@Transactional` 只绑定**单一数据源的本地事务管理器**，无法保证两个独立数据库之间的原子提交——一旦主库提交成功、备库超时或应用崩溃，就会出现双库永久不一致。
 
-**与普通主从复制的区别：**
-- 普通主从：主库写入后异步同步到从库（可能丢数据）
-- 双写：同步写两个库，任何一个失败都回滚，强一致性
+**正确的工程实现分层：**
 
-**双写实现：**
+1. **数据库层同步 / 共识复制（首选，无需应用层双写）**：
+   - 使用支持多副本共识协议的金融级数据库（如 OceanBase Paxos 三副本、TiDB Raft），或 MySQL Group Replication / 增强半同步复制（`rpl_semi_sync_master_wait_point = AFTER_SYNC`）；注意传统半同步复制在超时（`rpl_semi_sync_master_timeout`）后会退化为异步复制，对严格 RPO=0 的核心账务应优先采用 Raft/Paxos 多副本共识，确保多数派落盘后再向应用返回提交成功；
+   - 应用侧只需对单一逻辑账务库使用标准本地事务（余额更新 + 账务流水写入同一事务）。
+2. **必须跨独立库 / 异地容灾同步时**：
+   - 主账务库在**同一本地事务**内完成：乐观锁扣减/入账 + 写入账务流水 + 写入 Outbox 同步事件；
+   - 由独立 Relay / Binlog CDC 异步（或准同步）投递至异地灾备库，消费端按 `trade_no` 唯一索引幂等回放，并辅以持续账务核对与补偿恢复任务。
+
+**单账务库标准事务实现（余额 + 流水原子落库，由底层共识/半同步复制保障容灾）：**
 ```java
-@Transactional
-public void updateBalance(Long userId, BigDecimal delta, String tradeNo) {
-    try {
-        // 写入主库
-        masterDataSource.execute(
-            "UPDATE account SET balance=balance+?, version=version+1 WHERE user_id=? AND version=?",
-            delta, userId, currentVersion
-        );
-        
-        // 同步写入备库（网络调用，超时设置 500ms）
-        backupDataSource.executeWithTimeout(
-            "UPDATE account SET balance=balance+?, version=version+1 WHERE user_id=? AND version=?",
-            delta, userId, currentVersion, 500
-        );
-        
-        // 记录流水（主库）
-        masterDataSource.execute(
-            "INSERT INTO account_journal(trade_no, user_id, delta, balance_after, created_at) VALUES(?,?,?,?,NOW())",
-            tradeNo, userId, delta, newBalance
-        );
-        
-    } catch (BackupWriteException e) {
-        // 备库写失败：触发告警，人工介入，不能静默忽略
-        alertService.critical("备库写入失败！trade_no=" + tradeNo + ", 需立即检查数据一致性");
-        throw e; // 整体回滚
+@Transactional(rollbackFor = Exception.class)
+public void updateBalance(Long userId, BigDecimal delta, String tradeNo, Long currentVersion) {
+    // 1. 先插入唯一账务流水（uk_trade_no 防重复入账）
+    int inserted = accountMapper.insertJournal(tradeNo, userId, delta);
+    if (inserted == 0) {
+        return; // 幂等返回
     }
+
+    // 2. 条件更新账户余额（保证余额不为负 + 乐观锁防并发覆盖）
+    int updated = accountMapper.updateBalanceWithCheck(userId, delta, currentVersion);
+    if (updated == 0) {
+        throw new ConcurrentOrInsufficientBalanceException(tradeNo); // 触发事务整体回滚
+    }
+    // 事务提交时，由数据库共识/半同步复制机制确保日志同步到备副本后返回成功
 }
 ```
 
@@ -455,7 +447,7 @@ flowchart LR
 
 ## 详细设计
 
-### 完整支付流程
+### 完整支付流程（以银行卡渠道支付为例）
 
 ```mermaid
 sequenceDiagram
@@ -463,9 +455,9 @@ sequenceDiagram
     participant GW as 支付网关
     participant Trade as 交易服务
     participant Risk as 风控系统
-    participant TCC as TCC 协调者
-    participant Account as 账务服务
+    participant Channel as 渠道服务
     participant Bank as 银行渠道
+    participant Account as 账务服务
     participant Notify as 通知服务
     participant Merchant as 商户系统
 
@@ -476,7 +468,7 @@ sequenceDiagram
         GW-->>User: 直接返回历史结果
     end
     
-    GW->>Trade: 创建交易记录（状态=处理中）
+    GW->>Trade: 创建交易单（状态=INIT）
     Trade->>Risk: 风控检查（同步，<50ms）
     Risk-->>Trade: 通过 / 拒绝
     
@@ -484,24 +476,26 @@ sequenceDiagram
         Trade-->>User: 支付失败（风险交易，请联系客服）
     end
     
-    Trade->>TCC: 发起 TCC 事务
-    TCC->>Account: Try（冻结买家余额）
-    Account-->>TCC: Try 成功
-    TCC->>Bank: Try（提交银行扣款申请）
-    Bank-->>TCC: 银行受理
-    
-    TCC->>Account: Confirm（从冻结余额中扣除）
-    Account-->>TCC: Confirm 成功
-    TCC->>Bank: Confirm（等待银行确认）
-    Bank-->>TCC: 银行扣款成功
-    TCC->>Account: 卖家账户增加余额
-    
-    TCC-->>Trade: 事务完成
-    Trade->>Trade: 更新交易状态=成功
+    Trade->>Trade: 推进状态=CHANNEL_PROCESSING，生成唯一 channel_req_no
+    Trade->>Channel: 提交银行扣款请求（携带 channel_req_no）
+    Channel->>Bank: 调用银行代扣接口
+    alt 银行同步返回明确成功
+        Bank-->>Channel: 扣款成功
+    else 银行返回 pending 或网络超时
+        Bank-->>Channel: 受理中 / 超时（未知态）
+        Note over Channel,Bank: 保持 CHANNEL_PROCESSING，等待回调并定时主动查单
+        Channel->>Bank: 按 channel_req_no 主动查单
+        Bank-->>Channel: 确认终态=扣款成功
+    end
+
+    Channel-->>Trade: 银行确认扣款成功
+    Trade->>Account: 幂等驱动卖家账户入账（余额+流水同事务）
+    Account-->>Trade: 入账完成
+    Trade->>Trade: 更新交易状态=SUCCESS
     Trade-->>GW: 支付成功
     GW-->>User: 支付成功
     
-    Trade->>Notify: 异步通知商户（MQ）
+    Trade->>Notify: 通过 Outbox/MQ 异步通知商户
     Notify->>Merchant: POST /callback（带签名）
     Merchant-->>Notify: HTTP 200（ACK）
 ```
@@ -583,15 +577,15 @@ TCC Try 阶段冻结了买家余额，在执行 Confirm 时，由于 GC Stop-the
 2. 超过 24 小时仍失败，转入人工处理工单，运营手动解冻
 3. 监控面板实时展示"冻结超过 1 小时"的资金，自动告警
 
-### 坑二：对账发现"长款"——银行已扣款但支付宝未记录
+### 坑二：对账发现渠道长款（`CHANNEL_ONLY`）——银行已扣款但内部未更新
 
 **事故经过：**  
-某日对账发现约 1200 笔银行已扣款但支付宝账务未更新。根因：银行回调使用 HTTP 短连接，支付宝回调接收服务在 23:58 做了一次滚动重启，窗口期内约 1200 个回调请求连接被 RST，支付宝未处理这些回调。
+某日对账发现约 1200 笔银行已扣款但内部账务未更新。根因：银行回调使用 HTTP 短连接，回调接收服务在 23:58 做了一次滚动重启，窗口期内约 1200 个回调请求连接被 RST，回调未被处理。
 
 **解决方案：**
-1. 支付结果不只依赖银行回调，增加**主动查询机制**：下单后 30s 未收到回调，主动调用银行查询接口轮询（最多查 10 次，间隔 1 min）
-2. 回调服务重启时，Nginx 先摘除节点（让存量连接处理完），再重启（优雅关闭，`worker_shutdown_timeout 30s`）
-3. 对账触发补偿：对账发现短款后，自动触发补偿记账，同时通知用户"支付结果已到账"
+1. 支付结果不只依赖银行回调，增加**主动查询机制**：下单后 30s 未收到回调，主动调用银行查询接口轮询（最多查 10 次，间隔逐步拉长）
+2. 回调服务重启时，网关先摘除节点并优雅下线（`worker_shutdown_timeout 30s`），等存量连接处理完再停机
+3. 对账触发补偿：核验银行终态与内部交易单后，对仍有效的订单执行幂等补记入账，对已失效/关闭订单发起原路退款
 
 ### 坑三：分库分表后跨分片查询性能灾难
 

@@ -321,7 +321,7 @@ public int search(int[] nums, int target) {
 | 题号 | 题名 | 难度 | 关键差异 | 一句话提示 |
 |------|------|------|----------|------------|
 | [704](https://leetcode.cn/problems/binary-search/) | 二分查找 | 简单 | 最纯粹的标准二分，无变形 | 直接套左闭右闭模板 |
-| [34](https://leetcode.cn/problems/find-first-and-last-position-of-element-in-sorted-array/) | 排序数组中查找元素的第一个和最后一个位置 | 中等 | 需要同时找左边界和右边界 | 两次 lower_bound，第二次找 target+1 再减 1 |
+| [34](https://leetcode.cn/problems/find-first-and-last-position-of-element-in-sorted-array/) | 排序数组中查找元素的第一个和最后一个位置 | 中等 | 需要同时找左边界和右边界 | 左边界用 `lowerBound(nums, target)`，右边界直接用 `upperBound(nums, target)`（或找第一个 `> target` 再减 1）；不要对 `target + 1` 做二分，否则 `target == Integer.MAX_VALUE` 时会溢出 |
 | [35](https://leetcode.cn/problems/search-insert-position/) | 搜索插入位置 | 简单 | 找"第一个 >= target"的位置，不存在也要给插入位置 | 直接返回 lower_bound 结果 |
 | [74](https://leetcode.cn/problems/search-a-2d-matrix/) | 搜索二维矩阵 | 中等 | 二维结构需要下标转换 | 将 k 映射为 `row=k/cols`，`col=k%cols` |
 | [153](https://leetcode.cn/problems/find-minimum-in-rotated-sorted-array/) | 寻找旋转排序数组中的最小值 | 中等 | 不找具体值，找旋转点 | 比较 `nums[mid]` 和 `nums[right]` 决定方向 |

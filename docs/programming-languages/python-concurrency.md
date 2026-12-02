@@ -17,37 +17,38 @@ title: Python 并发
 **GIL** = CPython 全局互斥锁——**任何时刻只允许 1 个 OS 线程执行 Python 字节码**。
 
 ```text
-4 核 CPU + 4 个 Python 线程
+4 核 CPU + 4 个执行纯 Python 字节码的线程（标准 GIL 构建）
 
 ❌ 表现：
-   只有 1 个线程在跑 Python 代码
-   其他 3 个等待 GIL
-   → CPU 密集多线程 = 没用，反而上下文切换损耗
+   同一时刻只有 1 个线程持有 GIL 执行 Python 字节码
+   其他 3 个线程排队等待 GIL
+   → 纯 Python 计算密集型任务开多线程通常无法提速，反而引入切换开销
 
-✅ 但 IO 密集型仍有用：
-   等 IO 时释放 GIL
-   → 网络服务多线程仍有意义
+✅ 但以下两类场景多线程依然有效：
+   1. I/O 密集型：等待网络/磁盘 I/O 时会释放 GIL
+   2. 释放 GIL 的原生扩展：NumPy / OpenCV / Pillow / 加密库等在 C/C++/Rust 层执行计算时可主动释放 GIL，实现真正多核并行
 ```
 
 ### GIL 的影响
 
-| 任务类型 | 多线程效果 | 替代方案 |
+| 任务类型 | 标准 CPython 多线程效果 | 替代 / 演进方案 |
 |----------|-----------|---------|
-| **CPU 密集**（计算 / 加密 / 图像处理）| **完全没用** | `multiprocessing` / Numpy（C 层释放 GIL）/ Cython / Rust 扩展 |
-| **IO 密集**（网络 / 文件）| **有效**（IO 等待时让出 GIL）| 也可用 asyncio |
-| **混合** | 部分有效 | 视情况 |
+| **纯 Python CPU 密集**（循环计算、对象解析）| **受 GIL 串行化限制**，多核难以加速 | `multiprocessing` / `ProcessPoolExecutor`、Cython / PyO3（Rust）扩展、或使用 Python 3.13+/3.14 free-threaded 构建 |
+| **原生扩展 CPU 密集**（NumPy 矩阵运算、OpenCV、加解密）| **可实现多核并行**（底层 C/C++/Rust 代码主动释放 GIL） | 结合线程池或原生库内部并行 |
+| **IO 密集**（网络 / 文件）| **有效**（IO 等待时让出 GIL）| 也可用 `asyncio` |
+| **混合** | 视纯 Python 占比与扩展释锁比例而定 | 压测剖析后选型 |
 
-### Python 3.13 Free-Threaded — 史上最大变革
+### Python 3.13+ Free-Threaded — 移除 GIL 的演进
 
-**2024.10 Python 3.13 实验性支持 No-GIL build**——首次正式可禁用 GIL！
+**Python 3.13（2024.10）实验性引入 Free-Threaded（No-GIL）构建**，并在 **Python 3.14** 起进入受支持（supported，仍为可选构建）阶段：
 
 ```bash
 # 编译时启用
 ./configure --disable-gil
 make
-python3.13t                    # ★ 'python3.13t' 才是 Free-Threaded 版
+python3.13t                    # ★ 带 't' 后缀的可执行文件为 Free-Threaded 构建
 
-# 或直接装 free-threaded 版
+# 或通过 uv / pyenv 安装 free-threaded 版本
 pyenv install 3.13.0t
 ```
 
@@ -57,21 +58,20 @@ import sys
 print(sys._is_gil_enabled())   # False = Free-Threaded
 ```
 
-**性能对比**（多核 CPU 密集）：
+**不同负载下的性能特征**（具体收益须按目标业务基准测试验证，而非套用固定倍数）：
 
-| 场景 | 标准 GIL | Free-Threaded |
+| 场景 | 标准 GIL 构建 | Free-Threaded 构建 |
 |------|----------|----------------|
-| 4 线程 CPU 密集 | 1× | **3.5-4×**（接近线性）|
-| asyncio Web 服务（IO 为主）| 1× | 1.0-1.1×（无明显差异）|
-| 单线程 | 1× | **0.9×**（略有开销）|
+| 多线程纯 Python CPU 密集 | 受 GIL 限制，难以随核数扩展 | 摆脱 GIL 串行化，可利用多核并行（受锁竞争、内存带宽与分配器影响） |
+| `asyncio` Web 服务（I/O 为主） | 单线程事件循环，通常不受 GIL 制约 | 差异不大，瓶颈仍在网络/数据库 I/O |
+| 单线程纯 Python 执行 | 无额外原子引用计数与细粒度锁成本 | 存在一定单线程额外开销（随版本持续优化） |
 
-::: warning ⚠️ Free-Threaded 当前限制（2026 上半年）
+::: warning ⚠️ Free-Threaded 当前限制
 
-> ① **生态适配中**：NumPy / Pandas / PyTorch 部分支持，但很多 C 扩展未适配
-> ② **单线程性能略降**（5-10%）—— 引用计数原子化代价
-> ③ **GC 行为改变**——并发 GC，可能改变内存使用模式
-> ④ **Python 3.14 是关键过渡**（生态全面适配）
-> ⑤ **Python 3.15 (2026.10) 计划成 supported feature**，不再实验
+> ① **生态适配中**：主流科学计算库正逐步跟进，但仍有不少 C 扩展默认声明需要 GIL（导入时会自动重新启用 GIL，除非显式关闭）
+> ② **单线程性能存在开销**：引用计数无锁/原子化与对象内部加锁带来一定单线程成本
+> ③ **GC 与线程安全行为变化**：无 GIL 后不再有“单条字节码天然原子”的隐性保护，业务共享数据结构需显式加锁
+> ④ **按版本演进评估**：Python 3.13 为实验阶段，3.14 起正式进入受支持的可选构建阶段，生产落地前需核对全部依赖轮子与压测数据
 
 :::
 

@@ -12,9 +12,33 @@ MCP（Model Context Protocol）标准化的是 **AI 应用如何连接外部工�
 
 本文按 [MCP 2026-07-28 规范](https://modelcontextprotocol.io/specification/2026-07-28) 讲解；接入时需核对 SDK、Host、Server 实际支持的版本，旧版初始化握手不能与新版请求格式混用。
 
-按需求阅读：先看 [MCP Protocal](#mcp-protocol)；动手开发从 [Server 示例](#build-server) 开始；接入现成服务看 [宿主配置](#host-configuration) 与 [Server 选型](#server-ecosystem)；上线前看 [测试](#server-testing)、[长任务](#long-running-tools) 和 [部署运维](#server-operations)，出问题按 [排查表](#troubleshooting) 定位。
+**按需求分层阅读**：
+- **面试速通主线**：看下面这条协议交互主线 + [MCP Protocol](#mcp-protocol) + [三个核心原语](#三个核心原语) + [一次工具调用怎样完成](#一次工具调用怎样完成) + [传输与版本兼容](#传输与版本兼容) + [安全](#安全-连接成功不代表可以执行)。
+- **工程落地与运维**：看 [Server 示例](#build-server)、[宿主配置](#host-configuration)、[Inspector 与测试](#server-testing)、[长任务](#long-running-tools)、[部署运维](#server-operations) 与 [故障排查](#troubleshooting)。
 
-## MCP Protocal {#mcp-protocol}
+### 一条精炼的 MCP 协议交互主线
+
+```mermaid
+sequenceDiagram
+    participant U as 用户 / Host
+    participant M as 语言模型
+    participant C as MCP Client
+    participant S as MCP Server / 业务服务
+    U->>C: 1. 发现能力 (tools/list, resources/list)
+    C->>S: JSON-RPC 2.0 (stdio / Streamable HTTP)
+    S-->>C: 工具 Schema 与元数据
+    U->>M: 2. 用户问题 + 适配后的工具定义
+    M-->>U: 3. 提出工具调用意图 (如 get_order_status)
+    U->>U: 4. Host 校验参数、权限与审批边界
+    U->>C: 5. 发起 tools/call
+    C->>S: JSON-RPC 2.0 请求 (附认证与版本元数据)
+    S-->>C: 鉴权并查询业务 → 返回 content / structuredContent
+    C-->>U: 6. 回注工具结果给模型继续生成或终止
+```
+
+记住这条主线的三个硬边界：① **模型只提出调用意图，不直接执行外部工具**；② **MCP 标准化发现与调用传输，不替代服务端业务鉴权**；③ **长任务与跨请求副作用需靠业务幂等键和持久化状态，不靠连接存活**。
+
+## MCP Protocol {#mcp-protocol}
 
 **MCP 的全称是 Model Context Protocol，即模型上下文协议。** 它规定 AI 应用与外部能力提供方之间如何描述能力、交换消息、调用工具和读取数据，是通信契约，不是某个 SDK、插件或 Server 产品。
 
@@ -487,13 +511,21 @@ MCP Inspector 是协议调试客户端，不是 Agent，也不是生产网关。
 
 ### 先跑协议，再看模型
 
-在前文示例目录运行：
+**先核对并锁定稳定版本**：不要在脚本、CI 或团队文档中盲目使用无版本号或 `@latest` 的 `npx` 命令——默认 `@latest` 可能指向预发布版本、变更 CLI 参数或引入未审查的供应链改动。先查询可用版本，挑选经验证的稳定版本号并精确安装为开发依赖（或显式带版本号运行）：
 
 ```powershell
-npx @modelcontextprotocol/inspector --cli node build/stdio.js --protocol-era modern --method tools/list
-npx @modelcontextprotocol/inspector --cli node build/stdio.js --protocol-era modern --method tools/call --tool-name get_order_status --tool-arg order_id=A123
-npx @modelcontextprotocol/inspector --cli node build/stdio.js --protocol-era modern --method resources/read --uri policy://refunds/current
-npx @modelcontextprotocol/inspector --cli node build/stdio.js --protocol-era modern --method prompts/list
+# 1. 查看发布版本并选定经验证的稳定版（例如 0.x.y，避免盲用 @latest）
+npm view @modelcontextprotocol/inspector versions --json
+npm install --save-dev --save-exact @modelcontextprotocol/inspector@<verified-version>
+```
+
+在示例目录通过本地已锁定的二进制运行（也可将 `<verified-version>` 替换为已核验的精确版本号配合 `npx --yes @modelcontextprotocol/inspector@<verified-version>`）：
+
+```powershell
+npx --no-install mcp-inspector --cli node build/stdio.js --protocol-era modern --method tools/list
+npx --no-install mcp-inspector --cli node build/stdio.js --protocol-era modern --method tools/call --tool-name get_order_status --tool-arg order_id=A123
+npx --no-install mcp-inspector --cli node build/stdio.js --protocol-era modern --method resources/read --uri policy://refunds/current
+npx --no-install mcp-inspector --cli node build/stdio.js --protocol-era modern --method prompts/list
 ```
 
 预期分别看到 `get_order_status`、`A123 / shipped`、演示政策文本与 `explain_order`。再把查询参数换成 `A999`，应收到工具错误；换成非法格式时，应被 Schema 校验拒绝，而不是查询任意资源。
@@ -501,18 +533,18 @@ npx @modelcontextprotocol/inspector --cli node build/stdio.js --protocol-era mod
 **新旧协议要分别测试**。当前 Inspector 的默认 legacy 路径只验证旧握手，不能因此证明新版可用：
 
 ```powershell
-npx @modelcontextprotocol/inspector --cli node build/stdio.js --protocol-era legacy --method tools/list
+npx --no-install mcp-inspector --cli node build/stdio.js --protocol-era legacy --method tools/list
 ```
 
 HTTP 测试需先启动 `node build/http.js`，然后在另一个终端执行：
 
 ```powershell
-npx @modelcontextprotocol/inspector --cli http://127.0.0.1:3000/mcp --transport http --protocol-era modern --method tools/list
+npx --no-install mcp-inspector --cli http://127.0.0.1:3000/mcp --transport http --protocol-era modern --method tools/list
 ```
 
-需要图形界面查看请求、响应、Prompt 参数与通知时，可运行 `npx @modelcontextprotocol/inspector node build/stdio.js`。Inspector 及其代理能启动本地进程、访问服务器，应只在受控本机使用，不开放到公网；启动 URL 可能含访问 token，不要分享带 token 的地址或截图。凭据存储位置依操作系统环境而异，不能默认所有平台都加密落盘。
+需要图形界面查看请求、响应、Prompt 参数与通知时，可运行 `npx --no-install mcp-inspector node build/stdio.js`。Inspector 及其代理能启动本地进程、访问服务器，应只在受控本机使用，不开放到公网；启动 URL 可能含访问 token，不要分享带 token 的地址或截图。凭据存储位置依操作系统环境而异，不能默认所有平台都加密落盘。
 
-这些命令使用当前 Inspector 的参数；项目自动化中应固定经验证的 Inspector 版本。完整选项见 [Inspector CLI](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/cli)，不要照搬不同版本的退出码或选项。
+不同版本的 Inspector 在 CLI 参数与退出码上可能存在差异；请以已锁定版本对应的 [Inspector CLI 文档](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/cli) 为准。
 
 ### 测试分成三层
 

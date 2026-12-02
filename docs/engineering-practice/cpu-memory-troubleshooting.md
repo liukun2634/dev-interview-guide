@@ -170,10 +170,14 @@ cat /proc/meminfo | head -20
 # Cached:          400000 kB    ← Page Cache
 # Slab:            300000 kB    ← 内核对象 cache
 # SReclaimable:    250000 kB    ← 可回收 slab
-# AnonPages:      5000000 kB   ← 进程匿名内存（malloc 之类）
+# AnonPages:      5000000 kB   ← 进程匿名内存（malloc / JVM 堆等，无法通过清缓存释放）
 
-# 强制释放 Page Cache（紧急救命）
-sync; echo 3 > /proc/sys/vm/drop_caches
+# ⚠️ 切勿把全局 drop_caches 当作生产“紧急救命”手段：
+# sync; echo 3 > /proc/sys/vm/drop_caches
+# 1. 它只清空内核原本在内存紧张时就会自动回收的 Page Cache / dentry / inode 缓存，
+#    完全无法释放进程匿名内存（AnonPages）泄漏；
+# 2. 强行清空热页缓存会导致业务重新回源磁盘读取，瞬时引发磁盘 IO 与 P99 延迟飙升。
+# 仅限压测前清冷缓存或确认存在异常可回收内核缓存后的受控操作。
 ```
 
 #### 第 4 步：dmesg 看 OOM Killer
@@ -231,13 +235,13 @@ $ top -Hp 12345
  12399 root     95.0  java
  12351 root     82.3  java
 
-# 3. 把高 CPU 的 tid 12399 转 16 进制
+# 3. 把高 CPU 的 tid 12399 转 16 进制（12399 = 0x306f）
 $ printf '%x\n' 12399
-3060
+306f
 
-# 4. jstack 找对应线程（注意 nid=0x3060）
-$ jstack 12345 | grep -A 30 "nid=0x3060"
-"http-nio-8080-exec-7" #45 daemon prio=5 os_prio=0 tid=0x... nid=0x3060 runnable
+# 4. jstack 找对应线程（注意 nid=0x306f）
+$ jstack 12345 | grep -A 30 "nid=0x306f"
+"http-nio-8080-exec-7" #45 daemon prio=5 os_prio=0 tid=0x... nid=0x306f runnable
    java.lang.Thread.State: RUNNABLE
     at com.example.UserService.findUsers(UserService.java:45)
     at com.example.UserController.list(UserController.java:23)
@@ -487,9 +491,11 @@ kubectl describe pod my-pod
 # 查看上一次崩溃的日志（OOMKilled 后会重启，看 --previous）
 kubectl logs my-pod --previous
 
-# 看 Pod 状态码 137 = SIGKILL（OOM）
-kubectl get pod my-pod -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}'
+# 查看上一次崩溃的退出码与原因（exitCode=137 表示 128 + SIGKILL(9)，不必然等于 OOM）
+kubectl get pod my-pod -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode} {.status.containerStatuses[0].lastState.terminated.reason}'
 ```
+
+> **注意**：退出码 `137`（`128 + 9`）只表示进程收到了 `SIGKILL` 被强杀，可能由 **cgroup OOMKilled**、**liveness/startup probe 失败或优雅终止超时（`terminationGracePeriodSeconds` 到期）被 kubelet 强杀**、**节点内存驱逐**或**外部手工 `kill -9`** 引起，必须结合 `lastState.terminated.reason`（是否为 `OOMKilled`）与宿主机 `dmesg` 日志确认，不可直接等同于 OOM。
 
 详见 [K8s — Pod 故障 5 大模式](./kubernetes#pod-故障-5-大模式速查)。
 

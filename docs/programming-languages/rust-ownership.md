@@ -47,15 +47,23 @@ fn main() {
 ### Copy vs Move
 
 ```rust
-// 实现 Copy trait 的类型（基本类型、不可变引用、定长数组）→ 复制而非移动
+// 实现 Copy trait 的类型（标量基本类型、不可变引用 &T、以及元素 T: Copy 的元组与定长数组 [T; N]）→ 复制而非移动
 let x = 5;
 let y = x;                              // ★ Copy
 println!("{} {}", x, y);                 // ✅ 都能用
 
-// 非 Copy 类型（String、Vec、HashMap）→ Move
+let nums = [1, 2, 3];
+let nums2 = nums;                        // ✅ i32: Copy，因此 [i32; 3] 也实现 Copy
+println!("{:?} {:?}", nums, nums2);
+
+// 非 Copy 类型（String、Vec、HashMap，以及包含非 Copy 元素的数组如 [String; 2]）→ Move
 let s = String::from("hello");
 let t = s;
-// println!("{}", s);                    // ❌
+// println!("{}", s);                    // ❌ s 已移动
+
+let arr = [String::from("a"), String::from("b")];
+let arr2 = arr;                          // ★ [String; 2] 不实现 Copy，发生 Move
+// println!("{:?}", arr);                // ❌ 编译错
 ```
 
 ---
@@ -171,11 +179,13 @@ let s: &'static str = "hello";          // ★ 'static = 程序整个生命周�
 
 | 指针 | 用途 | 线程安全 | 引用计数 |
 |------|------|---------|---------|
-| **`Box<T>`** | 堆分配单一所有权 | ✅（受所有权约束）| 无 |
-| **`Rc<T>`** | 单线程引用计数 | ❌ | ✅ |
-| **`Arc<T>`** | 多线程引用计数（原子）| ✅ | ✅ |
-| **`RefCell<T>`** | 单线程内部可变性（运行时借用检查）| ❌ | 无 |
-| **`Mutex<T>` / `RwLock<T>`** | 多线程内部可变性 | ✅ | 无 |
+| **`Box<T>`** | 堆分配单一所有权 | 随 `T`（`T: Send` 则 `Box<T>: Send`）| 无 |
+| **`Rc<T>`** | 单线程引用计数 | ❌（非 `Send`、非 `Sync`） | ✅ |
+| **`Arc<T>`** | 多线程引用计数（原子）| 条件满足时 ✅（需 **`T: Send + Sync`**） | ✅ |
+| **`RefCell<T>`** | 单线程内部可变性（运行时借用检查）| ❌（非 `Sync`） | 无 |
+| **`Mutex<T>` / `RwLock<T>`** | 多线程内部可变性 | ✅（`Mutex<T>` 需 `T: Send`；`RwLock<T>` 需 `T: Send + Sync`） | 无 |
+
+> **关键约束**：`Arc<T>` 只保证**引用计数本身**是原子的，并不自动让内部数据 `T` 线程安全。只有当 `T: Send + Sync` 时，`Arc<T>` 才实现 `Send + Sync`（例如 `Arc<RefCell<T>>` 无法跨线程发送，编译器会直接报错；跨线程可变共享需要 `Arc<Mutex<T>>` 或 `Arc<RwLock<T>>`）。
 
 ### 决策树
 

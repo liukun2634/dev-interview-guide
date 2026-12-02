@@ -9,11 +9,11 @@ title: 阿里双十一大促系统设计
 
 ## 题目背景
 
-**面试官原话：**
-> "双十一是全球最大的电商促销活动。请设计一套能支撑双十一大促的系统架构，重点解决零点峰值流量问题。你有 30 分钟，先从你认为最关键的问题开始。"
+**模拟面试题目：**
+> "请设计一套能支撑电商大促（参考双十一级别流量模型）的系统架构，重点解决零点峰值流量、高并发防超卖与高可用问题。你有 30 分钟，先从你认为最关键的问题开始。"
 
-**业务背景：**  
-2023 年双十一，天猫平台在零点前 30 秒迎来全天最高峰，峰值订单量达到 **583,000 笔/秒**（58.3 万 TPS）。相比平日约 1.2 万 TPS，峰值流量约为平时的 **50 倍**。与此同时，用户对响应时间极度敏感——如果页面 3 秒内未响应，转化率下降超过 40%。
+**业务背景与教学假设：**  
+参考公开报道的历年双十一峰值量级，本题假设平台在零点迎来全天最高峰，峰值订单创建量达到 **583,000 笔/秒**（58.3 万 TPS），相比平日约 1.2 万 TPS 放大约 **50 倍**。高并发下响应延迟对转化率影响显著，系统需兼顾极低响应延迟与严格库存正确性。
 
 **挑战清单：**
 - 零点准时开抢，流量在 1 秒内从 0 上升到峰值（冷启动问题）
@@ -35,7 +35,7 @@ title: 阿里双十一大促系统设计
 | 单机 Nginx 处理能力 | 10 万 QPS（典型值） | 需要 **290+ 台** 接入机 |
 | 数据库连接数 | 单 MySQL 实例最大 2000 连接 | 需连接池 + 分库分表 |
 | Redis 内存 | 1 亿商品 × 1KB 均值 = 100GB | **Redis 集群 200GB+**（留 buffer） |
-| 带宽需求 | 2900 万 QPS × 2KB 平均响应 = 58TB/s | CDN 承载静态，动态请求需专线 |
+| 带宽需求 | 2,900 万 QPS × 2KB 精简接口响应 ≈ **58 GB/s（约 464 Gbps）** | 假设静态图/页面由 CDN 承载且命中率 ≥ 90%，实际回源动态带宽约 5.8 GB/s（~46 Gbps），仍需多地域 CDN + 专线分摊 |
 
 ---
 
@@ -154,8 +154,8 @@ graph LR
 | **Sentinel 预热模式（WarmUp）** | 自动匀速放量，JIT 和缓存自然预热 | 需要精调 warmUpPeriodSec | **大促首选** |
 | **流量录制回放** | 精准预热真实业务逻辑 | 实现复杂 | 超高 SLA 场景 |
 
-**阿里实际做法：**
-1. **T-1 小时（23:00）**：启动 JVM 预热，通过内部脚本向服务发送低频真实流量（约 10% 流量），触发 JIT 编译热点路径
+**典型工程预热步骤（教学模拟方案）：**
+1. **T-1 小时（23:00）**：启动 JVM 预热，通过压测/影子流量向服务发送低频真实路径请求（约 10% 流量），触发 JIT 编译热点路径
 2. **T-30 分钟（23:30）**：缓存预热，批量将大促商品库存、价格、基本信息写入 Redis
 3. **T-5 分钟（23:55）**：Sentinel 配置 `warmUpPeriodSec=300`，限流从 10% 逐步爬升到 100%
 4. **T-0（00:00）**：GEO DNS 切流，流量全量进入
@@ -227,11 +227,25 @@ server {
 
 **方案演进：**
 
-| 版本 | 方案 | 问题 |
+| 版本 | 方案 | 特点与边界 |
 |------|------|------|
-| V1 | MySQL SELECT FOR UPDATE | 行锁排队，50万TPS直接崩 |
-| V2 | Redis DECR | 单点 Redis，热点 Key 问题 |
-| V3 | 分桶 Redis DECR + 异步写 DB | **当前方案** |
+| V1 | MySQL `SELECT ... FOR UPDATE` | 强一致，但单行锁排队，50 万 TPS 直接耗尽连接池 |
+| V2 | 单 Key Redis 预扣 | 突破 DB 行锁，但存在单分片热点 Key 问题 |
+| V3 | 分桶 Redis Lua 预扣 + Outbox/可靠消息 + DB 条件更新兜底 | **当前推荐架构**：Redis 负责抗峰值拦截，DB 负责最终权威裁决 |
+
+> **关键安全边界（为什么不能只靠“Redis Lua 预扣 + 异步发 MQ”）**：
+> 单纯在 Redis 执行 Lua 预扣后直接发 MQ 写库，存在三类资金/库存风险：
+> 1. **进程崩溃 / 消息丢失**：Redis 扣减成功后，订单服务在写库或发 MQ 前崩溃，库存被扣却未生成订单（**少卖**）；
+> 2. **消息重放 / 超时重试**：MQ 重复投递或客户端超时重试，若消费端没有业务幂等键，会导致重复扣减 DB 库存；
+> 3. **Redis 主从异步复制切换**：主节点执行 `DECR` 后未同步到从节点即宕机，新主上库存值回退，放行多余请求进入异步落库——如果 DB 层只做无条件 `available = available - qty`，就会直接**超卖**。
+>
+> **完整防超卖闭环**：
+> - **Redis 层（前置泄洪）**：分桶 + Lua 原子脚本同时完成“幂等标记检查 + 库存检查扣减”，拦截 99% 无效请求；
+> - **持久化与可靠投递**：预扣结果通过本地 Outbox 表（或事务消息/预占流水账本）落盘，再由 Relay/CDC 可靠投递至库存服务；
+> - **MySQL 权威裁决（最后防线）**：消费端在**同一数据库事务**内先以业务幂等键（`order_no` 唯一索引）写入库存扣减流水，再执行条件更新 `UPDATE inventory SET available = available - ?, frozen = frozen + ? WHERE sku_id = ? AND available >= ?`。若影响行数为 0（说明 Redis 主从切换导致多放行），拒绝履约并触发订单关闭与补偿；
+> - **定时核对与回补**：定期比对 Redis 分桶余额、库存预占账本与 MySQL 权威库存，自动释放超时未支付订单的预占并修复少卖偏差。
+>
+> 更系统的并发写与库存账本设计见 [高并发写架构](../high-concurrency-write)。
 
 **V3 详细设计：**
 
@@ -244,18 +258,19 @@ sequenceDiagram
     participant Consumer as 库存Consumer
     participant MySQL as MySQL
 
-    User->>OrderSvc: 下单请求（sku_id=1001, qty=1）
-    OrderSvc->>Redis: DECR inventory:sku:1001:bucket:{hash(orderId)%100}
-    alt DECR 结果 >= 0
-        Redis-->>OrderSvc: 库存扣减成功（剩余N件）
-        OrderSvc->>MySQL: INSERT 订单（状态=待支付）
-        OrderSvc->>MQ: 发送库存扣减消息（sku_id, order_id, qty）
-        OrderSvc-->>User: 下单成功，跳转支付
+    User->>OrderSvc: 下单请求（sku_id=1001, qty=1, order_no）
+    OrderSvc->>Redis: Lua 脚本：幂等检查 + 分桶库存预扣
+    alt 预扣成功
+        Redis-->>OrderSvc: 库存预扣成功（剩余N件）
+        OrderSvc->>MySQL: 同一事务：INSERT 订单(待确认库存) + INSERT Outbox 事件
+        OrderSvc-->>User: 下单已受理（排队确认库存中）
+        Note over MySQL,MQ: Outbox Relay / 事务消息可靠投递
+        MySQL->>MQ: 发布库存扣减确认事件（含 order_no 幂等键）
         MQ->>Consumer: 异步消费
-        Consumer->>MySQL: UPDATE inventory SET available=available-1 WHERE sku_id=1001
-    else DECR 结果 < 0
-        Redis->>Redis: INCR（回滚）
-        Redis-->>OrderSvc: 库存不足
+        Consumer->>MySQL: 同一事务：INSERT 扣减流水(uk_order_no) + UPDATE inventory SET available=available-1 WHERE sku_id=1001 AND available>=1 + 推进订单至待支付
+        Note over User,MySQL: 仅在 DB 权威库存确认扣减成功后开放支付入口；若极端异常导致 DB 库存不足，则关闭订单并回补/通知，避免“先付款后无货”
+    else 库存不足
+        Redis-->>OrderSvc: 返回 -1（未修改库存）
         OrderSvc-->>User: 商品已售罄
     end
 ```
@@ -451,60 +466,61 @@ sequenceDiagram
     Sentinel->>Sentinel: 线程隔离（拒绝超出线程数的请求）
     Sentinel->>Order: 创建订单
 
-    Order->>Redis: DECR inventory:sku:{id}:bucket:{n}
+    Order->>Redis: Lua 原子预扣 inventory:sku:{id}:bucket:{n}（含幂等键）
     alt 库存充足
         Redis-->>Order: 剩余库存 N
-        Order->>DB: INSERT order（状态=待支付）
-        Order->>MQ: 异步发送库存扣减消息
-        Order-->>U: 下单成功，请在15分钟内支付
+        Order->>DB: 同一事务：INSERT order（待支付）+ INSERT outbox
+        Order-->>U: 下单受理成功，请在15分钟内支付
+        DB->>MQ: Outbox Relay 可靠投递库存扣减消息
     else 库存不足
-        Redis-->>Order: -1（已售罄）
-        Redis->>Redis: INCR 回滚
+        Redis-->>Order: -1（已售罄，不扣减）
         Order-->>U: 很遗憾，商品已售罄
     end
 
-    MQ->>Inventory: 消费库存扣减消息
-    Inventory->>DB: UPDATE inventory SET available=available-1
+    MQ->>Inventory: 消费库存扣减消息（按 order_no 幂等）
+    Inventory->>DB: 事务：写扣减流水 + UPDATE inventory SET available=available-1 WHERE sku_id=? AND available>=1
 ```
 
 ---
 
-## 踩过的坑 / 生产经验
+## 常见故障场景与演练假设
 
-### 坑一：2012年双十一宕机——MySQL 连接池耗尽
+以下为大促架构压测与故障演练中的典型教学场景，用于说明关键设计决策背后的根因。
 
-**事故经过：**  
-2012 年双十一，订单服务在零点峰值时全部不可用，页面报 500 错误约 3 分钟。根因：MySQL 连接池上限 200 个连接，峰值 TPS 远超预期，连接等待队列堆积，最终全部超时，服务雪崩。
+### 场景一：零点峰值导致 MySQL 连接池耗尽
+
+**模拟故障现象：**  
+假设订单服务在零点峰值时大量请求返回 500。根因：MySQL 连接池上限仅配了 200 个连接，突发 TPS 远超预期，连接等待队列堆积并触发超时，拖垮上游线程池引发雪崩。
 
 **改进措施：**
 1. 连接池监控：将连接池等待队列长度接入 Prometheus，超过阈值触发告警
-2. 自动扩容：连接池接近上限时，触发 K8s HPA，快速扩容实例（30s 内完成）
-3. 连接池配置优化：`connectionTimeout=3000ms`，避免长时间等待；`maxPoolSize` 根据 DB 规格动态计算
+2. 自动扩容与限流保护：上游提前限流，结合 K8s HPA 按业务指标提前扩容（大促前预先扩到位，不完全依赖零点临时扩容）
+3. 连接池配置优化：设置合理的 `connectionTimeout`（避免线程无限挂起），`maxPoolSize` 按 DB 实例核数与连接预算统一分配
 
-### 坑二：2016年 CDN 缓存击穿
+### 场景二：活动变更触发 CDN 缓存集中击穿
 
-**事故经过：**  
-活动页面提前 1 小时上线，CDN 大量缓存活动价格信息。零点时，运营修改了几款商品价格，主动 Purge CDN 缓存。导致数百台 CDN 节点同时回源，DB 被打垮（Cache Stampede）。
+**模拟故障现象：**  
+假设活动页面提前 1 小时上线并由 CDN 缓存，零点前运营修改部分商品价格并一次性 Purge 全量 CDN 缓存，导致大量边缘节点同时回源，瞬间压垮源站与数据库（Cache Stampede）。
 
 **改进措施：**
-- 使用 `stale-while-revalidate`：即使缓存过期，仍返回旧值，同时后台异步刷新
-- 大促期间，商品数据变更不实时清缓存，而是等 TTL 自然过期（接受 5 分钟最终一致）
+- 使用 `stale-while-revalidate`：缓存过期时先返回旧值，后台异步回源刷新，限制单 key 回源并发
+- 大促核心窗口避免批量主动清缓存，改用分批刷新或版本化 URL 切换
 - 采用 Cache-Aside + 随机 TTL（`base_ttl + random(0, 60s)`），错开大量 key 同时过期
 
-### 坑三：Redis 分桶不均匀导致热点桶
+### 场景三：Redis 分桶不均匀导致热点桶与“虚假售罄”
 
-**事故经过：**  
-某款超热商品（iPhone 15 Pro 备货 10 万件），分 100 个桶，每桶 1000 件。但用户下单的 `order_id` hash 到桶 0 的概率偏高（hash 函数不均匀），桶 0 的 Redis 节点 CPU 打到 100%，该桶早早售罄，但总库存还剩 9 万件，出现"虚假售罄"。
+**模拟故障现象：**  
+假设某爆款 SKU 备货 10 万件并拆分为 100 个桶（每桶 1000 件），但路由哈希分布不均导致部分请求集中在桶 0，该分片 CPU 打满且桶 0 提前归零，而其他桶仍有大量余量，造成“虚假售罄”。
 
 **改进措施：**
-- 换用 `CRC32(orderId) % bucketCount` 替代简单取模，分布更均匀
-- 桶库存动态均衡：监控各桶剩余库存，当某桶剩余 < 10% 时，从库存充裕的桶迁移一部分过来
-- 增加"全局兜底桶"：预留 5% 库存在全局 key，分桶均售罄后，从全局桶兜底
+- 换用分布更均匀的哈希（如 `CRC32(requestId) % bucketCount` 或随机选桶 + 顺延探测）
+- 桶库存动态均衡：监控各桶剩余库存，当某桶剩余 < 10% 时，从库存充裕的桶异步迁移额度
+- 增加“全局兜底桶”或空桶顺延策略：当前桶扣减失败时尝试相邻有余量的桶
 
-### 坑四：超时导致重复扣库存
+### 场景四：超时重试导致重复扣库存
 
-**事故经过：**  
-用户下单，订单服务调用库存服务 DECR Redis，网络超时（Redis 返回了但 ACK 丢失），订单服务以为失败，重试调用，导致同一用户两次扣减库存。
+**模拟故障现象：**  
+用户下单时，订单服务调用库存预扣接口发生网络超时（服务端已执行成功，但响应包丢失），调用方误判失败并发起重试，导致同一订单重复扣减库存。
 
 **解决方案：**
 ```lua
@@ -519,15 +535,15 @@ if redis.call("EXISTS", idempotency_key) == 1 then
 end
 
 local current = tonumber(redis.call("GET", key))
-if current < qty then
-    return -1  -- 库存不足
+if not current or current < qty then
+    return -1  -- 库存未初始化或不足
 end
 
 redis.call("DECRBY", key, qty)
-redis.call("SET", idempotency_key, "1")
-redis.call("EXPIRE", idempotency_key, 3600)
+redis.call("SET", idempotency_key, "1", "EX", 3600)
 return redis.call("GET", key)
 ```
+> 注意：Redis Cluster 中 `KEYS[1]` 与 `KEYS[2]` 需通过相同的 hash tag（如 `{sku:1001:b0}`）确保落在同一 slot；且 Redis 幂等标记过期后仍需依赖数据库层 `order_no` 唯一索引兜底。
 
 ---
 

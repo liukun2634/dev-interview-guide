@@ -113,7 +113,7 @@ InnoDB 将 redo log 标记为 commit 状态
 （后台）脏页异步刷回磁盘
 ```
 
-**两阶段提交**（prepare → binlog → commit）确保 redo log 与 binlog 的一致性，防止主从数据不一致。
+**两阶段提交**（prepare → binlog → commit）确保 redo log 与 binlog 在满足持久化刷盘配置时保持崩溃一致，详细崩溃恢复裁决逻辑见 [MySQL 日志机制](./mysql-logs)。
 
 ---
 
@@ -246,15 +246,15 @@ INSERT INTO t VALUES (1, 'a');
 等下次该页被读入内存时，合并（merge）change buffer
 ```
 
-**收益**：把多次随机 IO 合并为一次顺序 IO，**对"写多读少"的表**（如日志表）写入性能可提升数倍。
+**收益与前提**：在随机 I/O 成为瓶颈的场景（如机械磁盘、冷数据二级索引、写多读少的日志表）下，把多次随机页读合并为后续顺序合并（merge），可显著降低写入时的磁盘 I/O 压力；但在高 IOPS 的 NVMe SSD 或热点二级索引常驻内存的场景下收益有限。
 
-**配置**：
-- `innodb_change_buffer_max_size=25`（默认占 Buffer Pool 25%）
-- `innodb_change_buffering=all`（缓存所有 DML）
+**配置与版本差异**：
+- `innodb_change_buffer_max_size=25`（默认最高占 Buffer Pool 的 25%）
+- `innodb_change_buffering`：MySQL 5.7 / 8.0 默认值为 `all`（缓冲插入、删除标记与 purge）；**MySQL 8.4 LTS 起默认改为 `none`**（官方结合现代 SSD 与偶发崩溃恢复复杂度调整了默认策略，开启前需结合硬件与读写比例评估）
 
-::: warning ⚠️ 用唯一索引就用不上 change buffer
+::: warning ⚠️ 唯一索引无法使用 Change Buffer
 
-这是面试黄金考点：**唯一索引必须读取数据页才能验证"是否已存在相同值"**，所以**无法走 change buffer**。如果业务上能用普通索引（无重复风险），不要无脑加 UNIQUE。
+这是核心机制限制：**唯一索引在写入时必须读取目标数据页以校验“是否已存在相同键值”**，因此**无法走 Change Buffer**。若业务层已保证唯一性或无需数据库强唯一约束，不要盲目把普通索引建成 UNIQUE。
 
 :::
 
@@ -296,7 +296,7 @@ SELECT * FROM users WHERE name LIKE '张%' AND age > 25;
 3. 只回表读真正命中的行
 ```
 
-**收益**：**回表次数大幅减少**，复杂 WHERE 条件场景性能可提升 2-10×。
+**收益**：在二级索引前导列筛选度不高、非前导列可提前过滤的场景下，能显著减少无效回表与随机 I/O。
 
 #### 怎么确认走了 ICP
 
@@ -343,7 +343,7 @@ EXPLAIN 显示 type=index_merge
 
 ## redo log / undo log / binlog 三大日志关系
 
-**MySQL 三种日志**是面试黄金高频题（详见 [MySQL 日志体系](./mysql-logs)），这里给出一个**横向对比速查**：
+MySQL 的日志系统分别承担持久性、回滚/MVCC 与复制归档职责，这里保留速查对照（循环写结构、组提交、两阶段提交崩溃裁决与刷盘参数详解见 [MySQL 日志机制](./mysql-logs)）：
 
 | 日志 | 所在层 | 作用 | 写入时机 | 是否循环 |
 |------|-------|------|---------|---------|
@@ -351,20 +351,7 @@ EXPLAIN 显示 type=index_merge
 | **undo log** | InnoDB 引擎层 | **回滚 + MVCC 读历史版本** | 事务执行中 | 否（按版本管理）|
 | **binlog** | Server 层 | **主从复制 + 数据恢复** | 事务提交时 | 否（按文件名递增）|
 
-### 两阶段提交（2PC）保证 redo log 与 binlog 一致
-
-```
-1. 写 redo log（prepare 状态）
-2. 写 binlog
-3. 提交 redo log（commit 状态）
-
-崩溃恢复:
-  ① redo prepare + binlog 完整 → 提交
-  ② redo prepare + binlog 缺失 → 回滚
-  → 永远保证 redo 和 binlog 内容一致
-```
-
-详见 [MySQL 日志 — 两阶段提交](./mysql-logs)。
+> InnoDB 通过**两阶段提交（redo prepare → 写 binlog → redo commit）**协调引擎层与 Server 层日志；完整的恢复决策、双写缓冲与“双 1”刷盘前提请查阅 [MySQL 日志机制](./mysql-logs)。
 
 ---
 
@@ -421,33 +408,7 @@ Buffer Pool 是 InnoDB 在内存中维护的数据页缓存，本质上是一块
 
 ## 深度图解
 
-### redo log 与 binlog 两阶段提交
-
-InnoDB 使用"两阶段提交"协议保证 redo log 和 binlog 的一致性，防止主从数据不一致：
-
-```mermaid
-sequenceDiagram
-    participant App as 应用层
-    participant SE as InnoDB 引擎
-    participant RL as redo log
-    participant BL as binlog
-
-    App->>SE: 执行 UPDATE 语句
-    SE->>SE: 修改 Buffer Pool（内存）
-    SE->>RL: 写 redo log（prepare 阶段）
-    SE->>BL: 写 binlog
-    SE->>RL: 写 redo log commit 标记
-    SE->>App: 返回执行成功
-
-    Note over RL,BL: 崩溃恢复逻辑
-    Note over RL: redo log 只有 prepare，无 commit → 检查 binlog
-    Note over BL: binlog 完整 → 补提交；binlog 不完整 → 回滚
-```
-
-**为什么需要两阶段提交？**
-若不使用两阶段提交，binlog 和 redo log 可能不一致：主库用 redo log 崩溃恢复，从库用 binlog 重放，导致主从数据不一致。两阶段提交确保两者原子性地同步。
-
----
+> redo log 与 binlog 两阶段提交的完整时序与崩溃恢复裁决见 [MySQL 日志机制](./mysql-logs)。
 
 ### Buffer Pool 改进版 LRU
 
@@ -469,7 +430,7 @@ flowchart LR
 
 **Q: SELECT * 和指定列查询有什么区别？**
 
-A: 性能上，`SELECT *` 无法利用覆盖索引（必须回表读完整行），而指定列查询可以通过覆盖索引避免回表，减少 I/O。维护上，`SELECT *` 会随表结构变化返回更多数据，增加网络传输开销，且可能导致应用层反序列化出错，生产环境应避免使用。
+A: `SELECT *` **并非必然回表**：如果查询直接命中**主键（聚簇索引）**，叶子节点本身就存有完整行数据，不存在二级索引到聚簇索引的二次回表。但当查询走**二级索引**时，`SELECT *` 通常无法命中覆盖索引，从而不得不回表读取整行；此外，无论是否走主键，`SELECT *` 都会读取和传输不需要的大字段（如 `TEXT`/`BLOB`），增加网络、内存和序列化开销，也容易在表结构变更时引发应用层反序列化异常，因此生产环境仍建议明确列出所需字段。
 
 **Q: MySQL 8.0 为什么删除查询缓存？**
 
@@ -477,8 +438,8 @@ A: 查询缓存问题很多：① 只要对表有任何写操作，该表所有�
 
 **Q: `innodb_flush_log_at_trx_commit` 三个值的区别？**
 
-A: 控制 redo log 刷盘策略：`0` = 每秒刷一次（可能丢 1 秒数据，性能最好）；`1` = 每次提交都刷盘（默认，数据最安全）；`2` = 每次提交写 OS 缓冲区，每秒刷盘（OS 崩溃才丢数据，折中方案）。
+A: 控制 redo log 刷盘策略：`0` = 每秒刷一次（可能丢 1 秒数据，性能最好）；`1` = 每次提交都刷盘（默认，数据最安全）；`2` = 每次提交写 OS 缓冲区，每秒刷盘（OS 崩溃才丢数据，折中方案）。详见 [MySQL 日志机制](./mysql-logs)。
 
 **Q: change buffer 的作用是什么？**
 
-A: change buffer 是 Buffer Pool 的一部分，缓存对**普通索引**（非唯一索引）的写操作。当目标数据页不在内存中时，不直接写磁盘，而是记入 change buffer，等下次该页被读入内存时再合并（merge）。这样将多次随机 I/O 合并为一次，提升写性能。唯一索引不能使用 change buffer，因为写入前必须读页验证唯一性。
+A: change buffer 是 Buffer Pool 的一部分，缓存对**普通索引**（非唯一索引）的写操作。当目标数据页不在内存中时，不直接写磁盘，而是记入 change buffer，等下次该页被读入内存时再合并（merge）。这样可将多次随机 I/O 合并为一次，改善冷二级索引写入性能（注意 MySQL 8.4 LTS 已将 `innodb_change_buffering` 默认值改为 `none`）。唯一索引不能使用 change buffer，因为写入前必须读页验证唯一性。

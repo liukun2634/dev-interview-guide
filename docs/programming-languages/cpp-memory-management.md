@@ -134,15 +134,20 @@ if (auto p = wp.lock()) {
 ### 为什么需要 Move
 
 ```cpp
-// ❌ C++98：拷贝大对象
-std::vector<int> create() {
-    std::vector<int> v(10'000'000);
-    return v;                          // ★ 大对象返回 = 内存复制 10M 个 int
+// 返回值场景注意 RVO / NRVO：
+// C++98 起主流编译器已广泛支持返回值优化（RVO/NRVO），
+// C++17 起对纯右值（prvalue，如 return std::vector<int>(...)）的复制消除更是标准强制要求，
+// 因此不能笼统地说“返回局部大对象一定会发生两次大拷贝”。
+std::vector<int> create(bool flag) {
+    std::vector<int> a(10'000'000), b(10'000'000);
+    return flag ? a : b; // 分支返回不同具名对象时无法应用 NRVO；C++11 前会拷贝，C++11+ 可触发 Move
 }
-auto v = create();                     // 又是 10M 个 int 复制
 
-// ✅ C++11 Move："窃取"而非"复制"
-// 只搬指针 + 长度 + 容量 = 3 个变量，O(1)
+// Move 真正不可替代的场景：
+// 1. 容器扩容搬迁（std::vector 重新分配内存时移动而非深拷贝元素）
+// 2. 显式所有权转移（std::unique_ptr 只能移动，不能拷贝）
+// 3. 赋值与交换（std::swap、将临时/不再使用的对象移入成员或容器）
+// 内部只转移指针 + 长度 + 容量 = O(1)
 ```
 
 ### 左值 vs 右值

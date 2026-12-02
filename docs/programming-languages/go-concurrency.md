@@ -18,16 +18,16 @@ title: Go 并发编程
 
 ```text
 G - Goroutine（用户态协程）
-   - 栈初始 2KB（可动态扩容到 GB）
-   - 上下文切换 < 200ns（vs 线程 1-5μs）
+   - 栈初始 2KB（可动态扩容）
+   - 用户态上下文切换，远轻于内核线程切换
 
 M - Machine（OS 线程，内核态）
-   - 真正占用 CPU 核心
-   - 默认数量: GOMAXPROCS
+   - 真正被 OS 调度到 CPU 核心执行
+   - 数量可随阻塞系统调用 / cgo 动态增长（受 debug.SetMaxThreads 限制，默认 10000），并不等同于 GOMAXPROCS
 
 P - Processor（逻辑处理器，调度上下文）
-   - 数量 = GOMAXPROCS（默认 = CPU 核数）
-   - 持有本地 G 队列（LRQ）
+   - 数量由 GOMAXPROCS 决定（默认 = CPU 核数），限制同时执行 Go 用户代码的并发度
+   - 持有本地 G 队列（LRQ）与内存分配缓存（mcache）
 ```
 
 ### 调度图
@@ -149,9 +149,22 @@ v, ok := <-ch                        // v=0, ok=false（用 ok 判断是否关�
 close(ch)
 close(ch)                            // ★ panic
 
-// ✅ 生产者多个时 → 用 sync.Once 关闭
-var once sync.Once
-once.Do(func() { close(ch) })
+// ❌ 误区：多生产者直接用 sync.Once 关闭 channel
+// sync.Once 只能防“重复 close”，无法阻止其他还没退出的生产者继续向已关闭的 channel 发送数据（仍会 panic）！
+
+// ✅ 正确：多生产者时用 sync.WaitGroup 等所有发送方退出后，再由单一协调协程关闭
+var wg sync.WaitGroup
+for i := 0; i < 3; i++ {
+    wg.Add(1)
+    go func(id int) {
+        defer wg.Done()
+        ch <- id
+    }(i)
+}
+go func() {
+    wg.Wait()                        // 等全部生产者完成后再关
+    close(ch)
+}()
 ```
 
 ### 经典模式
@@ -276,13 +289,25 @@ func main() {
 ```
 
 ```go
-// ❌ 闭包陷阱: defer 捕获变量
-func bad() {
+// ✅ 注意区分：直接传参的 defer 在注册时即时求值，不存在闭包捕获陷阱
+func immediateEval() {
     for i := 0; i < 3; i++ {
-        defer fmt.Println(i)          // ★ 编译期捕获 i，输出 2 1 0（每次新 i）
-                                       // ★ Go 1.22+ 已修复
+        defer fmt.Println(i)          // 参数 i 在 defer 语句执行时立即求值，Go 1.22 前后均输出 2 1 0
     }
 }
+
+// ⚠️ 真正的循环闭包陷阱：defer 执行匿名函数，闭包捕获循环变量 i
+func closureTrap() {
+    for i := 0; i < 3; i++ {
+        defer func() {
+            fmt.Println(i)            // Go < 1.22：共享同一循环变量 i，输出 3 3 3！
+                                      // Go 1.22+：每次迭代拥有独立变量，输出 2 1 0
+        }()
+    }
+}
+
+// 兼容旧版 Go 的显式传参写法：
+// defer func(v int) { fmt.Println(v) }(i)
 
 // ❌ defer 在循环中累积
 func bad2() {

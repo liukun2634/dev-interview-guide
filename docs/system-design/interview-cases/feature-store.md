@@ -33,9 +33,9 @@ title: 实时特征平台设计
 |------|------|---------|
 | 并发推理请求 | 10 万 QPS | 峰值推荐请求量 |
 | 每次请求特征数 | 200 个 | 用户特征 100 个 + 商品特征 100 个 |
-| 特征读取 QPS | **2000 万 QPS** | 10万 × 200 特征 = 2亿次特征读/秒，批量 mget 折算 |
+| 特征读取吞吐 | **2,000 万特征值/s** | 10 万 req/s × 200 特征 = 2,000 万特征值/s；按 Feature Group 聚合为 Hash/Pipeline 批量读取，折算 Redis 批量命令约数十万 QPS |
 | 延迟要求 | P99 < 10ms | 推理总延迟预算 50ms，特征占 10ms |
-| Redis 节点数 | ~200 个 | 单节点 100K QPS，预留 2× 冗余 |
+| Redis 节点数 | 视带宽与热 Key 压测而定（约几十～百余分片） | 单节点承载数万~10 万批量读 QPS，预留 2× 冗余与热 Key 缓冲 |
 
 ### 离线训练规模
 
@@ -43,17 +43,17 @@ title: 实时特征平台设计
 |------|------|------|
 | 每日训练样本 | 10 亿条 | 全量曝光/点击事件 |
 | 每条样本特征数 | 500 个 | 含用户、商品、上下文特征 |
-| 日训练数据量 | **500 亿个特征值** | 500GB ~ 5TB（float32/压缩后） |
+| 日训练数据量 | **5,000 亿个特征值** | 10 亿 × 500 = 5,000 亿值；float32 裸数据约 **2 TB**（Parquet 压缩后约 400 GB ~ 1 TB） |
 | Point-in-time join 耗时 | ~2 小时 | 100 节点 Spark 集群 |
 
 ### 实时事件流规模
 
 | 指标 | 数值 | 推算过程 |
 |------|------|------|
-| 日事件量 | 1000 亿条 | 用户行为：点击、曝光、购买、搜索 |
-| 峰值 TPS | **115 万 events/s** | 1000亿 ÷ 86400s ≈ 115万，峰值 × 3 |
-| Kafka 分区数 | ~1000 个 | 单分区 10MB/s，按事件大小 1KB 估算 |
-| Flink 并行度 | ~500 个 Task | 保证处理吞吐，考虑窗口状态大小 |
+| 日事件量 | 1,000 亿条 | 用户行为：点击、曝光、购买、搜索 |
+| 日均 / 峰值 TPS | 日均 **~115 万/s**，峰值 **~347 万 events/s** | 1,000 亿 ÷ 86,400s ≈ 115.7 万/s，按 3 倍峰值系数折算约 347 万/s |
+| Kafka 分区数 | ~1,000 个 | 按峰值吞吐约 3.5 GB/s（假设单事件 1 KB）与单分区 5~10 MB/s 写入余量估算 |
+| Flink 并行度 | ~500~1,000 个 Task | 保证峰值处理吞吐，结合窗口状态大小与 Checkpoint 时长调优 |
 
 ### 特征存储规模
 
@@ -65,9 +65,9 @@ title: 实时特征平台设计
 若每个特征值 4 字节（float32）：
   原始大小 = 10万亿 × 4B = 40TB
 
-实际分层存储：
-  热特征（Redis，内存）：~1万特征 × 1亿实体 × 4B × 2副本 ≈ 8TB 内存
-  冷特征（HBase，磁盘）：~9万特征 × 1亿实体 × 4B × 3副本 ≈ 432TB 磁盘
+实际分层存储（未计索引、元数据与压缩系数）：
+  热特征（Redis，内存）：~1 万特征 × 1 亿实体 × 4B × 2 副本 ≈ 8 TB 内存（实际需另加 Key/Hash 结构体开销）
+  冷特征（HBase，磁盘）：~9 万特征 × 1 亿实体 × 4B × 3 副本 ≈ 108 TB 磁盘
 ```
 
 ---
@@ -207,44 +207,50 @@ user_click_feature = FeatureView(
    → Point-in-Time Correct Join
 ```
 
-**实现方案：Hive 按天分区快照 + 样本时间路由**
+**实现方案：按事件时间 / 可用时间做 As-Of（Point-in-Time）Join**
+
+> **注意常见坑**：不能简单按 `f.dt = DATE_FORMAT(s.event_time, 'yyyyMMdd')` 关联当日快照！如果 `dt='20240101'` 是当日日终生成的快照，它已经包含了 `2024-01-01 23:59` 之前的行为，用它去关联当天 10:00 的样本就会造成**当日内未来特征泄漏**。
+> 正确语义是：只允许关联 `f.available_time <= s.event_time`（特征真实可被线上读取的时间，或特征事件时间 + 延迟下界）中**最新的一条有效记录**；若离线仅有日级 T+1 快照，则必须严格关联 **T-1（前一日）** 快照。
 
 ```sql
--- 离线特征表结构（Hive）
-CREATE TABLE feature_snapshot (
-    user_id     BIGINT,
-    click_cnt_7d FLOAT,
+-- 离线特征变更历史表（Hive / Iceberg，带事件/可用时间戳）
+CREATE TABLE feature_history (
+    user_id         BIGINT,
+    click_cnt_7d    FLOAT,
     purchase_cnt_30d FLOAT,
-    -- ... 500 个特征
-    snapshot_dt DATE  -- 每天凌晨生成当天快照
+    available_time  TIMESTAMP  -- 该特征版本在线上实际生效/可用的时间
 )
-PARTITIONED BY (dt STRING)  -- dt = '20240101'
+PARTITIONED BY (dt STRING)     -- dt = '20240101'（用于分区裁剪，不等同于安全关联条件）
 STORED AS PARQUET;
 
--- Point-in-time join：每条样本用 event_time 对应日期的特征
-SELECT
-    s.user_id,
-    s.item_id,
-    s.label,
-    f.click_cnt_7d,
-    f.purchase_cnt_30d
-FROM training_samples s
-LEFT JOIN feature_snapshot f
-  ON  s.user_id = f.user_id
-  AND f.dt = DATE_FORMAT(s.event_time, 'yyyyMMdd')
-  -- 用样本发生当天（或前一天）的特征快照
-  -- 若需要更精确的时间粒度，可用小时级快照
+-- Point-in-Time Join：取 available_time <= sample_time 的最新一条有效特征
+WITH joined AS (
+    SELECT
+        s.sample_id,
+        s.user_id,
+        s.item_id,
+        s.label,
+        f.click_cnt_7d,
+        f.purchase_cnt_30d,
+        ROW_NUMBER() OVER (
+            PARTITION BY s.sample_id
+            ORDER BY f.available_time DESC
+        ) AS rn
+    FROM training_samples s
+    LEFT JOIN feature_history f
+      ON  s.user_id = f.user_id
+      AND f.dt BETWEEN DATE_FORMAT(DATE_SUB(s.event_time, 30), 'yyyyMMdd')
+                   AND DATE_FORMAT(s.event_time, 'yyyyMMdd') -- 分区回溯窗口须覆盖特征最大有效期/TTL（示例为 30 天）
+      AND f.available_time <= s.event_time                   -- 严格禁止读取未来特征
+)
+SELECT sample_id, user_id, item_id, label, click_cnt_7d, purchase_cnt_30d
+FROM joined
+WHERE rn = 1;
 ```
 
-**更精细的 Point-in-Time Join（小时级快照）：**
+**离散时间粒度的工程折中（小时级 / T-1 快照）：**
 
-对于实时性要求高的场景，Hive 按小时分区存储特征快照，训练样本 join 到最近一个小时分区的快照，误差控制在 1 小时以内：
-
-```
-样本 event_time = 2024-01-01 14:37:22
-→ 使用 dt='20240101', hour='14' 的特征快照（14点整生成的）
-→ 特征值误差 ≤ 1 小时，可接受
-```
+若离线表按小时快照存储（如 `hour='14'` 表示统计截止 `14:00:00` 并于 `14:00` 生效的快照），样本时间 `2024-01-01 14:37:22` 应关联 `<= 14:00:00` 的快照（而非 15:00 的快照），特征滞后 ≤ 1 小时且不泄漏未来数据。若只有天级快照，则必须取 `DATE_SUB(sample_dt, 1)`，绝不能直接关联当天日终快照。
 
 **错误示范（面试中常见错误）：**
 
@@ -370,22 +376,25 @@ events.keyBy(e -> e.getUserId())
       .process(new SessionFeatureExtractor());
 ```
 
-**Exactly-Once 语义保证：**
+**容错与幂等写入语义（避免误区）：**
 
 ```
-问题：Flink 失败重启后，部分事件可能被处理两次
-     → 特征值计数错误（点击次数被重复累加）
+问题：Flink 失败重启后，Kafka offset 回退到最近一次 Checkpoint，部分事件会被重放
+     → 如果 Sink 对 Redis 做增量 HINCRBY，重启重放会导致特征计数被重复累加
 
-解决方案：
-  1. Flink Checkpoint（2PC 协议）：Kafka offset + Flink state 一致性保证
-  2. Redis 幂等写入：每个事件携带全局唯一 event_id
-     → 写 Redis 前先检查 event_id 是否已处理（Redis SET NX）
-     → 已处理则跳过，避免重复计数
+常见误区与真实边界：
+  1. Flink Checkpoint 只能保证「Kafka Source → Flink 内部算子状态」的精确一次；
+     Redis 并不参与 Flink 的两阶段提交（2PC），因此 Checkpoint 不会自动把外部 Redis 写入变成端到端 Exactly-Once。
+  2. 不要用「先 SET key 1 NX EX 86400，再 HINCRBY」两步分开写：
+     - Redis 中 `SET ... NX` 返回 "OK" 才表示首次设置成功，返回 nil 表示键已存在（切勿写反）；
+     - 且这两条命令非原子：若写完去重键后进程崩溃，重放时看到键已存在就会跳过 HINCRBY，导致计数永久丢失；
+     - 即便合入单条 Lua 脚本，也只保证单节点原子性，Redis 异步主从切换仍可能丢写入。
 
-实现：
-  SET processed_event:{event_id} 1 EX 86400  # 24小时 TTL
-  IF result == nil:  # 未处理过
-      HINCRBY feat:user_realtime:{user_id} click_cnt_1h 1
+生产推荐方案（幂等覆盖，而非增量累加）：
+  由 Flink 有状态窗口算子在 RocksDB State 中维护精确聚合结果（受 Checkpoint 保护），
+  窗口触发时向 Redis 执行幂等的绝对值覆盖（HSET feat:user_realtime:{user_id} click_cnt_1h <最新窗口总值>），
+  并可附带单调递增的 window_end_ts（Lua 比较仅当新时间戳 >= 旧时间戳时覆盖），
+  这样无论 Flink 重放多少次，Redis 中的特征值都能收敛到正确结果。
 ```
 
 **特征更新延迟分析：**
@@ -630,49 +639,90 @@ GetFeatures 请求（200个特征，10个实体）
 ### 训练样本生成（Point-in-Time Join 详细实现）
 
 ```sql
--- 完整的训练样本生成 SQL（生产简化版）
+-- 完整的训练样本生成 SQL（严格 Point-in-Time As-Of Join 简化版）
 WITH
--- 原始训练样本（来自点击/购买日志）
+-- 1. 原始训练样本（来自点击/购买日志，带唯一 sample_id 与样本时刻 event_time）
 raw_samples AS (
     SELECT
+        sample_id,
         user_id,
         item_id,
         event_time,
-        CASE WHEN action='purchase' THEN 1 ELSE 0 END AS label,
-        DATE_FORMAT(event_time, 'yyyyMMdd') AS sample_dt
+        CASE WHEN action = 'purchase' THEN 1 ELSE 0 END AS label,
+        dt AS sample_dt
     FROM user_action_log
-    WHERE dt = '20240101'  -- 今日样本
+    WHERE dt = '20240101'
 ),
 
--- 用户特征快照（取样本发生当天的快照）
+-- 2. 用户特征历史（保留 dt 与 available_time，仅加载样本前 1 天到当天的分区）
 user_features AS (
-    SELECT user_id, click_cnt_7d, purchase_cnt_30d, active_days_30d
-    FROM feature_snapshot
+    SELECT
+        entity_id AS user_id,
+        dt,
+        available_time,
+        click_cnt_7d,
+        purchase_cnt_30d,
+        active_days_30d
+    FROM feature_history
     WHERE entity_type = 'user'
-      AND dt IN (SELECT DISTINCT sample_dt FROM raw_samples)
+      AND dt BETWEEN '20231231' AND '20240101'
 ),
 
--- 商品特征快照
+-- 3. 商品特征历史（保留 dt 与 available_time）
 item_features AS (
-    SELECT item_id, exposure_cnt_7d, ctr_7d, avg_price
-    FROM feature_snapshot
+    SELECT
+        entity_id AS item_id,
+        dt,
+        available_time,
+        exposure_cnt_7d,
+        ctr_7d,
+        avg_price
+    FROM feature_history
     WHERE entity_type = 'item'
-      AND dt IN (SELECT DISTINCT sample_dt FROM raw_samples)
+      AND dt BETWEEN '20231231' AND '20240101'
+),
+
+-- 4. 对用户特征做 Point-in-Time 匹配：取 available_time <= s.event_time 的最新版本
+sample_with_user AS (
+    SELECT
+        s.sample_id, s.user_id, s.item_id, s.event_time, s.label,
+        u.click_cnt_7d, u.purchase_cnt_30d, u.active_days_30d,
+        ROW_NUMBER() OVER (
+            PARTITION BY s.sample_id
+            ORDER BY u.available_time DESC
+        ) AS rn
+    FROM raw_samples s
+    LEFT JOIN user_features u
+      ON s.user_id = u.user_id
+     AND u.available_time <= s.event_time
+),
+
+-- 5. 对商品特征做 Point-in-Time 匹配：同样取 available_time <= s.event_time 的最新版本
+sample_with_all AS (
+    SELECT
+        su.sample_id, su.user_id, su.item_id, su.label,
+        su.click_cnt_7d, su.purchase_cnt_30d, su.active_days_30d,
+        i.exposure_cnt_7d, i.ctr_7d, i.avg_price,
+        ROW_NUMBER() OVER (
+            PARTITION BY su.sample_id
+            ORDER BY i.available_time DESC
+        ) AS rn
+    FROM sample_with_user su
+    LEFT JOIN item_features i
+      ON su.item_id = i.item_id
+     AND i.available_time <= su.event_time
+    WHERE su.rn = 1
 )
 
--- Point-in-time join
 SELECT
-    s.user_id, s.item_id, s.label,
-    u.click_cnt_7d, u.purchase_cnt_30d,
-    i.exposure_cnt_7d, i.ctr_7d, i.avg_price
-FROM raw_samples s
-LEFT JOIN user_features u
-  ON s.user_id = u.user_id AND s.sample_dt = u.dt
-LEFT JOIN item_features i
-  ON s.item_id = i.item_id AND s.sample_dt = i.dt;
+    sample_id, user_id, item_id, label,
+    click_cnt_7d, purchase_cnt_30d, active_days_30d,
+    exposure_cnt_7d, ctr_7d, avg_price
+FROM sample_with_all
+WHERE rn = 1;
 
--- 1亿样本 × 500特征 → 约 2小时（100节点 Spark 集群）
--- 结果写入：HDFS Parquet，供训练框架读取
+-- 注：生产中常使用 Spark/Flink 的排序归并 As-Of Join 或 Feast/Hopsworks 引擎优化大表关联，
+-- 避免单纯范围 JOIN 造成的数据倾斜与 Shuffle 膨胀；结果写入 HDFS Parquet 供训练读取。
 ```
 
 ---
@@ -892,7 +942,7 @@ Apache Flink 1.12+ 支持流批一体 API，理论上可以用一套代码同时
 | **Point-in-Time Correctness** | 知道训练数据不能用未来信息，避免时间泄漏 | 解释 temporal leakage 的具体场景（feature_dt > event_time）和危害（AUC 虚高）| 说明 point-in-time join 的实现方式（Hive 按天分区快照 + 样本时间路由），以及小时级精度的实现 |
 | **特征治理** | 知道 Feature Registry 的概念，说出特征注册和发现的价值 | 说明特征缺失的降级策略（均值 fallback，不返回 null），以及版本管理的兼容期设计 | 说明特征质量监控（KS 分布漂移检测），给出 `training_serving_feature_drift` 等具体监控指标 |
 | **存储选型** | 知道 Redis 做在线存储，能说出 P99 < 1ms 的性能特点 | 说出热冷分层策略（Redis + HBase），以及批量 mget 减少 RTT | 说明 Redis 大 Key 问题的成因和解决方案（按 user 维度存储，避免 item 侧大 Key） |
-| **规模估算** | 能估算特征总量的数量级（10万亿特征值），说出内存/磁盘成本 | 能推算在线 QPS（10万并发 × 200 特征 = 2亿次特征读/s），给出 Redis 节点数 | 能估算离线数据规模（1亿样本 × 500特征 × 4B ≈ 200GB），Spark 集群规模和耗时 |
+| **规模估算** | 能估算特征总量的数量级，说出内存/磁盘成本 | 能推算在线特征读吞吐（10 万请求/s × 200 特征 = 2,000 万特征值/s），给出 Redis 分片与批读规划 | 能估算离线数据规模（10 亿样本 × 500 特征 × 4B ≈ 2 TB 裸数据）及 Spark 集群耗时 |
 
 ### 高频追问及参考回答
 
@@ -910,4 +960,4 @@ Apache Flink 1.12+ 支持流批一体 API，理论上可以用一套代码同时
 
 **Q: 怎么保证特征计算的 exactly-once？**
 
-> Flink 提供端到端 exactly-once：Kafka source offset + Flink state + Redis sink 三者通过 2PC checkpoint 对齐。但 Redis 不支持原生 2PC，实践中用幂等写入替代：每个事件携带唯一 event_id，写 Redis 前先 `SET NX event_id 1 EX 86400`，若 key 已存在说明已处理，跳过。这实现了 at-least-once + 幂等 = effectively exactly-once。
+> 要区分**Flink 内部状态**与**外部 Redis Sink**：Flink Checkpoint 能保证 Kafka Source Offset 与 Flink 内部聚合状态的一致性（exact state），但 Redis 不支持原生跨系统 2PC，且**不能用先 `SET NX` 再 `HINCRBY` 实现严格去重**（两步非原子，写完标记崩溃会丢增量）。工程上更稳妥的做法是：在 Flink 状态中完成按事件去重与窗口聚合，Sink 侧向 Redis **幂等覆盖绝对结果**（`HSET` 写入聚合值并带单调事件时间戳/版本号校验），从而实现 Flink 内部 exactly-once + 外部 Sink 幂等收敛。

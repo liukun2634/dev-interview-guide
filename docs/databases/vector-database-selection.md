@@ -31,8 +31,8 @@ title: 向量数据库选型深度
 
 | 数据库 | 类型 | 强项 | 弱项 | 适用场景 |
 |--------|------|------|------|---------|
-| **Milvus**（Zilliz）| **专用向量 DB**（开源）| **大规模、高吞吐、多索引**；GPU 加速；生态最广 | 部署复杂（分布式架构）| **生产首选（10M+ 向量）** |
-| **Qdrant**（Rust）| 专用向量 DB（开源）| **过滤性能最强**（payload index）；**Rust 性能稳定**；单机部署简单 | 集群版本较新 | **中型生产 + 复杂过滤** |
+| **Milvus**（Zilliz）| **专用向量 DB**（开源）| 大规模、高吞吐、多索引；支持 GPU 加速与分布式扩展；生态广 | 部署复杂（分布式架构）| 大规模向量检索与高吞吐场景（需结合实测评估） |
+| **Qdrant**（Rust）| 专用向量 DB（开源）| 支持 Payload Index 与 Filtered HNSW；Rust 运行时稳定；单机部署简单 | 集群与超大规模运维经验需团队验证 | 中等规模生产与元数据过滤密集场景 |
 | **Pinecone** | 云端 SaaS | **零运维、Serverless 按需付费**、低延迟 | 闭源、贵、数据出境 | **不想运维 + 海外业务** |
 | **pgvector** | PostgreSQL 扩展 | **已有 PG 直接用**、SQL 关联、事务一致性 | 1M 向量后性能下降明显 | **< 1M 向量 + 已有 PG 栈** |
 | **Weaviate** | 专用向量 DB（开源）| 内置模块化（OpenAI/HuggingFace 集成）、GraphQL | 性能不如 Milvus/Qdrant | 快速 PoC |
@@ -72,7 +72,7 @@ title: 向量数据库选型深度
 | 算法 | 原理 | 优点 | 缺点 | 适用 |
 |------|------|------|------|------|
 | **HNSW**（Hierarchical NSW）| **多层图导航**：上层粗、下层细，类似跳表 | **查询速度最快**（ms 级亿级）、recall 高 | 内存占用大（图结构）、构建慢 | **首选**：实时 RAG / 推荐 |
-| **IVF**（Inverted File）| K-Means 聚类 + 倒排，先找最近 nlist 个簇再精排 | 内存友好、构建快 | 速度不如 HNSW、需调 nprobe 平衡精度 | 显存受限 / 离线 |
+| **IVF**（Inverted File）| K-Means 聚成 `nlist` 个簇 + 倒排，查询时探测最近的 `nprobe` 个簇再精排 | 内存友好、构建快 | 速度不如 HNSW、需调 `nlist`/`nprobe` 平衡精度 | 显存受限 / 离线 |
 | **DiskANN**（微软 2019）| **基于磁盘的图索引**（不需要全内存）| **单机能跑十亿向量**、成本极低 | 速度比 HNSW 慢、Milvus 等已集成 | **超大规模 + 成本敏感** |
 
 ### HNSW 关键参数
@@ -130,31 +130,31 @@ IVF-PQ (M=96 段, 每段 8 bit):
 | **3072** | **OpenAI text-embedding-3-large** | 最高精度 |
 | **128-3072 可变** | text-embedding-3 系列（**Matryoshka**）| 可截断维度 |
 
-**关键洞察**：text-embedding-3 系列支持 **Matryoshka 表示**——同一向量可截断到任意维度仍保留语义。`3072 → 256` 截断后 recall 仅降 2-3%，**成本节省 12×**。
+**关键洞察**：text-embedding-3 等支持 **Matryoshka 表示**的模型，允许按业务精度需求截断向量维度以节省存储与内存；具体召回损失和成本降幅取决于语料分布与目标维度，需在自有检索评测集上实测后再定。
 
-### 2. 混合检索（Hybrid Search）— 2026 标配
+### 2. 混合检索（Hybrid Search）— 按查询分布实测决策
 
-**纯向量检索的弊端**：找不到精确关键词（如型号、SKU、人名）。
+**纯向量检索的短板**：对精确关键词、型号、SKU、错误码、人名或专有缩写的字面匹配较弱。
 
-**Hybrid Search**：向量检索（语义）+ BM25（关键词）+ 重排（RRF / Reranker）。
+**Hybrid Search**：结合稠密向量检索（语义）与 BM25/稀疏检索（词面），再通过 RRF 或重排器融合。
 
 ```python
-# Qdrant 原生支持 Hybrid Search（2024.12）
-from qdrant_client import QdrantClient
+# Qdrant 混合检索示例（使用 prefetch + RRF 融合）
+from qdrant_client import QdrantClient, models
 from qdrant_client.models import Fusion, FusionQuery
 
 results = client.query_points(
     collection_name="docs",
     prefetch=[
         models.Prefetch(query=dense_vector, using="dense", limit=20),
-        models.Prefetch(query=sparse_vector, using="sparse", limit=20),  # BM25
+        models.Prefetch(query=sparse_vector, using="sparse", limit=20),  # BM25 / Sparse
     ],
     query=FusionQuery(fusion=Fusion.RRF),  # Reciprocal Rank Fusion
     limit=10
 )
 ```
 
-**Hybrid 通常比纯向量 recall 高 10-20%**——RAG 系统**必须**做。
+是否引入混合检索，应与 [RAG 检索增强生成](../ai-technology/rag) 的检索评测框架保持一致：在包含**字面精确查询 + 语义改写查询**的业务评测集上，对比纯向量、纯 BM25 与混合检索的 Recall@K、P95 延迟与索引维护成本。实体编号/术语密集的场景通常收益显著，而纯语义问答或超小规模数据集未必值得承担双索引复杂度，不能直接套用“必然提升 10%～20%”的统一数字。
 
 ### 3. 元数据过滤（Filtered Search）
 
@@ -171,19 +171,18 @@ results = client.search(
 )
 ```
 
-::: warning ⚠️ 过滤性能陷阱
+::: warning ⚠️ 过滤性能与召回权衡（取决于过滤选择率）
 
-> **Pre-filter vs Post-filter**：
-> - **Pre-filter**（先过滤再 ANN）：精确，但破坏 HNSW 图导航 → **查询慢 10×**
-> - **Post-filter**（先 ANN 再过滤）：快，但可能返回不足 K 个
+> - **Post-filter**（先 ANN 再过滤）：过滤条件宽松（高选择率）时开销低；但当符合条件的文档很少（低选择率，例如按 `tenant_id` / `user_id` 细粒度隔离）时，容易返回不足 K 条甚至为空。
+> - **Pre-filter / 过滤感知索引**（先筛候选集，或在遍历 HNSW/IVF 图时结合元数据索引/位图约束）：能保证过滤准确；但不同选择率下的延迟差异很大——极低选择率时直接退化为候选集精确扫描往往更快，中等选择率时则依赖引擎的过滤感知图遍历（如 Filtered HNSW、位图索引或自适应执行计划）来兼顾连通性与速度。
 >
-> **Qdrant 独家**：支持 **Payload Index + Filtered HNSW**——专门优化过滤性能，是 2026 选 Qdrant 的关键理由。
+> **选型原则**：不要凭“pre-filter 必慢 10 倍”或“某产品过滤绝对最强”做决定。Qdrant（Payload Index + Filtered HNSW）、Milvus（标量索引 + 位图/迭代过滤）、pgvector（迭代扫描 + 元数据索引）及 Vespa/ES 各有实现策略，应按**真实数据规模、过滤选择率分布、召回目标、P95 延迟与运维成本**做同条件基准测试。
 
 :::
 
-### 4. 重排（Reranker）— RAG 必备
+### 4. 重排（Reranker）— 按延迟预算与评测收益引入
 
-向量检索召回 100 → 用 **Cross-Encoder 重排** 选 Top 10。
+粗排召回候选集（如 Top 30～100）后，可用 **Cross-Encoder 重排**精筛 Top K。
 
 ```python
 # 主流 Reranker
@@ -194,17 +193,17 @@ scores = reranker.predict([(query, doc) for doc in candidates])
 top10 = [c for _, c in sorted(zip(scores, candidates), reverse=True)[:10]]
 ```
 
-**主流 Reranker**：
+**常见 Reranker**：
 
 | 模型 | 特色 |
 |------|------|
-| **BGE-Reranker-v2** | 开源最强，中英双语 |
-| **Cohere Rerank 3** | API 调用，质量好 |
+| **BGE-Reranker-v2** | 开源常用，支持中英多语 |
+| **Cohere Rerank** | 托管 API，接入成本低 |
 | **Jina Reranker** | 开源，多语言 |
-| **Voyage Rerank** | API，质量高 |
-| **GPT-4o / Claude 当 Reranker** | 慢但质量最高，少量场景用 |
+| **Voyage Rerank** | 托管 API，重排质量较高 |
+| **通用 LLM 重排** | 延迟与成本高，适合极少量高价值候选或离线评测 |
 
-**Reranker 通常让 Top 10 准确率提升 20-40%**——这是 [RAG](../ai-technology/rag) 章节的关键一步。
+Reranker 常能显著改善 Top K 排序质量，但会增加额外推理延迟和算力成本；实际收益取决于粗排质量与任务复杂度，需与 [RAG](../ai-technology/rag) 评测集联动验证，避免脱离业务假设直接宣称固定提升幅度。
 
 ---
 
@@ -230,49 +229,44 @@ top10 = [c for _, c in sorted(zip(scores, candidates), reverse=True)[:10]]
 
 ---
 
-## 常见陷阱（必背）
+## 常见陷阱
 
 | 陷阱 | 后果 | 解决 |
 |------|------|------|
-| **直接用 SELECT * 取出全部 chunk** | OOM | 永远 LIMIT |
-| **没用过滤** | 用户 A 看到用户 B 的私密数据 | 按 user_id 过滤（Qdrant Payload Index）|
-| **chunk 太大或太小** | 大: 召回精度低 / 小: 上下文不完整 | 256-1024 token + overlap 50-100 |
-| **没做混合检索** | 关键词 query 失败 | Hybrid Search（必须）|
-| **embedding 模型与 reranker 不匹配** | 重排反而变差 | 用同生态（如 BGE-emb + BGE-reranker）|
-| **维度太高烧钱** | 存储 + 计算成本爆炸 | Matryoshka 截断到 512-768 |
-| **没监控 recall** | 慢慢退化没人发现 | 定期跑评估集 + 监控 |
+| **直接取出全部 chunk 或不设限** | 内存溢出或延迟飙升 | 严格设置 Top-K 与分页/候选上限 |
+| **未在检索前做租户/权限过滤** | 越权泄露其他用户数据（参见 [RAG ACL 实验](../ai-technology/rag)） | 服务端注入强制 `tenant_id` / `acl` 过滤并做权限回归测试 |
+| **chunk 切分脱离文档结构** | 过大引入噪声，过小丢失上下文 | 结合标题/段落结构切分并在评测集对比 chunk size 与 overlap |
+| **不看查询分布盲选单路检索** | 型号/错误码等字面查询漏召回 | 按真实查询分布实测纯向量、BM25 与混合检索的召回与延迟 |
+| **忽略过滤选择率直接上线** | 低选择率下 Post-filter 缺结果，或无标量索引时延迟抖动 | 在真实规模与选择率下压测 Pre-filter / 过滤感知索引方案 |
+| **忽视维度与存储成本** | 内存和账单快速膨胀 | 实测量化（FP16/SQ8/PQ）或 Matryoshka 截断后的召回/成本平衡 |
+| **只看上线初测不持续监控** | 语料漂移导致召回悄然退化 | 定期跑检索回归集并监控 Recall@K、P95 延迟与零结果率 |
 
 ---
 
-## 黄金答题模板（必背）
+## 选型回答思路
 
 > **面试官：你的 RAG 系统选什么向量数据库？为什么？**
 >
-> **答**：按 **数据量 + 运维偏好 + 已有栈** 决策：
-> ① **< 1M 向量 + 已有 PostgreSQL** → **pgvector** 一站式（事务、JOIN、SQL 都有）；
-> ② **1M-100M + 复杂过滤场景** → **Qdrant**（Payload Index + Filtered HNSW 过滤性能最强）；
-> ③ **100M+ 高吞吐** → **Milvus**（GPU + 分布式 + IVF-PQ 极致压缩）；
-> ④ **不想运维 + 海外业务** → **Pinecone**（Serverless 按需付费）；
-> ⑤ **已有 Elasticsearch** → ES + dense_vector（混合检索最自然）。
+> **答**：先对齐 **数据规模、过滤选择率、延迟/召回目标、现有技术栈与运维预算**，再在真实语料上做小规模基准对比，而不是直接套“唯一最强”的标签：
+> ① **中小规模 + 已有 PostgreSQL** → 优先验证 **pgvector**（事务一致、少一套存储运维）；
+> ② **中等规模 + 过滤条件多** → 对比 **Qdrant**（Payload Index + Filtered HNSW）与 **Milvus**（标量索引/位图过滤）在目标选择率下的 Recall@K 与 P95 延迟；
+> ③ **超大规模 / 高吞吐** → 评估 **Milvus**（分布式、多索引、DiskANN/量化压缩）或托管方案；
+> ④ **不想自运维** → 评估 **Pinecone** 等托管服务，同时核对数据合规、延迟与成本曲线；
+> ⑤ **已有 Elasticsearch / OpenSearch** → 先评估原生全文 + 向量混合检索是否已满足 SLA，再决定是否引入独立向量库。
 >
-> **关键技术配套**：
-> - 索引：**HNSW**（速度王）或 **IVF-PQ**（成本王）
-> - 检索：**Hybrid Search**（向量 + BM25 + RRF）—— RAG 必做，recall 提升 10-20%
-> - 重排：**BGE-Reranker-v2** —— Top 10 准确率再提 20-40%
-> - 向量：**OpenAI text-embedding-3 + Matryoshka 截断** —— 维度自由、成本节省 12×
->
-> **避坑**：① 过滤用 pre-filter 慢 10×，选 Qdrant 用 Filtered HNSW；② chunk 256-1024 token + overlap；③ 监控 recall 防退化。
+> **关键配套决策（均需评测验证）**：
+> - **索引与压缩**：结合内存预算对比 HNSW、IVF-PQ、DiskANN 及 FP16/SQ8 量化的召回-延迟-成本三角；
+> - **混合检索与重排**：当业务包含大量精确术语/编号时实测向量 + BM25（RRF）与 Cross-Encoder 重排带来的 Recall/MRR 收益与延迟开销；
+> - **权限与过滤**：明确多租户 ACL 必须在检索前生效，并在不同过滤选择率下压测，避免线上返回不足 K 条或延迟雪崩。
 
 ---
 
-## 看到什么就先想到这类
+## 选型速查线索
 
-- **"小规模 + 已有 PG"** → pgvector
-- **"复杂过滤"** → Qdrant Filtered HNSW
-- **"亿级向量"** → Milvus
-- **"不想运维"** → Pinecone
-- **"已有 ES 想加向量"** → Elasticsearch dense_vector
-- **"成本敏感超大规模"** → DiskANN（Milvus 集成）
-- **"recall 不够"** → Hybrid Search + Reranker
-- **"向量太贵"** → Matryoshka 截断 + IVF-PQ
-- **"关键词查不到"** → 混合检索（不要纯向量）
+- **小规模 + 已有 PG** → 先评 pgvector（关注并发与索引内存）
+- **元数据过滤密集** → 按真实选择率对比 Qdrant / Milvus / pgvector 过滤感知索引
+- **亿级规模 + 自建可控** → 评估 Milvus（分布式 / 量化 / DiskANN）
+- **低运维诉求** → 评估 Pinecone 等托管服务（核对合规与账单模型）
+- **已有 ES 栈** → 先评 Elasticsearch / OpenSearch 混合检索
+- **字面编号/术语漏召回** → 在评测集对比加入 BM25 混合检索与重排的收益
+- **内存成本过高** → 实测 Matryoshka 截断、SQ8/PQ 量化或 DiskANN 的召回代价

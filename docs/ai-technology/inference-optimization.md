@@ -60,7 +60,7 @@ graph LR
 KV Cache 的大小随序列长度线性增长。对采用 GQA/MQA 的模型，应使用 **K/V 头数**而非 Q 头数：
 
 $$
-  ext{KV Cache Size} = 2 \times n_{\text{layers}} \times n_{\text{kv-heads}} \times d_{\text{head}} \times \text{seq\_len} \times \text{batch\_size} \times \text{bytes}
+M_{\text{KV}} = \text{KV Cache Size} = 2 \times n_{\text{layers}} \times n_{\text{kv-heads}} \times d_{\text{head}} \times \text{seq\_len} \times \text{batch\_size} \times \text{bytes}
 $$
 
 例如 Llama 2 70B 使用 8 个 K/V 头（而不是 64 个 Q 头），80 层、head dim=128、FP16，在序列长度 4096、batch=32 时 KV Cache 约为 **40 GiB**；若错误代入 64 个 Q 头会高估 8 倍，得到约 320 GiB。若 batch=4，则约为 5 GiB。这也说明架构配置和批大小比“70B”标签更能决定 KV Cache 占用。

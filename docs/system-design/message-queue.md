@@ -4,6 +4,8 @@ title: 消息队列
 
 # 消息队列 Message Queue
 
+> **阅读分工**：本页聚焦**系统设计视角**——消息模型、投递语义、Kafka 存储与副本原理（ISR / HW / 零拷贝 / Rebalance 演进）、顺序性与分布式事务模式、延迟消息及选型对比（Kafka / RabbitMQ / RocketMQ / Pulsar）。消费端可靠配置、手动提交 Offset、消息积压处理与死信队列排障见 [工程实践 · 消息队列](../engineering-practice/message-queue)。
+
 ## 概念
 
 消息队列（Message Queue）是分布式系统中实现服务解耦、异步处理和削峰填谷的核心中间件。
@@ -236,17 +238,17 @@ acks=all                     # 等待所有 ISR
   ┌────┬────┬────┬────┬────┬────┬────┬────┐
   │ m0 │ m1 │ m2 │ m3 │ m4 │ m5 │ m6 │ m7 │
   └────┴────┴────┴────┴────┴────┴────┴────┘
-                          ▲              ▲
-                          │              │
-                          HW=5           LEO=8
+                                ▲         ▲
+                                │         │
+                               HW=6     LEO=8
               消费者只能看到 < HW         Leader 自己写到 LEO
-              的数据 (m0..m4)           （还未被所有 ISR 复制）
+              的数据 (m0..m5)           （m6..m7 尚未被所有 ISR 复制）
 
   Follower 1 (in ISR):  m0..m6   LEO=7  ← 比 Leader 落后 1 条
   Follower 2 (in ISR):  m0..m5   LEO=6  ← 比 Leader 落后 2 条
 
-  → HW = min(所有 ISR 的 LEO) = min(8, 7, 6) = 6  (写错了，应该是 5)
-  → 等所有 ISR 都同步到 m6, HW 才推到 6
+  → HW = min(所有 ISR 的 LEO) = min(8, 7, 6) = 6（消费者可见 m0..m5）
+  → 等所有 ISR 都同步到 m6（LEO≥7）后，HW 才推进到 7
 ```
 
 | 术语 | 含义 | 影响 |
@@ -388,116 +390,11 @@ partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStick
 
 :::
 
-### Consumer Offset 提交策略（Top 1 易错点）
+### Consumer Offset 提交与死信队列（架构要点）
 
-**Offset 自动 vs 手动提交是 Kafka 面试 Top 1 容易丢分的点**——很多人不知道为什么不能用自动提交。
-
-#### 自动提交的 3 个致命问题
-
-```properties
-enable.auto.commit=true
-auto.commit.interval.ms=5000   # 每 5 秒自动提交
-```
-
-```
-问题 1: 消息丢失
-  poll() 拿到 100 条 → 5 秒后自动提交 offset 100
-  但消费者其实只处理了 50 条就崩了 → 重启后从 100 开始 → 丢 50 条
-
-问题 2: 消息重复
-  poll() 拿到 100 条 → 处理到第 50 条 → 还没到 5 秒 → 崩溃
-  → 重启后从上次 commit 处开始 → 50 条重复
-
-问题 3: Rebalance 期间 offset 不一致
-  自动提交可能在 Rebalance 触发前刚提交，新消费者读到不准的 offset
-```
-
-#### 三种手动提交模式
-
-```java
-props.put("enable.auto.commit", "false");
-KafkaConsumer<String, String> consumer = new KafkaConsumer<>(props);
-
-while (true) {
-    ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(1000));
-    for (ConsumerRecord<String, String> record : records) {
-        process(record);
-    }
-
-    // 方式 1：同步提交（最安全，最慢）
-    consumer.commitSync();
-
-    // 方式 2：异步提交（快但失败不重试）
-    consumer.commitAsync();
-
-    // 方式 3：异步 + 关闭时同步（生产推荐）
-    consumer.commitAsync();
-    // 在 shutdown hook 中:
-    //   try { consumer.commitSync(); } finally { consumer.close(); }
-}
-```
-
-#### 高级：按消息粒度提交
-
-```java
-// 每处理 100 条提交一次（控制提交频率）
-Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
-int count = 0;
-for (ConsumerRecord<String, String> record : records) {
-    process(record);
-    offsets.put(
-        new TopicPartition(record.topic(), record.partition()),
-        new OffsetAndMetadata(record.offset() + 1)
-    );
-    if (++count % 100 == 0) {
-        consumer.commitAsync(offsets, null);
-    }
-}
-```
-
-### 死信队列（DLQ）：消费失败的最后防线
-
-**消费失败必须有兜底**，否则一条毒消息会无限重试卡住整个 Topic。
-
-#### Kafka DLQ 模式
-
-```
-正常 Topic: orders
-重试 Topic: orders-retry (delay 30s)
-死信 Topic: orders-dlq
-
-消费失败:
-  Retry 3 次 → 进 orders-retry（带 retry-count header）
-  从 orders-retry 消费 → 失败 5 次 → 进 orders-dlq → 人工告警
-```
-
-```java
-@KafkaListener(topics = "orders")
-public void consume(ConsumerRecord<String, String> record) {
-    int retryCount = Integer.parseInt(
-        Optional.ofNullable(record.headers().lastHeader("retry-count"))
-            .map(h -> new String(h.value())).orElse("0")
-    );
-    try {
-        process(record.value());
-    } catch (RetryableException e) {
-        if (retryCount < 3) {
-            sendToRetryTopic(record, retryCount + 1);
-        } else {
-            sendToDeadLetterQueue(record, e);
-            alertOps(record, e);
-        }
-    } catch (NonRetryableException e) {
-        sendToDeadLetterQueue(record, e);  // 业务错误直接 DLQ
-    }
-}
-```
-
-::: warning ⚠️ 永远不要"抛异常然后让框架自动重试"
-
-> Spring Kafka 的 `ErrorHandler` 默认行为 = 卡在当前消息无限重试 → **一条毒消息把整个 partition 卡死几小时**。生产必须显式配 DLQ + 限制重试次数。
-
-:::
+- **Offset 提交**：生产可靠消费必须关闭 `enable.auto.commit`，采用**业务处理完成后手动提交 Offset**（整批处理完再 `commitSync()`，或按分区显式提交已处理连续记录的 `offset + 1`）。
+- **重试与死信队列（DLQ）**：消费失败应区分可重试异常（指数退避、有限次重试后转 DLQ）与不可重试业务异常（直接进 DLQ 并告警），避免单条毒消息无限重试阻塞整个分区。
+- 完整的客户端提交代码、按分区提交避坑、积压应急方案与死信排障细节见 [工程实践 · 消息队列](../engineering-practice/message-queue)。
 
 ### 消息顺序性
 
@@ -513,98 +410,37 @@ producer.send(new ProducerRecord<>("order-topic", orderId, message));
 
 > 实际工程中，大多数场景只需要**业务维度的有序**（如同一用户的操作有序），通过 Partition Key 即可实现，不需要全局有序。
 
-### 死信队列与重试机制
-
-当消息消费失败且达到最大重试次数后，将消息转移到**死信队列**，避免阻塞正常消息的消费。
-
-```
-正常 Topic ──► Consumer ──处理失败──► 重试队列（最多 3 次）
-                                         │
-                                    重试仍失败
-                                         ▼
-                                    死信队列 (DLQ)
-                                         │
-                                    人工排查 / 告警
-```
-
-```java
-@KafkaListener(topics = "order-topic")
-public void consume(ConsumerRecord<String, String> record) {
-    int maxRetries = 3;
-    int retryCount = getRetryCount(record); // 从 Header 获取重试次数
-
-    try {
-        processOrder(record.value());
-    } catch (Exception e) {
-        if (retryCount < maxRetries) {
-            // 发送到重试 Topic，携带重试次数
-            sendToRetryTopic(record, retryCount + 1);
-        } else {
-            // 超过最大重试次数，发送到死信队列
-            sendToDeadLetterQueue(record);
-            log.error("消息处理失败，已发送至 DLQ: {}", record.value());
-        }
-    }
-}
-```
-
-**重试策略建议：**
-- 使用**指数退避**（Exponential Backoff）：第 1 次重试等 1s，第 2 次等 4s，第 3 次等 16s
-- 设置合理的最大重试次数（通常 3~5 次）
-- 死信队列需要配套监控告警和人工处理机制
-
 ### 消息幂等性
 
 由于 At-least-once 语义下消息可能重复投递，消费者必须保证**幂等处理**（处理多次和处理一次的结果相同）。
 
-**方案一：数据库唯一约束**
+**方案一：数据库唯一约束（关键业务首选，与业务操作同事务）**
+
+在**同一本地数据库事务**内先以 `event_id`（或 `order_id`）唯一约束占位，再执行业务写入，两者原子提交或同时回滚：
 
 ```java
-// 利用数据库唯一索引防止重复插入
-try {
-    orderMapper.insert(order); // orderId 设置唯一索引
-} catch (DuplicateKeyException e) {
-    log.info("订单已存在，忽略重复消息: {}", order.getOrderId());
-}
-```
-
-**方案二：Redis 去重**
-
-```java
-public boolean processMessage(String messageId, String payload) {
-    // SETNX: 如果 key 不存在则设置，返回 true；已存在则返回 false
-    Boolean isNew = redis.opsForValue()
-        .setIfAbsent("msg:dedup:" + messageId, "1", 24, TimeUnit.HOURS);
-
-    if (Boolean.FALSE.equals(isNew)) {
-        log.info("重复消息，跳过处理: {}", messageId);
-        return false;
+@Transactional(rollbackFor = Exception.class)
+public void consumeOrderEvent(OrderEvent event) {
+    // 1. 唯一索引防重（如 INSERT IGNORE / ON CONFLICT DO NOTHING）
+    int inserted = consumedEventMapper.insertIgnore(event.getEventId());
+    if (inserted == 0) {
+        log.info("重复消息，幂等跳过: {}", event.getEventId());
+        return;
     }
-
-    // 首次处理
-    doProcess(payload);
-    return true;
+    // 2. 同一事务执行业务写入（失败则连同去重记录一起回滚，允许后续重试）
+    orderMapper.insert(event.toOrder());
 }
 ```
 
-**方案三：幂等性 Key（Idempotency Key）**
+**方案二：业务状态机（CAS 条件更新）**
 
-Producer 为每条消息生成全局唯一的幂等 Key，Consumer 处理前检查是否已处理过。
+利用单向状态流转天然防重：`UPDATE orders SET status = 'PAID' WHERE order_id = ? AND status = 'UNPAID'`，重复消费时条件不满足，影响行数为 0，无副作用。
 
-```java
-// Producer 端
-String idempotencyKey = UUID.randomUUID().toString();
-ProducerRecord<String, String> record = new ProducerRecord<>("topic", key, value);
-record.headers().add("idempotency-key", idempotencyKey.getBytes());
+**方案三：Redis `SET NX` 去重的边界与常见反模式**
 
-// Consumer 端
-String idempotencyKey = new String(record.headers().lastHeader("idempotency-key").value());
-if (idempotencyStore.exists(idempotencyKey)) {
-    return; // 已处理，跳过
-}
-idempotencyStore.save(idempotencyKey);
-processMessage(record.value());
-```
+> **致命反模式警告**：先执行 `redis.setIfAbsent("msg:dedup:" + id, "1", 24h)` 再执行业务写库是**非原子**的！如果 Redis 标记写入成功，但紧接着 `doProcess(payload)` 抛异常或进程崩溃，MQ 重投该消息时会因为去重键已存在而被**误跳过**，导致业务数据永久丢失；反之若先执行业务再写 Redis，则存在重复执行窗口。
+>
+> **正确边界**：订单、支付、扣库存等**核心资金/状态写入绝不能仅靠 Redis `SET NX` 去重**，必须落入数据库事务唯一约束或状态机；Redis 去重仅适用于**可容忍偶发丢失的弱幂等场景**（如非关键通知防抖），且在业务失败时需要回删标记或结合状态机租约。
 
 ### RocketMQ 事务消息
 
@@ -903,12 +739,11 @@ Kafka 默认使用 key 的 hash 值对 Partition 数取模来选择分区，同�
 
 | 方案 | 原理 | 适用场景 |
 |------|------|---------|
-| 数据库唯一约束 | 利用唯一索引防止重复插入 | 订单创建、用户注册 |
-| Redis 去重 | SETNX 记录已处理的 messageId | 通用场景，高性能 |
-| 幂等 Key | Producer 生成唯一 Key，Consumer 处理前检查 | 跨系统消息去重 |
-| 状态机 | 业务状态只能单向流转（如待支付→已支付），重复消费不影响 | 订单状态变更 |
+| 数据库唯一约束（同事务） | 消费去重表唯一索引与业务 SQL 同一事务原子提交 | **订单、支付、库存等关键业务首选** |
+| 状态机（CAS 条件更新） | 业务状态单向流转（如 `WHERE status='UNPAID'`），重复消费无副作用 | 订单/支付状态流转 |
+| Redis `SET NX`（仅弱幂等） | 非原子，写标记后业务失败会导致重投误跳过 | 仅限允许偶发漏处理的非核心通知防抖 |
 
-**最佳实践：** 采用 At-least-once 投递语义 + 业务侧幂等处理，是兼顾可靠性和性能的主流方案。
+**最佳实践：** 采用 At-least-once 投递语义 + 数据库事务内唯一约束/状态机幂等，是兼顾可靠性和性能的主流方案。更多消费端排障见 [工程实践 · 消息队列](../engineering-practice/message-queue)。
 
 ### Q4: Kafka 为什么吞吐量高？
 

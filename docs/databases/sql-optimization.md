@@ -214,18 +214,19 @@ SELECT id, name FROM users WHERE status = 'active';
 | 算法 | 原理 | 适用场景 |
 |------|------|---------|
 | **Nested Loop Join (NLJ)** | 驱动表每行去被驱动表通过索引查找 | 被驱动表有索引，小结果集 |
-| **Block Nested Loop (BNL)** | 驱动表分批放入 join_buffer，批量与被驱动表匹配 | 被驱动表无索引时的降级方案 |
-| **Hash Join (8.0+)** | 对小表建哈希表，大表逐行探测 | 大表等值 JOIN，无索引场景 |
+| **Block Nested Loop (BNL)** | 驱动表分批放入 join_buffer，批量与被驱动表匹配 | MySQL 8.0.18 之前被驱动表无索引时的降级方案 |
+| **Hash Join (8.0.18+)** | 对较小输入端建哈希表，另一端探测匹配；MySQL 8.0.20+ 已用 Hash Join 替代等值连接的 BNL | 大表等值 JOIN、关联列无索引或索引过滤度低的场景 |
 
 ```sql
--- 查看 join_buffer_size（BNL 使用）
+-- 查看 join_buffer_size（Hash Join 内存预算也受该参数影响）
 SHOW VARIABLES LIKE 'join_buffer_size';
 
--- 优化原则：确保 JOIN 的关联字段有索引，小表驱动大表
--- 查看是否使用了 BNL（需要警惕）
-EXPLAIN SELECT * FROM a JOIN b ON a.id = b.a_id;
--- Extra: Using join buffer (Block Nested Loop) → 给 b.a_id 加索引
+-- 优化原则：优先用过滤后结果集小的表驱动大表；高选择性等值关联一般建议加索引
+-- MySQL 8.0.18+ 无索引等值 JOIN 会优先走 Hash Join（EXPLAIN FORMAT=TREE 可见）
+EXPLAIN FORMAT=TREE SELECT * FROM a JOIN b ON a.id = b.a_id;
 ```
+
+> **注意优化器成本判断**：并不是出现 `ALL`（全表扫描）或 `Using filesort` 就一定不合理。对于**行数很少的小表**、或者过滤后命中比例很高的查询，全表顺序扫描或小结果集在 `sort_buffer` 中的内存排序，成本往往反而低于走二级索引加大量随机回表。判断是否需要优化，应结合 `EXPLAIN ANALYZE` 实际耗时、扫描行数与是否落盘排序综合评估。
 
 ---
 
@@ -302,9 +303,9 @@ SELECT COUNT(remark) FROM orders;  -- remark 为 NULL 的行不计入
 
 ---
 
-## 索引下推 ICP / 覆盖索引 / MRR — 三大优化器加速器（必背）
+## 索引下推 ICP / 覆盖索引 / MRR — 三大优化器加速器
 
-**面试 Top 追问**："EXPLAIN 里 Extra 出现 Using index condition / Using index / Using MRR 是什么意思？"——这三个**互联网二面必问**，答清楚直接证明你看过执行计划。
+**高频追问**："EXPLAIN 里 Extra 出现 Using index condition / Using index / Using MRR 是什么意思？"——理解它们能直接把执行计划和存储引擎 I/O 行为对应起来。
 
 ### 1. Using index — 覆盖索引（Covering Index）
 
@@ -322,7 +323,7 @@ SELECT user_id, status, amount FROM orders WHERE user_id = 100 AND status = 'pai
 
 ::: tip 💡 实战价值
 
-> 覆盖索引能把查询性能提升 **5-10×**，因为省去了"二级索引→主键→聚簇索引"的回表过程。优化 `SELECT *` 慢查询的首选方案：**列出实际需要的字段 + 给字段建联合索引**。
+> 覆盖索引省去了“二级索引 → 主键 → 聚簇索引”的二次回表，在二级索引命中行较多或表宽较大时能显著减少随机页读。优化 `SELECT *` 慢查询的常见手段是：**只列出实际需要的字段 + 设计能覆盖高频查询的联合索引**。
 
 :::
 
@@ -345,7 +346,7 @@ SELECT user_id, status, amount FROM orders WHERE user_id = 100 AND status = 'pai
 ```
 存储引擎 → 按 name LIKE '张%' 过滤 → 在引擎层用 age=25 再过滤 → 只回表满足条件的 50 个
 ```
-**回表减少到 50 次**，I/O 减少 **20×**。
+在这个数据分布下，回表次数从 1000 次降为 50 次（实际收益取决于前导列与非前导列的过滤比例）。
 
 | 触发条件 | 必须满足 |
 |---------|---------|
@@ -370,20 +371,20 @@ EXPLAIN SELECT * FROM users WHERE age BETWEEN 20 AND 30;
 
 ::: warning ⚠️ MRR 实战注意
 
-> MRR 在 SSD 上**收益不大**（SSD 随机 I/O 几乎等于顺序），主要给 HDD 用；MySQL 8.0 默认情况下不一定主动用，需要显式调优。
+> MRR 在 SSD 上**收益不大**（SSD 随机 I/O 远强于机械盘），主要给 HDD 或大范围冷数据回表使用；MySQL 8.0 默认基于代价模型决策，不一定主动启用。
 
 :::
 
 ### 4. 三个加速器对比速查
 
-| Extra 字段 | 中文名 | 触发条件 | 性能收益 |
+| Extra 字段 | 中文名 | 触发条件 | 机制与优化判断 |
 |-----------|-------|---------|---------|
-| **Using index** | 覆盖索引 | 查询字段全在索引中 | **5-10×**（省回表）|
-| **Using index condition** | 索引下推 ICP | 联合索引非前导列在 WHERE | **2-20×**（减少回表次数）|
-| **Using MRR** | Multi-Range Read | 二级索引范围扫描 | HDD 上 2-5×，SSD 弱 |
-| **Using where** | Server 层过滤 | WHERE 条件无法下推 | 无优化，警告信号 |
-| **Using filesort** | 文件排序 | ORDER BY 没走索引 | **慢，必须优化** |
-| **Using temporary** | 用临时表 | GROUP BY / DISTINCT 无索引 | **很慢，必须优化** |
+| **Using index** | 覆盖索引 | 查询字段全在索引中 | 省去回表，读放大最低 |
+| **Using index condition** | 索引下推 ICP | 联合索引非前导列在 WHERE | 引擎层提前过滤，减少无效回表 |
+| **Using MRR** | Multi-Range Read | 二级索引范围扫描 | 回表前按主键排序，HDD 上减少随机寻道，SSD 收益有限 |
+| **Using where** | Server 层过滤 | 存在无法仅靠索引完全判定的条件 | 常见且未必异常，结合 `rows`/`filtered` 评估 |
+| **Using filesort** | 文件排序 | ORDER BY 未复用索引顺序 | 小结果集内存排序可接受；大数据量或落盘排序需优化 |
+| **Using temporary** | 用临时表 | GROUP BY / DISTINCT 需建中间表 | 小临时表在内存中开销可控；落盘临时表需重点优化 |
 
 ---
 
@@ -391,20 +392,37 @@ EXPLAIN SELECT * FROM users WHERE age BETWEEN 20 AND 30;
 
 ### 场景 1：深分页（LIMIT 10000000, 10）— 经典杀手
 
+先区分两种深分页慢的根因：
+- 按**聚簇主键**排序（`SELECT * FROM orders ORDER BY id LIMIT 10000000, 10`）时，本身就在聚簇索引上扫描，**并不存在“回表 1000 万次”**，慢是因为需要读取并丢弃 1000 万行完整记录（行越宽，扫描的数据页越多）。
+- 按**二级索引**排序并查全列（例如有索引 `idx_status_time (status, created_at)`，执行 `SELECT * FROM orders WHERE status = 1 ORDER BY created_at DESC LIMIT 10000000, 10`）时，才会出现大量**二级索引回表**后又被丢弃的问题。
+
 ```sql
--- ❌ 慢：扫描 1000 万 + 10 行
-SELECT * FROM orders ORDER BY id LIMIT 10000000, 10;
+-- ❌ 慢：走二级索引 (status, created_at) 扫描并大量回表后丢弃前 1000 万行
+SELECT * FROM orders
+WHERE status = 1
+ORDER BY created_at DESC, id DESC
+LIMIT 10000000, 10;
 
--- ✅ 方案 1：游标分页（用上次结果的 id 作为起点）
-SELECT * FROM orders WHERE id > 10000000 ORDER BY id LIMIT 10;
+-- ✅ 方案 1：游标分页（用上一页最后一条记录的 (created_at, id) 作为复合游标，避免相同时间戳漏行）
+SELECT * FROM orders
+WHERE status = 1
+  AND (created_at < '2026-06-06 12:00:00'
+       OR (created_at = '2026-06-06 12:00:00' AND id < 98765432))
+ORDER BY created_at DESC, id DESC
+LIMIT 10;
 
--- ✅ 方案 2：子查询先定位主键
-SELECT * FROM orders WHERE id IN (
-    SELECT id FROM orders ORDER BY id LIMIT 10000000, 10
-);
+-- ✅ 方案 2：延迟关联（派生表 JOIN；注意 MySQL 不支持 IN (SELECT ... LIMIT ...) 语法！）
+SELECT o.* FROM orders o
+INNER JOIN (
+    SELECT id FROM orders
+    WHERE status = 1
+    ORDER BY created_at DESC, id DESC
+    LIMIT 10000000, 10
+) t ON o.id = t.id
+ORDER BY o.created_at DESC, o.id DESC;
 ```
 
-**面试金句**：深分页慢的根本原因是**回表 1000 万次**，子查询方案让回表只发生在最后 10 行。
+> **两个易错点**：① MySQL 明确不支持 `WHERE id IN (SELECT id FROM ... LIMIT ...)`（报错 `ERROR 1235`），延迟关联必须写成**派生表 `INNER JOIN`**；② 派生表 JOIN 后的外层查询**必须显式补上 `ORDER BY`**，否则无法保证返回顺序。
 
 ### 场景 2：索引失效 7 大坑
 
@@ -418,19 +436,18 @@ SELECT * FROM orders WHERE id IN (
 | **NOT IN / != / <>** | `WHERE status != 'paid'` | 先检查 NULL、状态全集与选择性；不能用不完整的 IN 列表替换，也不一定失效 |
 | **`IS NOT NULL`** | 不一定走索引（看选择性）| 业务允许的话改为非 NULL 列 + 默认值 |
 
-### 场景 3：JOIN 慢 — 小表驱动大表 + Hash Join (8.0)
+### 场景 3：JOIN 慢 — 小表驱动大表 + Hash Join (8.0.18+)
 
 ```sql
--- MySQL 8.0+ 自动 Hash Join（不支持等值 JOIN 之外）
+-- MySQL 8.0.18+ 自动支持 Hash Join（8.0.20+ 在等值连接上取代了 BNL）
 EXPLAIN FORMAT=TREE
 SELECT * FROM small_table s JOIN large_table l ON s.id = l.sid;
 -- 输出: -> Hash join (l.sid = s.id)  cost=1234
 ```
 
 **优化原则**：
-- 小表（结果集小）做驱动表（外层循环），大表做被驱动表（内层）
-- 被驱动表的 JOIN 列**必须有索引**，否则退化为 BNL（Block Nested Loop），代价巨大
-- 8.0 引入 Hash Join，不再依赖索引也能跑，但**内存消耗高**
+- 小表（过滤后结果集小）做驱动表，大表做被驱动表
+- 高并发 OLTP 场景中，被驱动表的 JOIN 列通常应建索引以走 NLJ；无索引时，MySQL 8.0.18+ 会优先走 **Hash Join**（而非旧版 BNL），虽比 BNL 高效但会消耗 `join_buffer_size` 内存，超限时可能落盘
 
 ### 场景 4：ORDER BY 走 filesort — 索引排序
 
@@ -443,7 +460,7 @@ SELECT * FROM orders WHERE user_id = 100 ORDER BY create_time DESC LIMIT 10;
 SELECT * FROM orders WHERE user_id = 100 ORDER BY amount DESC LIMIT 10;
 ```
 
-**ORDER BY 走索引 3 个条件**：① 排序列在索引中；② WHERE 列 + ORDER BY 列符合最左前缀；③ 排序方向一致（或全 ASC 或全 DESC，8.0 支持混合）。
+**ORDER BY 走索引 3 个条件**：① 排序列在索引中；② WHERE 列 + ORDER BY 列符合最左前缀；③ 排序方向与索引定义一致（MySQL 8.0 支持降序索引后，可为混合排序建对应方向的联合索引）。
 
 ### 场景 5：count(*) 优化
 
@@ -467,11 +484,13 @@ SELECT COUNT(col) FROM t; -- 最慢，需判断 col 非空（且语义不同）
 
 :::
 
-### 黄金答题模板
+### 慢 SQL 排查思路与条件变化追问
 
-> **面试官：你怎么优化一条慢 SQL？**
->
-> **答**：分 5 步走：① **看慢查询日志**找到目标 SQL；② **EXPLAIN** 看 type（是否 ALL）、key（是否命中）、rows（扫描量）、Extra（filesort/temporary/Using index）；③ **三大优化器加速器**——能用覆盖索引就用，看 ICP 是否触发，范围查询试 MRR；④ **针对场景**：深分页用游标 / 索引失效 7 坑排查 / JOIN 小表驱动大表 + 被驱动表加索引 / ORDER BY 走索引避 filesort；⑤ **架构层兜底**：分表、读写分离、缓存、ES 取代复杂查询。
+慢 SQL 排查按“**定位 → 执行计划分析 → 针对性改写/加索引 → 架构兜底**”推进：先通过慢查询日志或 `performance_schema` 定位高耗时/高扫描量 SQL，再用 `EXPLAIN` / `EXPLAIN ANALYZE` 核对 `type`、`key`、`key_len`、`rows` 与 `Extra`，最后判断是否通过覆盖索引、ICP、改写深分页/排序/JOIN 解决。
+
+**条件变化追问：**
+- **如果一张表只有 500 行，`EXPLAIN` 显示 `type=ALL` 或 `Using filesort`，还需要强行加索引消除吗？** 通常不需要。小表全表扫和内存排序的代价可能低于走二级索引再回表，强制加索引反而增加写入维护开销。
+- **如果执行计划原本走索引，某天突然变慢走全表扫描了怎么办？** 先检查数据分布倾斜与统计信息是否过期（`ANALYZE TABLE`），再排查是否发生了参数类型变化引发隐式转换、或筛选比例升高导致优化器主动放弃二级索引。
 
 ---
 
@@ -553,40 +572,42 @@ SELECT COUNT(col) FROM t; -- 最慢，需判断 col 非空（且语义不同）
 
 | type值 | 含义 | 触发示例 |
 |--------|------|---------|
-| const | 主键/唯一索引等值查询，最多1行 | `WHERE id = 1` |
+| const | 主键/唯一索引等值查询，最多 1 行 | `WHERE id = 1` |
 | eq_ref | 联表时主键/唯一索引匹配 | `JOIN ON 主键` |
 | ref | 非唯一索引等值查询 | `WHERE status = 1`（有索引） |
 | range | 索引范围扫描 | `WHERE id BETWEEN 1 AND 100` |
-| index | 全索引扫描（比ALL少IO） | 覆盖索引但需全扫 |
-| ALL | 全表扫描 | 无可用索引，必须优化 |
+| index | 全索引扫描（比 ALL 少 I/O） | 覆盖索引但需全扫 |
+| ALL | 全表扫描 | 无可用索引（小表或高命中比场景除外） |
 
 **Extra 关键值解读：**
 - `Using index`：覆盖索引，无需回表，最优
-- `Using filesort`：无法用索引排序，需额外排序步骤，考虑加索引
-- `Using temporary`：用临时表（常见于GROUP BY、DISTINCT），性能较差
-- `Using join buffer`：JOIN时被驱动表无索引，用缓冲区，考虑加索引
+- `Using filesort`：无法用索引排序，需额外排序步骤（小结果集内存排序可接受，大结果集考虑加索引）
+- `Using temporary`：用临时表（常见于 GROUP BY、DISTINCT），大数据量或落盘时需优化
+- `Using join buffer`：JOIN 时被驱动表无索引，用缓冲区（MySQL 8.0.18+ 等值连接优先用 Hash Join）
 
 ---
 
 ### 大表分页深翻页优化
 
 ```sql
--- ❌ 原始写法：MySQL扫描100020行后丢弃前100000行
+-- ❌ 原始写法：MySQL 扫描并回表 100020 行后丢弃前 100000 行
 SELECT id, title, created_at FROM articles
-ORDER BY created_at DESC LIMIT 100000, 20;
+ORDER BY created_at DESC, id DESC LIMIT 100000, 20;
 
--- ✅ 方案1：游标法（前端传上次最后一条记录的时间）
+-- ✅ 方案1：游标法（补齐唯一键 id 作为 tie-breaker，避免相同 created_at 漏行或重复）
+-- 需配合联合索引 INDEX(created_at, id)
 SELECT id, title, created_at FROM articles
-WHERE created_at < '2024-01-01 12:00:00'
-ORDER BY created_at DESC LIMIT 20;
+WHERE (created_at, id) < ('2024-01-01 12:00:00', 12345)
+ORDER BY created_at DESC, id DESC LIMIT 20;
 
--- ✅ 方案2：覆盖索引子查询（先用索引定位ID，再回表取数据）
+-- ✅ 方案2：覆盖索引派生表 JOIN（先用索引定位 ID，再回表；外层显式 ORDER BY 保证最终顺序）
 SELECT a.* FROM articles a
 INNER JOIN (
     SELECT id FROM articles
-    ORDER BY created_at DESC LIMIT 100000, 20
-) t ON a.id = t.id;
--- 子查询只走覆盖索引(created_at, id)，大幅减少回表IO
+    ORDER BY created_at DESC, id DESC LIMIT 100000, 20
+) t ON a.id = t.id
+ORDER BY a.created_at DESC, a.id DESC;
+-- 子查询只走覆盖索引 (created_at, id)，大幅减少回表 IO
 ```
 
 ---

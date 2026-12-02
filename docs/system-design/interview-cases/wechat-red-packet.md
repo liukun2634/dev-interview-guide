@@ -132,68 +132,93 @@ def grab_red_packet(red_packet_id, user_uid):
 
 这个方案在高并发下，`db_lock` 会让所有请求串行化，单个热点红包最多每秒几千次，远不够。
 
-**微信实际方案：发红包时预先拆分金额**
+**推荐方案：先扣款持久化，再开放预拆分池（发红包）**
+
+> **致命顺序反模式**：如果先写入 Redis 可抢队列，再去扣减发包者余额，一旦发包者余额不足或扣款事务回滚，群里已经有人开始抢并入账，就会造成**平台垫资资损**。正确顺序必须是**先在数据库持久化扣款与红包记录，再加载到 Redis 开放领取**。
 
 ```python
-# 发红包时，直接计算好所有子包的金额，存入 Redis List
-def send_red_packet(sender_uid, total_amount, count):
-    red_packet_id = generate_id()
-    
-    # 1. 预拆分金额（二倍均值法）
+# 发红包时，先按 req_id 幂等完成权威扣款与持久化，再将预拆分子包幂等加载到 Redis
+def send_red_packet(sender_uid, total_amount, count, req_id):
+    # 1. 预拆分金额（二倍均值法，总和严格等于 total_amount）
     amounts = split_amount(total_amount, count)  # 返回 [150, 320, 87, ...] 单位：分
-    
-    # 2. 写入 Redis List（每个金额为一个元素）
-    redis_key = f"rp:amounts:{red_packet_id}"
-    redis.rpush(redis_key, *amounts)            # 批量 PUSH
-    redis.expire(redis_key, 86400)              # 24小时过期（过期后退款）
-    
-    # 3. 写入 Redis 计数器（用于快速判断是否抢完）
-    redis.set(f"rp:count:{red_packet_id}", count, ex=86400)
-    
-    # 4. 异步写入 MySQL（持久化）
-    db.insert(RedPacket(id=red_packet_id, sender=sender_uid, 
-                        total=total_amount, count=count, status=ACTIVE))
-    
-    # 5. 从发送者账户扣款（同步，需要保证资金安全）
-    debit_account(sender_uid, total_amount)
-    
+
+    # 2. 按 req_id 唯一约束幂等扣款并持久化红包记录，重试直接返回已生成的同一 red_packet_id
+    #    条件更新：UPDATE accounts SET balance = balance - total_amount
+    #             WHERE uid = sender_uid AND balance >= total_amount
+    red_packet_id, persisted_amounts = debit_and_persist_red_packet_idempotent(
+        req_id=req_id,
+        sender_uid=sender_uid,
+        total_amount=total_amount,
+        count=count,
+        amounts=amounts,  # 仅首次落库写入子包明细，重试直接复用已有 red_packet_id 与子包
+    )
+
+    # 3. 扣款落盘成功后，用初始化标记 key（SET ... NX）保护 Redis 加载，防止重试重复 RPUSH 导致子包翻倍
+    try:
+        init_key = f"rp:loaded:{{{red_packet_id}}}"
+        if redis.set(init_key, "1", nx=True, ex=86400 + 3600):
+            pipe = redis.pipeline()
+            pipe.rpush(f"rp:amounts:{{{red_packet_id}}}", *persisted_amounts)
+            pipe.expire(f"rp:amounts:{{{red_packet_id}}}", 86400 + 3600)
+            pipe.set(f"rp:count:{{{red_packet_id}}}", count, ex=86400 + 3600)
+            pipe.execute()
+    except RedisException:
+        # 资金已安全落库，触发异步补偿或抢包时按 red_packet_id 幂等回填，绝不出现未扣款可抢
+        enqueue_redis_warmup_retry(red_packet_id)
+
     return red_packet_id
 ```
 
-**抢红包时，一个 RPOP 搞定：**
+**抢红包：Lua 原子领券 + 权威领取账本 / 可靠入账（消除丢账窗口）**
+
+> **丢账窗口分析**：如果应用执行完 Redis `RPOP`（哪怕放在 Lua 脚本里）后，在发送 Kafka 之前进程崩溃或网络超时，就会出现**钱已从 Redis 弹出且幂等键已写入，但 Kafka 里没有入账事件**，用户看到抢到钱或再抢提示“已抢过”，余额却永远不到账（**丢账**）。Redis Lua 只能保证 Redis 内部命令原子，**无法跨 Redis 和 Kafka/MySQL 保证原子性**。
+>
+> **工程解法**：
+> 1. **在同一个 Redis Lua 脚本中**不仅弹出金额、写幂等结果（`rp:grabbed:{id}:{uid} = amount`），还把领取凭证同步写入同 slot 的**待入账列表/Redis Stream**（如 `rp:pending:{id}`）或先持久化领取记录；
+> 2. 抢包服务将领取凭证推送到 Kafka（失败可重试）；同时由后台**入账补单扫描器**定期核对 `rp:pending:{id}`（或权威领取记录表/Outbox）与 MySQL `grab_records`，发现已领取但未落库的记录立即补发入账事件；
+> 3. 消费端按 `(red_packet_id, user_uid)` 唯一约束幂等入账，最终做到**不超发、不丢账、不重入账**。
 
 ```python
 def grab_red_packet(red_packet_id, user_uid):
-    # 1. 幂等检查（防止同一用户多次抢）
-    idem_key = f"rp:grabbed:{red_packet_id}:{user_uid}"
-    if redis.exists(idem_key):
-        return FAIL_ALREADY_GRABBED
-    
-    # 2. RPOP 取出预拆分的金额（O(1)，无锁，原子操作）
-    redis_key = f"rp:amounts:{red_packet_id}"
-    amount = redis.rpop(redis_key)
-    if amount is None:
-        return FAIL_NO_MORE    # 红包已抢完
-    
-    # 3. 设置幂等标记（防止网络重试导致重复抢）
-    redis.setex(idem_key, 86400, amount)
-    
-    # 4. 异步入账（投递 Kafka，非同步写 DB）
-    kafka.send("grab_topic", {
-        "red_packet_id": red_packet_id,
-        "user_uid": user_uid,
-        "amount": amount,
-        "grab_time": now()
-    })
-    
+    # 1. 执行单个 Lua 脚本（同 slot）：
+    #    检查幂等 -> 校验未过期/未冻结 -> RPOP 子包 -> 记录 rp:grabbed:{id}:{uid} -> 写入待入账队列 rp:pending:{id}
+    code, amount = redis.evalsha(
+        GRAB_LUA_SHA,
+        keys=[
+            f"rp:grabbed:{{{red_packet_id}}}:{user_uid}",
+            f"rp:count:{{{red_packet_id}}}",
+            f"rp:amounts:{{{red_packet_id}}}",
+            f"rp:pending:{{{red_packet_id}}}",
+            f"rp:frozen:{{{red_packet_id}}}",
+        ],
+        args=[user_uid, now()]
+    )
+    if code == -1:
+        return FAIL_ALREADY_GRABBED, amount  # 幂等返回历史抢到的金额
+    if code == -2:
+        return FAIL_NO_MORE, 0
+    if code == -3:
+        return FAIL_EXPIRED, 0
+
+    # 2. 推送 Kafka 异步入账（即使此处崩溃，rp:pending:{id} 中的记录也会被补单任务捞起并推送）
+    try:
+        kafka.send("grab_topic", {
+            "red_packet_id": red_packet_id,
+            "user_uid": user_uid,
+            "amount": amount,
+            "grab_time": now()
+        })
+    except KafkaException:
+        # 记录告警，交由补单任务从 rp:pending:{id} / 领取账本补投递，用户侧无需重复扣减
+        log.warn("kafka send failed, fallback to pending reconciler", red_packet_id, user_uid)
+
     return SUCCESS, amount
 ```
 
-**RPOP 方案的关键优势：**
-- Redis RPOP 是原子操作，天然避免并发超发
-- O(1) 时间复杂度，性能与红包数量无关
-- 无行锁争抢，100万 QPS 单 Redis 实例可以承受
-- 预拆分使抢红包逻辑极度简化，降低出错概率
+**预拆分 + Lua + 可靠补单方案的关键优势：**
+- Redis 单 slot Lua 原子弹出子包，无行锁争抢，承接百万级 QPS 峰值
+- 权威领取凭证留痕 + 补单对账消除 `RPOP` 与 Kafka 之间的进程崩溃丢账窗口
+- 消费端基于 MySQL 唯一索引幂等入账，支持安全重放与核对
 
 ### 决策二：金额拆分算法——二倍均值法
 
@@ -275,41 +300,44 @@ def grab_with_counter(red_packet_id, user_uid):
     return SUCCESS, int(amount)
 ```
 
-**原子化 Lua 脚本（推荐方案）：** 将以上流程合并为单一 Lua 脚本，确保幂等检查、库存扣减、金额弹出三步不可分割：
+**原子化 Lua 脚本（推荐方案）：** 将冻结检查、幂等检查、库存扣减、金额弹出与待入账凭证写入合并为同 slot 的单一 Lua 脚本，与后文时序图和异步入账补偿闭环保持一致：
 
 ```lua
--- 原子化抢红包：幂等检查 + 库存扣减 + 金额弹出
-local idem_key  = KEYS[1]   -- rp:grabbed:{red_packet_id}:{uid}
-local count_key = KEYS[2]   -- rp:count:{red_packet_id}
-local list_key  = KEYS[3]   -- rp:amounts:{red_packet_id}
+-- 原子化抢红包：冻结校验 + 幂等检查 + 金额弹出 + 写幂等结果 + 写待入账凭证
+-- 所有 key 使用 {red_packet_id} hash tag，保证在 Redis Cluster 中路由到同一 slot
+local frozen_key  = KEYS[1]   -- rp:frozen:{red_packet_id}
+local idem_key    = KEYS[2]   -- rp:grabbed:{red_packet_id}:{uid}
+local count_key   = KEYS[3]   -- rp:count:{red_packet_id}
+local list_key    = KEYS[4]   -- rp:amounts:{red_packet_id}
+local pending_key = KEYS[5]   -- rp:pending:{red_packet_id}
+local uid         = ARGV[1]
+local grab_ts     = ARGV[2]
 
--- 幂等检查
-if redis.call('EXISTS', idem_key) == 1 then
-    return {-1, 0}  -- 已抢过
+-- 1. 幂等检查（已抢过直接返回历史金额）
+local existed = redis.call('GET', idem_key)
+if existed then
+    return {-1, tonumber(existed)}
 end
 
--- 原子扣减库存
-local remaining = redis.call('DECR', count_key)
-if remaining < 0 then
-    redis.call('INCR', count_key)  -- 回滚
+-- 2. 过期/退款冻结检查（已进入退款冻结流程则止抢）
+if redis.call('EXISTS', frozen_key) == 1 then
+    return {-3, 0}  -- 红包已过期冻结
+end
+
+-- 3. 弹出子包金额（RPOP 结果是是否抢完的权威信号）
+local amount = redis.call('RPOP', list_key)
+if not amount then
     return {-2, 0}  -- 已抢完
 end
 
--- 弹出金额
-local amount = redis.call('RPOP', list_key)
-if not amount then
-    redis.call('INCR', count_key)  -- 回滚（理论上不应发生）
-    return {-2, 0}
-end
-
--- 标记已抢（设置幂等 key，TTL 24h）
-redis.call('SETEX', idem_key, 86400, amount)
+-- 4. 同步扣减辅助计数、写入幂等凭证与待入账哈希（供发 Kafka 失败时后台扫描补单）
+redis.call('DECR', count_key)
+redis.call('SETEX', idem_key, 86400 + 3600, amount)
+redis.call('HSET', pending_key, uid, amount .. ':' .. grab_ts)
 return {0, tonumber(amount)}
 ```
 
-将 EXISTS + DECR + RPOP + SETEX 放入同一 Lua 脚本，确保原子性。所有 key 使用 `{red_packet_id}` 作为 hash tag，保证在 Redis Cluster 中路由到同一 slot。
-
-> **注意**：`rp:count:{id}` 计数器是快速失败的优化屏障，RPOP 返回 nil 才是「红包抢完」的权威信号。count 因并发 DECR 可能短暂出现负值（已由 Lua 脚本中的 INCR 回滚处理），两者通过 Lua 原子脚本保持最终一致。
+所有 key 使用 `{red_packet_id}` 作为 hash tag，保证在 Redis Cluster 中路由到同一 slot。即使服务在 Lua 返回后、发 Kafka 前宕机，后台补单任务仍可扫描 `rp:pending:{red_packet_id}` 补发入账事件，消费端落库成功后再清除对应字段。
 
 ### 决策四：异步入账与幂等保证
 
@@ -406,44 +434,72 @@ Snowflake ID 结构：
 这样通过 ID 本身就能直接路由到正确的分片，无需额外查路由表。
 ```
 
-### 决策六：24小时过期退款
+### 决策六：24小时过期退款（防消息积压误退竞态）
 
-**退款流程：**
+> **典型资损竞态**：如果 24 小时到期瞬间，定时任务直接查 MySQL `SUM(grab_records.amount)` 并把差额退还给发包者，而此时 Kafka 入账队列恰好有**消息积压**（用户已在 23:59:58 从 Redis 抢到钱，但异步入账还未写入 `grab_records`），就会导致**已领金额被误退给发包者**，随后 Kafka 消费者落库又给领取人加钱——同一笔钱付了两次！
 
-```python
-# 定时任务：每分钟扫描一次到期红包
-def expire_refund_job():
-    now = current_timestamp()
-    
-    # 查询所有已到期但未退款的红包（按分片并行扫描）
-    expired_packets = db.query(
-        "SELECT * FROM red_packets WHERE status=1 AND expire_at <= %s LIMIT 1000",
-        [now]
-    )
-    
-    for packet in expired_packets:
-        # 1. CAS 更新状态（防止并发退款）
-        updated = db.execute(
-            "UPDATE red_packets SET status=3 WHERE id=%s AND status=1",
-            [packet.id]
-        )
-        if updated == 0:
-            continue  # 已被其他进程处理，跳过
-        
-        # 2. 计算未领取金额
-        grabbed_amount = db.sum("grab_records", red_packet_id=packet.id)
-        refund_amount = packet.total_amount - grabbed_amount
-        
-        if refund_amount > 0:
-            # 3. 退款给发送者（写入退款记录 + 账户加钱，同一事务）
-            refund_to_sender(packet.sender_uid, refund_amount, packet.id)
-        
-        # 4. 清理 Redis 缓存（此时 Redis Key 可能已自然过期，做一次显式清理）
-        redis.delete(f"rp:amounts:{packet.id}")
-        redis.delete(f"rp:count:{packet.id}")
+**安全退款机制（状态机 + 冻结封口 + 水位核对 + 幂等退款）：**
+
+```text
+红包状态机：ACTIVE(1) -> FREEZING(2, 停止领取) -> REFUNDING(3, 核对收敛) -> REFUNDED(4) / FINISHED(5)
 ```
 
-**幂等退款保证：** 退款操作使用 `red_packet_id` 作为幂等 key，确保即使定时任务重复执行也不会多次退款。
+1. **先封口止抢**：到期时先通过 Redis Lua 写入冻结标记 `rp:frozen:{id} = 1` 并原子取出剩余未领子包列表（不再允许新的抢夺请求进入），同时将 DB 红包状态 CAS 更新为 `FREEZING`；
+2. **截止水位检查与积压收敛**：在执行退款金额计算前，必须确认两件事：
+   - 该红包的待入账队列（`rp:pending:{id}` / 领取账本）已全部投递并消费落库；
+   - Kafka `grab_topic` 对应分区的消费位点（consumer offset）已推进超过“冻结时刻记录的截止水位（high-watermark）”且无在途失败重试（或经过安全宽限窗口并完成 `total_amount == DB已入账金额 + 冻结时Redis剩余未领金额` 的等式核验）；
+   - **若等式不平，严禁退款**，保留在 `FREEZING` 等待积压消费或触发补单告警。
+3. **幂等退款**：核验通过后，CAS 推进至 `REFUNDING`，在**同一数据库事务**中插入以 `red_packet_id` 为唯一键的 `refund_records` 并给发包者账户加款，完成后置为 `REFUNDED`。
+
+```python
+# 定时任务：每分钟扫描到期红包，分阶段收敛，禁止带积压直接退款
+def expire_refund_job():
+    now = current_timestamp()
+
+    # 阶段 1：扫描到期但仍为 ACTIVE 的红包，先封口冻结
+    due_packets = db.query(
+        "SELECT * FROM red_packets WHERE status=1 AND expire_at <= %s LIMIT 500",
+        [now]
+    )
+    for packet in due_packets:
+        # 1a. 在 Redis 侧原子冻结，阻止新抢包，并获取未领余额快照
+        remaining_in_redis = freeze_and_snapshot_redis_remaining(packet.id)
+        # 1b. 记录当前 Kafka 各分区截止水位，CAS 推进到 FREEZING(2)
+        cutoff_watermarks = kafka.get_end_offsets("grab_topic")
+        db.execute(
+            "UPDATE red_packets SET status=2, frozen_remaining=%s, cutoff_meta=%s "
+            "WHERE id=%s AND status=1",
+            [remaining_in_redis, json.dumps(cutoff_watermarks), packet.id]
+        )
+
+    # 阶段 2：扫描已进入 FREEZING 的红包，确认在途入账已完全收敛再退款
+    freezing_packets = db.query(
+        "SELECT * FROM red_packets WHERE status=2 LIMIT 500"
+    )
+    for packet in freezing_packets:
+        # 2a. 检查截止水位：确认冻结前的 Kafka 消息与 rp:pending:{id} 已全部落库
+        if not is_in_flight_settled(packet.id, packet.cutoff_meta):
+            continue  # 仍有积压未入账，跳过等下一轮，绝不误退
+
+        # 2b. 账务等式双重核验：DB 已入账金额 + 冻结剩余金额 必须等于总金额
+        grabbed_amount = db.sum("grab_records", red_packet_id=packet.id)
+        refund_amount = packet.total_amount - grabbed_amount
+        if packet.frozen_remaining is not None and refund_amount != packet.frozen_remaining:
+            trigger_reconcile_alert(packet.id, grabbed_amount, packet.frozen_remaining)
+            continue  # 存在未补单或异常差异，先补单/核查，禁止盲退
+
+        # 2c. 同一数据库事务内：CAS 将主记录推进至 REFUNDED(4) + 幂等插入 refund_records(uk_red_packet_id) + 发包者余额入账
+        with db.transaction():
+            updated = db.execute(
+                "UPDATE red_packets SET status=4 WHERE id=%s AND status=2",
+                [packet.id],
+            )
+            if updated == 1 and refund_amount > 0:
+                refund_to_sender_idempotently(packet.sender_uid, refund_amount, packet.id)
+        cleanup_redis_keys(packet.id)
+```
+
+**幂等退款保证：** `refund_records` 以 `red_packet_id` 建唯一索引并与发包者余额更新放在同一事务，确保即使定时任务重入也不会重复退款。
 
 ---
 
@@ -465,29 +521,22 @@ sequenceDiagram
     GW->>GW: 限流检查（令牌桶，单用户 QPS ≤ 10）
     GW->>GrabSvc: 转发请求
 
-    GrabSvc->>Redis: 幂等检查 EXISTS rp:grabbed:{id}:{uid}
+    GrabSvc->>Redis: 单条 Lua（同 slot）：校验未冻结 + 幂等检查 + RPOP + 写 rp:grabbed + 写 rp:pending
     alt 已抢过
-        Redis-->>GrabSvc: 1
-        GrabSvc-->>C: 返回"您已抢过此红包"
-    else 未抢过
-        Redis-->>GrabSvc: 0
-        GrabSvc->>Redis: DECR rp:count:{id}（计数器预减）
-        alt 计数器 < 0（已抢完）
-            GrabSvc->>Redis: INCR rp:count:{id}（恢复）
-            GrabSvc-->>C: 返回"手慢了，红包已抢完"
-        else 计数器 >= 0
-            GrabSvc->>Redis: RPOP rp:amounts:{id}（取金额）
-            Redis-->>GrabSvc: amount=150（分）
-            GrabSvc->>Redis: SETEX rp:grabbed:{id}:{uid} 86400 150（幂等标记）
-            GrabSvc->>Kafka: 发送入账事件（异步）
-            GrabSvc-->>C: 返回"恭喜抢到 1.50 元"
-        end
+        Redis-->>GrabSvc: {-1, 历史金额}
+        GrabSvc-->>C: 幂等返回"您已抢过此红包"
+    else 已抢完或已过期冻结
+        Redis-->>GrabSvc: {-2/-3, 0}
+        GrabSvc-->>C: 返回"手慢了，红包已抢完/已过期"
+    else 抢包成功
+        Redis-->>GrabSvc: {0, amount=150}
+        GrabSvc->>Kafka: 发送入账事件（失败由后台扫描 rp:pending 补投递）
+        GrabSvc-->>C: 返回"恭喜抢到 1.50 元"
     end
 
-    Note over Kafka,MySQL: 异步入账（约100ms~1s延迟）
+    Note over Kafka,MySQL: 异步入账（约100ms~1s延迟，含补单对账兜底）
     Kafka-->>AccSvc: 消费入账事件
-    AccSvc->>MySQL: 写入 grab_records（幂等）
-    AccSvc->>MySQL: UPDATE accounts SET balance=balance+150 WHERE uid=?
+    AccSvc->>MySQL: 同一事务：INSERT grab_records(uk_idem_key) + UPDATE accounts SET balance=balance+150
     MySQL-->>AccSvc: 成功
 ```
 
@@ -498,25 +547,20 @@ sequenceDiagram
     participant C as 发送方
     participant SendSvc as Send Service
     participant AccSvc as Account Service
-    participant Redis as Redis
     participant MySQL as MySQL
+    participant Redis as Redis
 
-    C->>SendSvc: 发红包（total=100元，count=5）
-    SendSvc->>AccSvc: 检查余额是否充足
-    AccSvc->>MySQL: SELECT balance FROM accounts WHERE uid=?
-    MySQL-->>AccSvc: balance=500元
-    AccSvc-->>SendSvc: 余额充足
-
+    C->>SendSvc: 发红包（total=100元，count=5，req_id）
     SendSvc->>SendSvc: 预拆分金额（二倍均值法）
     Note over SendSvc: amounts=[2150,1870,3200,1980,800] 单位:分
 
-    SendSvc->>AccSvc: 扣款（uid, 10000分）
-    AccSvc->>MySQL: UPDATE accounts SET balance=balance-10000 WHERE uid=? AND balance>=10000
-    MySQL-->>AccSvc: 扣款成功
+    SendSvc->>AccSvc: 权威扣款 + 持久化红包与子包明细（幂等 req_id）
+    AccSvc->>MySQL: 事务：UPDATE accounts SET balance=balance-10000 WHERE uid=? AND balance>=10000 + INSERT red_packets & sub_amounts
+    MySQL-->>AccSvc: 扣款与落盘成功
+    AccSvc-->>SendSvc: 成功
 
-    SendSvc->>Redis: RPUSH rp:amounts:{id} 2150 1870 3200 1980 800
-    SendSvc->>Redis: SET rp:count:{id} 5 EX 86400
-    SendSvc->>MySQL: INSERT INTO red_packets (id, total=10000, count=5, status=1)
+    SendSvc->>Redis: Pipeline：RPUSH rp:amounts:{id} + SET rp:count:{id} 5（失败触发补偿/懒加载）
+    Redis-->>SendSvc: 加载完成
     SendSvc-->>C: 发红包成功（red_packet_id）
 
     C->>C: 将红包 ID 发送到群聊消息
@@ -571,29 +615,39 @@ def grab_from_sharded(red_packet_id):
 
 **问题描述：**
 
-发红包时将金额写入 Redis，若 Redis 在发红包成功返回后、AOF 刷盘前宕机，金额数据丢失，但用户已经被扣款。
+发红包时将金额写入 Redis，若 Redis 在发红包成功返回后、AOF 刷盘前或主从切换时丢失数据，内存队列清空，但用户已经被扣款——且如果红包已经被人抢过一部分，简单把 MySQL 全量预拆分子包重新塞回 Redis 会导致**同一笔资金被超发**。
 
 **解决方案：**
 
-1. **Redis 持久化**：开启 AOF（appendfsync=everysec），最多丢失 1 秒数据
-2. **MySQL 兜底**：发红包时同步写入 MySQL（`red_packet_sub_amount` 表存储预拆分金额）。Redis 宕机重启后，从 MySQL 重新加载 Redis 数据
-3. **双写一致性**：先写 MySQL，再写 Redis。若 Redis 写失败，数据在 MySQL 中是安全的，下次请求时再从 MySQL 恢复到 Redis
+1. **Redis 持久化与复制**：开启 AOF（注意 `appendfsync=everysec` 在磁盘阻塞时仍可能丢失超过 1 秒数据，异步复制切换也可能丢写，**不能把 Redis 当权威账本**）
+2. **MySQL 权威兜底**：发红包时先在 MySQL 持久化红包主记录与带序号的子包表（`red_packet_sub_amounts(red_packet_id, seq, amount, status)`），入账消费端落库 `grab_records` 时同步标记对应子包已领取
+3. **安全恢复原则（绝不盲目全量重载）**：
+   - 若发红包阶段 Redis 从未加载成功（`loaded=0`），按 `SET rp:loaded:{id} 1 NX` 幂等回填全部 `AVAILABLE` 子包；
+   - 若红包已开放抢夺后发生 Redis 宕机丢数，**禁止直接重载全部子包**——必须先暂停该红包抢夺、等待在途入账消息消费收敛，再仅将 MySQL 中仍为 `AVAILABLE` 的子包（排除已落库 `grab_records` 的用户并回填 `rp:grabbed:{id}:{uid}` 幂等键）重新加载，或直接转入过期冻结退款流程。
 
 ```python
-def send_red_packet_safe(red_packet_id, amounts):
-    # 1. 先写 MySQL（持久化，资金安全的基础）
-    db.bulk_insert("red_packet_sub_amounts", [
-        {"red_packet_id": red_packet_id, "amount": a, "status": "AVAILABLE"}
-        for a in amounts
-    ])
-    
-    # 2. 再写 Redis（性能层）
-    try:
-        redis.rpush(f"rp:amounts:{red_packet_id}", *amounts)
-    except RedisException:
-        # Redis 写失败不影响发红包成功
-        # 抢红包时若 Redis 没有数据，从 MySQL 恢复
-        pass
+def recover_red_packet_to_redis(red_packet_id):
+    # 1. 仅在确认无在途未收敛入账消息后执行（或在首次未加载时执行）
+    grabbed_records = db.query(
+        "SELECT user_uid, amount FROM grab_records WHERE red_packet_id = %s",
+        [red_packet_id],
+    )
+    available_amounts = db.query_column(
+        "SELECT amount FROM red_packet_sub_amounts WHERE red_packet_id = %s AND status = 'AVAILABLE'",
+        [red_packet_id],
+    )
+
+    # 2. 用分布式初始化标记防并发重复 RPUSH，并同步恢复已抢用户的幂等键
+    init_key = f"rp:loaded:{{{red_packet_id}}}"
+    if redis.set(init_key, "1", nx=True, ex=86400 + 3600):
+        pipe = redis.pipeline()
+        for rec in grabbed_records:
+            pipe.setex(f"rp:grabbed:{{{red_packet_id}}}:{rec.user_uid}", 86400 + 3600, rec.amount)
+        if available_amounts:
+            pipe.rpush(f"rp:amounts:{{{red_packet_id}}}", *available_amounts)
+            pipe.expire(f"rp:amounts:{{{red_packet_id}}}", 86400 + 3600)
+        pipe.set(f"rp:count:{{{red_packet_id}}}", len(available_amounts), ex=86400 + 3600)
+        pipe.execute()
 ```
 
 ### 坑三：退款幂等问题（定时任务重复执行）

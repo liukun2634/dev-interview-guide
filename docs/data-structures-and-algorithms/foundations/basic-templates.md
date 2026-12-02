@@ -116,7 +116,7 @@ return lo;
 public int[] twoSum(int[] nums, int target) {
     int left = 0, right = nums.length - 1;
     while (left < right) {
-        int sum = nums[left] + nums[right];
+        long sum = (long) nums[left] + nums[right]; // 防 int 加法溢出
         if (sum == target) return new int[]{left, right};
         else if (sum < target) left++;
         else right--;

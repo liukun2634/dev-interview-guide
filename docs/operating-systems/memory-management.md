@@ -125,14 +125,18 @@ CPU 发出虚拟地址
 - **TLB 刷新**：进程切换时需刷新 TLB（或使用 ASID 标记避免完全刷新）。
 - 命中率通常 > 99%，得益于程序的**局部性原理**。
 
-#### 缺页中断（Page Fault）处理流程
+#### 缺页异常（Page Fault）处理流程
 
-1. CPU 访问虚拟地址，MMU 发现 PTE 的 Present 位为 0。
-2. CPU 触发缺页中断，陷入内核态。
-3. OS 缺页中断处理程序检查该地址是否合法（是否在 VMA 范围内）。
-4. 若合法：找一个空闲页框，将对应页从磁盘（swap 区或文件）读入。
-5. 更新页表 PTE，设置 Present 位，返回用户态重新执行触发中断的指令。
-6. 若非法（如访问 NULL）：触发 Segmentation Fault，进程收到 SIGSEGV 信号。
+缺页异常并不等价于“一定读磁盘”，按是否需要磁盘 I/O 可分为**次缺页（Minor Fault）**、**主缺页（Major Fault）**与**非法访问**：
+
+1. **触发条件**：CPU 访问虚拟地址时，MMU 发现页表项（PTE）的 `Present=0`（尚未建立物理页映射），或虽然 `Present=1` 但**权限不满足**（例如对标记为只读的写时复制 COW 页执行写操作），于是触发缺页异常并陷入内核态。
+2. **合法性检查**：内核缺页处理程序检查目标地址是否落在进程的合法虚拟内存区域（VMA）内，且访问权限与 VMA 语义相符。
+3. **次缺页（Minor Page Fault，无需读磁盘）**：
+   - **匿名页首次触碰（Demand Zeroing）**：`malloc`/`mmap` 仅保留了虚拟地址空间，首次读写时内核直接分配一个清零的空闲物理页框并建立 PTE。
+   - **写时复制（COW）**：`fork()` 后父子进程共享只读物理页，任一方写入时触发写保护异常，内核复制一份新的可写物理页并更新该进程 PTE。
+   - **Page Cache 命中**：文件页已在内核页缓存中，只需将已有物理页映射到当前进程页表。
+4. **主缺页（Major Page Fault，需要磁盘 I/O）**：目标页不在物理内存中，内核分配空闲页框并从磁盘文件或 swap 分区读入数据，再更新 PTE。
+5. **返回重试或报错**：映射建立完成后返回用户态，CPU 重新执行刚才触发异常的指令；若地址不在合法 VMA 内或权限违规（如解引用 NULL 或写只读代码段），内核向进程发送 `SIGSEGV`（Segmentation Fault）。
 
 ---
 
@@ -279,14 +283,16 @@ Linux 内核用于管理**物理页框**的分配算法：
 | **tcmalloc** | Google | **吞吐最高**（线程本地缓存）、性能 profiler | 依赖 gperftools |
 | **mimalloc** | Microsoft（2019）| **最现代**、内存占用最低、安全设计（mitigates use-after-free） | 较新、生态相对小 |
 
-### 性能对比真实数字（多线程高并发场景）
+### 特性与权衡对比（多线程高并发场景）
 
-| 维度 | glibc | jemalloc | tcmalloc | mimalloc |
+| 维度 | glibc ptmalloc | jemalloc | tcmalloc | mimalloc |
 |------|-------|----------|----------|----------|
-| **吞吐** | 1× | 1.5-2× | **2-3×** | 2-3× |
-| **内存占用** | 1× | 0.7-0.8× | 0.9× | **0.6-0.7×** |
-| **P99 延迟** | 高 | **低** | 中 | 低 |
-| **碎片化** | 严重 | 优秀 | 良好 | 优秀 |
+| **高并发扩展性** | 较弱（锁竞争与 arena 碎片相对明显） | 优秀（线程缓存 + 分级 size class） | 优秀（线程本地缓存，吞吐突出） | 优秀（轻量自由链表与分片设计） |
+| **碎片控制与 RSS** | 长运行易出现碎片滞留 | 碎片控制优秀，常能降低 RSS | 良好，大流量下可控 | 内存开销与碎片控制都很紧凑 |
+| **尾延迟（P99）** | 锁竞争下易抖动 | 稳定且较低 | 较低 | 较低 |
+| **适用生态** | 系统默认、兼容性最好 | Redis / 数据库 / 通用 C/C++ 服务 | Google 系服务、自带性能剖析 | 现代安全与低内存场景 |
+
+> 具体吞吐与内存收益高度依赖对象的大小分布、线程数及生命周期模式，切换分配器前应结合真实业务压测验证，而非套用固定倍数。
 
 ### 切换方法（生产实战）
 
@@ -304,12 +310,11 @@ CMD ["./myapp"]
 gcc -ljemalloc app.c
 ```
 
-::: tip 💡 jemalloc 真实收益案例
+::: tip 💡 jemalloc 常见工程收益
 
-> ① **Redis** 默认 jemalloc（编译时静态链接），内存碎片率从 glibc 的 30% 降到 5%
-> ② **MySQL** 切 jemalloc 后高并发 QPS 提升 10-30%
-> ③ **大型 Java 应用** 切 jemalloc 后 RSS（实际内存占用）降 15-30%
-> ④ **Firefox / Rust 标准库** 默认 jemalloc——Rust 1.32+ 改回系统 malloc 是为了通用性，性能敏感应用仍推荐切回
+> ① **Redis** 在 Linux 下默认集成 jemalloc，相比 glibc ptmalloc 能显著抑制频繁小对象分配/释放带来的内存碎片；
+> ② **高并发数据库与原生服务**在多线程频繁分配/释放场景下，切换 jemalloc/tcmalloc 常能减少锁竞争并降低常驻内存（RSS）虚高；
+> ③ **实际收益需实测验证**，不同对象大小分布和跨线程释放模式下的表现差异较大。
 
 :::
 
@@ -346,8 +351,8 @@ jemalloc-prof + jeprof  # 火焰图
 │  └──────────────────┘    │      │  └──────────────────┘    │
 └──────────────────────────┘      └──────────────────────────┘
 
-CPU 0 访问 Node 0 内存: ~100ns（本地）
-CPU 0 访问 Node 1 内存: ~150-300ns（跨 socket，慢 50%-200%）
+CPU 0 访问 Node 0 内存: 本地访问延迟较低
+CPU 0 访问 Node 1 内存: 需经 QPI/UPI 跨节点互连，延迟明显上升且带宽受限
 ```
 
 ### 实战命令
@@ -368,7 +373,7 @@ numastat -m
 
 ::: warning ⚠️ NUMA 经典坑
 
-> ① **数据库**（MySQL / PostgreSQL / Redis）跨 NUMA 节点写操作可能比本地慢 30-50%——生产 `numactl --interleave=all` 平均分布或显式绑定。
+> ① **数据库**（MySQL / PostgreSQL / Redis）跨 NUMA 节点访问会抬高延迟，且可能出现某个节点内存耗尽触发 swap（经典的“NUMA swap insanity”）——生产常用 `numactl --interleave=all` 均匀分布或将单实例显式绑定到单个 NUMA 节点。
 >
 > ② **K8s 1.18+ Topology Manager** 支持 NUMA 感知调度——大模型推理 / 高频交易必开。
 >
@@ -500,20 +505,20 @@ dmesg | grep -i "killed process"
 │  L1 Cache  (32-64 KB / 核)    │  延迟 ~1 ns      ← 每核独占
 │  └─ L1d 数据 + L1i 指令       │
 ├──────────────────────────────┤
-│  L2 Cache  (256 KB-1 MB / 核) │  延迟 ~3 ns      ← 每核独占
+│  L2 Cache  (256 KB-1 MB / 核) │  延迟 ~3-5 ns    ← 每核独占
 ├──────────────────────────────┤
-│  L3 Cache  (8-64 MB / CPU)    │  延迟 ~10 ns     ← 多核共享
+│  L3 Cache  (8-64 MB / CPU)    │  延迟 ~10-20 ns  ← 多核共享
 ├──────────────────────────────┤
-│  主存 DRAM (GB 级)            │  延迟 ~100 ns
+│  主存 DRAM (GB 级)            │  延迟 ~60-100 ns
 └──────────────────────────────┘
                     ↓
-           "**100 倍**"延迟差距是
-           所有性能优化的根本动机
+       L1 与主存存在约两个数量级的延迟差距，
+       是优化缓存局部性的根本动机
 ```
 
-::: tip 💡 一个不能忘的数字
+::: tip 💡 核心量级认知
 
-> **L1 命中 vs 主存访问，延迟差 100 倍**。这就是为什么"减少 cache miss"是高性能代码的核心目标——不是优化算法常数，而是优化**内存访问模式**。
+> **L1 命中（约 1ns）与主存访问（约几十到上百 ns）之间存在数量级差距**。这就是为什么“减少 cache miss”是高性能代码的核心目标——往往不是抠算法常数，而是优化**内存访问局部性**。
 
 :::
 
@@ -572,7 +577,7 @@ class Counter {
 
 // 线程 A 高频写 counter.count1
 // 线程 B 高频写 counter.count2
-// 表面上无共享 → 实际 MESI 互相 invalidate → 性能下降 10-100×
+// 表面上无共享 → 实际 MESI 缓存行在核间反复失效与搬迁，吞吐大幅下滑
 ```
 
 #### 解决：Padding / @Contended
@@ -616,37 +621,37 @@ CPU 为了性能会**乱序执行**指令；编译器也会做指令重排。**�
 | **StoreStore** | 屏障前的 Store 必须**对其他核可见**才能执行屏障后的 Store | volatile 写前 |
 | **StoreLoad** | **最全能、最贵**：前面的写对其他核可见后才能执行后面的读 | volatile 写后 / `Unsafe.fullFence()` |
 
-#### Java volatile 的本质
+#### Java `volatile` 的内存语义与硬件映射
 
-Java 的 `volatile` 关键字底层就是**靠 StoreStore + StoreLoad 屏障**实现可见性：
+Java 内存模型（JMM）对 `volatile` 定义的是**语言级的 happens-before、可见性与有序性语义**（详见 [同步与锁原理](./synchronization) 与 [JVM 内部原理 — Java 内存模型](../programming-languages/jvm-internals#_2-java-内存模型-jmm)）：
+- **happens-before**：对某个 `volatile` 变量的写，happens-before 后续任意线程对同一个 `volatile` 变量的读；因此写入线程在 `volatile` 写之前的所有普通写入，对读到该值的线程也一并可见。
+- **有序性**：禁止编译器与处理器把跨越 `volatile` 读/写边界的相关操作做违反 JMM 语义的重排。
+- **不要把语义误写成“立刻刷回主存”或绑定某条固定硬件指令**：现代多核 CPU 通过 MESI/MOESI 缓存一致性协议在核间同步缓存行，满足可见性只需要约束 store buffer 排空与指令顺序，**并不要求绕过缓存直接写回主存 DRAM**。具体生成什么机器指令取决于 JVM 与目标架构——例如 x86-64（TSO 强内存模型）上，HotSpot 在 `volatile` 写后通常使用 `lock addl $0, (%rsp)` 等带 `lock` 前缀的指令来实现 StoreLoad 语义，而不是一律生成 `mfence`；ARM64 等弱内存模型架构则常使用 `stlr` / `ldar`（release-store / acquire-load）或 `dmb` 屏障指令。
 
 ```java
-volatile int x;
+volatile boolean ready = false;
+int payload = 0;
 
-x = 1;
-// JVM 在这里插入 StoreStore + StoreLoad
-// → 确保 x=1 立刻刷到主存 + 其他核 cache 失效
+// 线程 A（发布者）：普通写不能重排到 volatile 写之后
+payload = 42;
+ready = true;   // release 语义（写后结合 StoreLoad 防止后续读越过）
 
-int y = x;
-// JVM 在这里插入 LoadLoad + LoadStore
-// → 确保读到最新的 x
+// 线程 B（观察者）：读到 ready == true 后，保证可见 payload == 42
+if (ready) {    // acquire 语义（读前/读后约束重排）
+    assert payload == 42;
+}
 ```
 
-详见 [JVM 内部原理 — Java 内存模型](../programming-languages/jvm-internals#_2-java-内存模型-jmm)。
+> 这也是为什么“在 x86 上侥幸没复现的并发代码，迁移到 ARM 服务器后可能立刻暴露可见性或重排 Bug”：x86 的 TSO 模型恰好掩盖了部分缺少同步的读/写重排，而 ARM 的弱内存模型会真实执行这些重排。
 
-#### 内存屏障的硬件实现
+### 核心机制归纳与条件变化追问
 
-- **x86**：内存模型较强（TSO），大多数操作天然有序，**只需 `mfence` 实现 StoreLoad**
-- **ARM / Power**：弱内存模型，需要更多屏障指令（`dmb` / `dsb`），但**性能更好**
-- 这就是为什么"在 x86 上跑得好的并发代码，移植到 ARM 上可能出现奇怪的并发 bug"
+CPU 缓存围绕 **64 字节 Cache Line** 与 **MESI 一致性协议** 工作；多核并发中需要同时关注**伪共享（False Sharing）**、**编译器/CPU 重排**以及**语言内存模型的同步边界**（如 `volatile` / `std::atomic` 的 acquire-release 与 happens-before 语义）。
 
-### 面试黄金回答模板
-
-> **"CPU 缓存按 64 字节的 cache line 为单位读写，L1 比主存快 100 倍。多核之间靠 MESI 协议保持一致——但任何核修改某 cache line，都会让其他核的同行缓存全部 Invalid，强制重读。这导致两个看起来无关的变量如果落在同一 cache line，会出现伪共享性能塌方，解法是 padding 或 @Contended。**
-> 
-> **CPU 还会乱序执行指令，需要内存屏障显式禁止重排。Java 的 volatile 关键字本质就是 JVM 在读写处插入了 LoadLoad / StoreStore / StoreLoad 这些屏障，保证可见性和有序性。**
-> 
-> **这套机制是 LongAdder、Disruptor、ConcurrentHashMap 高性能的物理基础。"**
+**条件变化追问：**
+- **既然已有 MESI 缓存一致性协议，为什么还需要内存屏障和 `volatile`？** MESI 保证的是“同一缓存行在各核缓存间的最终一致性”，但现代 CPU 在缓存前还有 **Store Buffer** 和 **Invalidate Queue**，且编译器与 CPU 会乱序执行指令；没有同步原语/内存屏障，写操作可能暂留在 Store Buffer、读操作可能被重排或读到陈旧视图。
+- **把结构体加上 `@Contended` 或手工填充到 64 字节一定更快吗？** 不一定。填充会增大对象体积、降低缓存利用率；只有在**多核高频并发写同一缓存行内不同变量**（典型如 `LongAdder.Cell`、环形队列头尾指针）时才有明显收益，读多写少场景盲目填充反而会增加 cache miss。
+- **把应用从 x86 迁到 ARM64 后出现偶发并发异常，应该优先排查什么？** 优先排查是否依赖了“普通共享变量无同步发布”或宽松内存序（如 C++ `memory_order_relaxed`）；x86 的 TSO 掩盖了部分缺失的 acquire/release 同步，在 ARM64 弱内存模型下会暴露出来。
 
 ---
 

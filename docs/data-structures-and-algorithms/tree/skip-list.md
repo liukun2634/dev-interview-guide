@@ -7,7 +7,7 @@ title: 跳表 SkipList
 <span class="dig-tag dig-tag--category">树与堆</span> <span class="dig-tag dig-tag--hard">⭐⭐⭐ 进阶</span> <span class="dig-tag dig-tag--hot">🔥 高频</span>
 
 ::: tip 💡 核心要点
-跳表用**多层链表 + 随机层数**模拟平衡树，查找 / 插入 / 删除均摊 **O(log n)**。它是 **Redis ZSet 唯一选择**、LevelDB MemTable 的写入索引、Java `ConcurrentSkipListMap` 的底层。比红黑树/AVL 更容易写、更容易并发化，是工程界绕开自平衡复杂性的经典解法。
+跳表用**多层链表 + 随机层数**模拟平衡树，在层高上限匹配数据规模时，查找 / 插入 / 删除期望复杂度为 **O(log n)**。它是 **Redis ZSet 大规模时的有序索引底层**（小规模时 Redis 采用紧凑编码如 `listpack`）、LevelDB MemTable 的写入索引、Java `ConcurrentSkipListMap` 的底层。相比红黑树/AVL，它的局部指针修改成本更低、更容易细粒度并发化，是工程界绕开自平衡旋转复杂性的经典解法。
 :::
 
 ## 为什么单独讲它
@@ -18,18 +18,18 @@ title: 跳表 SkipList
 
 | 维度 | **跳表** | 红黑树 | B+Tree |
 |------|------|------|------|
-| 查找 / 插入 / 删除 | **均摊 O(log n)** | O(log n) | O(log n) |
-| 实现难度 | **极简**（约 80 行）| **极难**（旋转 4 种 + 颜色规则） | 难（分裂合并）|
+| 查找 / 插入 / 删除 | **期望 O(log n)**（需层高匹配规模） | O(log n) | O(log n) |
+| 实现难度 | **较简**（核心约 80 行）| **较复杂**（多种旋转 + 颜色调整） | 复杂（页分裂与合并）|
 | 范围查询 | **极快**（底层就是有序链表）| 中（中序遍历） | 极快（叶子双向链表）|
-| 并发友好 | **高**（细粒度锁 / lock-free）| 低（旋转影响大范围） | 中 |
-| 内存开销 | 每节点平均 2 个指针（O(n)） | 每节点固定 2 指针 + 1 颜色位 | 每节点 m 个指针（页大）|
+| 并发友好 | **高**（局部指针更新，细粒度锁 / CAS 无锁）| 低（旋转影响大范围祖先节点） | 中 |
+| 内存开销 | 每节点平均 `1/(1-p)` 个指针（O(n)） | 每节点固定 2 指针 + 1 颜色位 | 每节点 m 个指针（页大）|
 | 适用场景 | **内存有序集合**（Redis ZSet / Java SkipListMap）| 通用平衡树（Linux 进程调度 CFS / Java TreeMap）| **磁盘索引**（MySQL B+Tree） |
 
 **Redis 选跳表的真实原因**（Redis 作者 antirez 原话整理）：
-1. **代码简单**，60 行 vs 红黑树 300+ 行，bug 概率低一个数量级
-2. **范围查询是 ZSet 主要操作**（`ZRANGE` / `ZRANGEBYSCORE`），跳表底层就是有序链表，天然适合
-3. **内存开销可调**：层数概率 `p` 可调，红黑树平均每节点固定 2 指针 + 颜色位
-4. **跳表没有"旋转操作"**，不会因为一次写入触发大范围内存移动，并发改造容易
+1. **局部修改简单、维护成本低**：插入与删除只需更新每层前驱节点的 `next` 指针，不需要像红黑树那样维护着色不变量并触发多级旋转
+2. **范围查询是 ZSet 主要操作**（`ZRANGE` / `ZRANGEBYSCORE`），跳表底层就是有序链表，天然适合顺序扫描
+3. **内存开销可调**：层数概率 `p` 可调（Redis 取 `0.25`，平均约 1.33 个前进指针），红黑树固定 2 个子节点指针（通常还需父指针）
+4. **并发改造友好**：没有全局或大范围重平衡操作，局部锁粒度小，也便于基于 CAS 实现无锁跳表（如 `ConcurrentSkipListMap`）
 
 ## 数据结构设计
 
@@ -42,19 +42,20 @@ Level 1:  HEAD → 5 ───→ 10 ──→ 17 ──→ 25 ───→ 28 �
 Level 0:  HEAD → 5 → 8 → 10 → 17 → 22 → 25 → 28 → 30 → 42 → NULL  ← 完整链表
 ```
 
-**查找 27**：从最高层往右扫，遇到 `> 27` 就下沉，直到 Level 0 找到 28。每层期望走 O(1) 步，总共 O(log n) 层。
+**查找 27**：从最高层往右扫，遇到 `> 27` 就下沉，直到 Level 0 找到 28。当最大层高与数据规模匹配时，每层期望走 $O(1)$ 步，总共 $O(\log n)$ 层。
 
 ### 关键设计点
 
-- **节点层数**：用随机数决定，`p = 0.5` 时每节点平均 2 层（geometric distribution）
-- **MAX_LEVEL**：通常 16-32，对应 65k - 40 亿元素
+- **节点层数**：用随机数决定，`p = 0.5` 时每节点平均 2 层（几何分布）
+- **MAX_LEVEL**：固定为 `16` 时仅适用于预设规模（$p = 0.5$ 时约 $2^{16} \approx 6.5\times 10^4$ 级；Redis 使用 `MAX_LEVEL = 32, p = 0.25`，对应约 $2^{64}$ 量级）。一旦实际数据量 $n \gg (1/p)^{\text{MAX\_LEVEL}}$，最高层节点数会线性增长，顶层查找退化为 $O(n / (1/p)^{\text{MAX\_LEVEL}})$ 的线性扫描，因此**不能脱离层高上限无条件承诺 $O(\log n)$**
 - **HEAD 哨兵节点**：层数永远等于 MAX_LEVEL，简化边界处理
 
 ## 完整代码（必背手撕）
 
 ```java
 class SkipList {
-    private static final int MAX_LEVEL = 16;            // 65k 元素够用
+    // 适用于预设规模（p=0.5 时约 2^16 级）；若元素远超此规模需调大 MAX_LEVEL，否则顶层退化为线性扫描
+    private static final int MAX_LEVEL = 16;
     private static final double P = 0.5;
     private final Random rand = new Random();
 
@@ -158,14 +159,14 @@ class SkipList {
 
 ## 复杂度
 
-- **查找 / 插入 / 删除**：期望 O(log n)，最坏 O(n)（运气极差）
-- **空间**：期望 O(n)，因为节点平均层数 = `1/(1-p)`，p=0.5 时为 2 层
+- **查找 / 插入 / 删除**：在最大层高满足 $(1/p)^{\text{MAX\_LEVEL}} \ge n$（即层高上限随预设规模合理配置）时，期望 $O(\log n)$，最坏 $O(n)$（随机结果极端不均）。若像上文示例将 `MAX_LEVEL` 固定为 16 且 $p = 0.5$，当 $n \gg 2^{16}$ 时顶层节点数线性增长，查询会退化为 $O(n / 2^{16})$ 的线性扫描，不能无条件承诺 $O(\log n)$
+- **空间**：期望 $O(n)$，因为节点平均层数 = `1/(1-p)`，p=0.5 时为 2 层
 
 ## 业界应用
 
 | 系统 | 用法 |
 |------|------|
-| **Redis ZSet** | 内部就是 SkipList + HashMap 双结构（HashMap 做 `ZSCORE` O(1)，SkipList 做范围查询） |
+| **Redis ZSet** | 小规模时用紧凑编码（如 `listpack`，早期版本为 `ziplist`）；超过元素数量或成员长度阈值后转为 SkipList + HashMap 双结构（HashMap 做 `ZSCORE` O(1)，SkipList 做范围查询） |
 | **LevelDB / RocksDB MemTable** | 写入缓冲区用 SkipList，因为 lock-free 友好 |
 | **Java ConcurrentSkipListMap** | 标准库实现，比 `Collections.synchronizedMap(TreeMap)` 高并发性能高一个量级 |
 | **HBase** | MemStore 内部也是 SkipList |

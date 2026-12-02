@@ -41,7 +41,7 @@ title: 树与堆
 | [二叉搜索树](./binary-search-tree) | 看有序性如何减少搜索范围 |
 | [堆与优先队列](./heap-priority-queue) | 看 top-k 和局部最值如何维护 |
 | [Trie 字典树](./trie) | 看前缀问题如何建模 |
-| [并查集](./union-find) | 看连通性问题如何处理 |
+| [并查集](../graph-search/union-find) | 看动态连通性与带权关系如何处理（已统一维护于图与搜索板块） |
 
 ### 工程实战题
 

@@ -203,11 +203,11 @@ Object bar() {
 
 基于逃逸分析的三类优化：
 
-| 优化 | 说明 | 效果 |
+| 优化 | 说明 | 效果与边界 |
 |------|------|------|
-| 栈上分配 | 不逃逸对象直接在栈帧分配，随帧销毁 | 减少堆 GC 压力 |
-| 标量替换 | 将对象拆解为若干基本类型局部变量 | 减少对象创建开销 |
-| 锁消除 | 对不逃逸对象的同步操作去掉锁 | 减少无谓同步开销 |
+| **标量替换**（Scalar Replacement） | 将不逃逸的对象拆解为若干基本类型/引用局部变量（标量），直接在寄存器或栈槽中分配 | **HotSpot 实际采用的主力手段**，直接避免在堆上创建对象 |
+| **栈上分配**（Stack Allocation） | 将完整对象直接分配在栈帧中，随方法返回自动销毁 | 属于 JVM 理论/部分实现机制；HotSpot 默认主要通过标量替换消除堆分配，并不把“完整对象栈上分配”作为普遍保证 |
+| **锁消除**（Lock Elision） | 对不逃逸（仅单线程可见）对象的同步操作去掉锁 | 减少无谓同步开销（如局部 `StringBuffer`） |
 
 #### synchronized 锁升级 4 状态（高频追问）
 
@@ -306,15 +306,15 @@ synchronized 块 / 方法 编译后:
 
 **为什么自旋有用**：**阻塞 + 唤醒一次约 几 μs**（涉及内核态切换）；**自旋几十次只要 几百 ns**。短锁场景自旋远比阻塞高效。
 
-##### synchronized vs ReentrantLock 选型（2025 更新）
+##### synchronized vs ReentrantLock 选型
 
 | 场景 | 推荐 |
 |------|------|
-| **简单互斥** | **synchronized**（语法简洁，JDK 自动优化）|
-| **需要 tryLock / 超时 / 中断** | ReentrantLock |
-| **需要公平锁** | ReentrantLock(true) |
-| **需要多个 Condition** | ReentrantLock + Condition |
-| **JDK 21 虚拟线程** | **synchronized**（JDK 24+ 已修复 Pinning） |
+| **简单互斥** | **synchronized**（语法简洁，JVM 自动释放锁并支持锁消除/锁粗化）|
+| **需要 tryLock / 超时 / 中断** | `ReentrantLock` |
+| **需要公平锁** | `ReentrantLock(true)` |
+| **需要多个 Condition** | `ReentrantLock` + `Condition` |
+| **虚拟线程（JDK 21–23）含阻塞 I/O 的临界区** | **`ReentrantLock`**（JDK 21–23 在 `synchronized` 内阻塞会 pin 住载体线程；**JDK 24 JEP 491** 起才解决 monitor pinning 问题，详见 [Java 新特性](./java-modern-features)） |
 
 详见 [Java 现代并发 — StampedLock](./java-concurrency#stampedlock-读多写少的乐观读神器)。
 

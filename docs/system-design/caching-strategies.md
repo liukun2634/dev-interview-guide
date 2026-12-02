@@ -4,6 +4,8 @@ title: 缓存策略
 
 # 缓存策略 Caching Strategies
 
+> **阅读分工**：本页聚焦**架构层缓存策略**——防穿透/击穿/雪崩、多级缓存（L1+L2+L3）、缓存更新策略、缓存与数据库一致性深度分析以及回源预算。Redis 数据结构、持久化、过期/淘汰原理与集群底层机制见 [数据库 · Redis](../databases/redis)；线上生产实践、大 Key/热 Key/慢查询排查与分布式锁实战坑见 [工程实践 · Redis 实战](../engineering-practice/redis)。
+
 ## 概念
 
 缓存是提升系统性能的核心手段，通过将热点数据存储在内存中，大幅减少数据库查询压力。数据库磁盘 I/O 是系统的主要瓶颈，内存读写速度比磁盘快 **10 万倍以上**。
@@ -207,104 +209,18 @@ CircuitBreaker circuitBreaker = CircuitBreaker.ofDefaults("db");
 
 ---
 
-### Redis 集群架构演进
+### Redis 集群架构演进（架构视角速览）
 
-#### 架构演进路径
-
-```
-单机（Standalone）
-    │ 性能瓶颈 / 单点故障
-    ▼
-主从复制（Master-Slave）
-    │ 主节点故障需手动切换
-    ▼
-哨兵模式（Sentinel）
-    │ 仍为单主，存储容量有限
-    ▼
-集群模式（Cluster）
-    │ 水平扩展，多主多从
-    ▼
-（按需）云托管 / Redis Enterprise
-```
+为防止缓存层成为单点并支撑水平扩展，分布式缓存通常经历以下演进路径：
 
 | 架构 | 高可用 | 水平扩展 | 适用场景 |
 |------|--------|----------|---------|
-| 单机 | 无 | 无 | 开发/测试环境 |
-| 主从 | 手动切换 | 读扩展 | 读多写少，可接受手动运维 |
-| Sentinel | 自动故障转移 | 读扩展 | 生产环境单主，中小规模 |
-| Cluster | 自动故障转移 | 读写均可扩展 | 大数据量、高吞吐生产环境 |
+| 单机 / 主从 | 无 / 手动切换 | 读扩展 | 开发测试或中小流量读扩展 |
+| Sentinel（哨兵） | 自动故障转移 | 读扩展 | 单主容量足够、需要高可用的生产场景 |
+| Cluster（16384 Hash Slot） | 分片级自动故障转移 | 读写均可水平扩展 | 大容量、高吞吐分布式缓存 |
 
-#### Redis Cluster：Hash Slot 机制
-
-Redis Cluster 将整个键空间划分为 **16384 个 Hash Slot**，每个主节点负责其中一段连续区间。
-
-**Slot 计算：**
-```
-slot = CRC16(key) % 16384
-```
-
-**Slot 分配示例（3 主 3 从）：**
-
-```
-┌─────────────────────────────────────────────────────┐
-│                   Redis Cluster                     │
-│                                                     │
-│  ┌──────────────┐  ┌──────────────┐  ┌───────────┐ │
-│  │  Master-1    │  │  Master-2    │  │ Master-3  │ │
-│  │ Slot 0-5460  │  │Slot 5461-10922│  │Slot 10923-│ │
-│  │              │  │              │  │   16383   │ │
-│  └──────┬───────┘  └──────┬───────┘  └─────┬─────┘ │
-│         │                 │                │       │
-│  ┌──────▼───────┐  ┌──────▼───────┐  ┌─────▼─────┐ │
-│  │  Replica-1   │  │  Replica-2   │  │Replica-3  │ │
-│  └──────────────┘  └──────────────┘  └───────────┘ │
-└─────────────────────────────────────────────────────┘
-```
-
-**MOVED vs ASK 重定向：**
-
-| 类型 | 触发条件 | 含义 | 客户端行为 |
-|------|----------|------|-----------|
-| `MOVED` | Slot 已永久迁移到新节点 | 请求发错了节点 | 更新路由表，重发请求 |
-| `ASK` | Slot 正在迁移中 | 数据暂时在目标节点 | 仅本次重定向，不更新路由表 |
-
-**Slot 迁移流程**
-
-```mermaid
-sequenceDiagram
-    participant Client as 客户端
-    participant Src as 源节点<br/>Master-1
-    participant Dst as 目标节点<br/>Master-2
-    
-    Note over Src,Dst: 开始迁移 Slot 100
-    Src->>Src: CLUSTER SETSLOT 100 MIGRATING dst
-    Dst->>Dst: CLUSTER SETSLOT 100 IMPORTING src
-    
-    loop 逐 key 迁移
-    Src->>Dst: MIGRATE key（原子迁移单个 key）
-    Dst-->>Src: OK
-    end
-    
-    Note over Client: 迁移期间的请求处理
-    Client->>Src: GET key_in_slot_100
-    alt key 仍在源节点
-    Src-->>Client: 返回数据
-    else key 已迁移到目标节点
-    Src-->>Client: ASK 重定向
-    Client->>Dst: ASKING + GET key_in_slot_100
-    Dst-->>Client: 返回数据
-    end
-    
-    Note over Src,Dst: 迁移完成
-    Src->>Src: CLUSTER SETSLOT 100 NODE dst
-    Dst->>Dst: CLUSTER SETSLOT 100 NODE dst
-    Note over Client: 后续请求收到 MOVED → 更新路由表
-```
-
-**迁移期间的关键保证：**
-- 每个 key 的迁移是**原子操作**，不会出现同一 key 在两个节点同时存在
-- 源节点先检查本地是否有该 key，有则直接响应，无则返回 `ASK` 让客户端去目标节点查
-- 迁移完成后广播 `MOVED`，所有客户端更新路由表
+- Cluster 通过 `CRC16(key) % 16384` 分片路由，扩缩容期间通过 `ASK`（迁移中单次重定向）与 `MOVED`（迁移完成更新路由表）完成平滑切流。
+- 完整的 Hash Slot 迁移时序、复制偏移量与 Sentinel 选主细节见 [数据库 · Redis](../databases/redis) 与 [Redis 实战](../engineering-practice/redis)。
 
 ---
 
@@ -502,27 +418,11 @@ public void onUserChange(CanalEntry.Entry entry) {
 
 ---
 
-### Redis 过期策略与内存淘汰
+### Redis 过期策略与内存淘汰（架构要点）
 
-#### 过期 key 的删除机制
-
-- **惰性删除（Lazy Expiration）：** 访问时才检查是否过期，节省 CPU 但内存可能积累
-- **定期删除（Periodic Expiration）：** 每隔一段时间随机检查一批 key，过期则删除
-
-两种机制结合使用，保证内存和性能的平衡。
-
-#### 内存淘汰策略（maxmemory-policy）
-
-| 策略 | 说明 |
-|------|------|
-| `noeviction` | 不淘汰，内存满时写操作报错（默认） |
-| `allkeys-lru` | 对所有 key 按 LRU 淘汰 |
-| `volatile-lru` | 只对设置了过期时间的 key 按 LRU 淘汰 |
-| `allkeys-lfu` | 按访问频率淘汰（Redis 4.0+） |
-| `volatile-ttl` | 优先淘汰剩余 TTL 最短的 key |
-| `allkeys-random` | 随机淘汰 |
-
-**推荐：** 缓存场景用 `allkeys-lru` 或 `allkeys-lfu`。
+- **过期删除**：采用**惰性删除 + 定期抽样删除**结合；key 到期不代表内存瞬间回收，也不代表数据新鲜度等于物理 TTL。
+- **内存淘汰（`maxmemory-policy`）**：纯缓存实例推荐 `allkeys-lru` 或 `allkeys-lfu`；需保留可靠状态（如会话、幂等去重、Stream 队列）的实例必须与纯缓存**物理隔离**并按语义配置淘汰与持久化。
+- 各淘汰策略（`volatile-*` / `allkeys-*` / `noeviction`）与持久化原理详述见 [数据库 · Redis](../databases/redis)。
 
 ---
 

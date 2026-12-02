@@ -22,14 +22,16 @@ Spring MVC 一个请求的**完整 8 步流程**：DispatcherServlet → Handler
 
 ### 详细步骤
 
-1. **接收请求** — 所有请求先经过 Servlet Filter 链，然后到达 DispatcherServlet
-2. **查找 Handler** — DispatcherServlet 调用 `HandlerMapping` 根据 URL 找到对应的 Handler（Controller 方法）和拦截器链
-3. **执行拦截器前置** — 按顺序执行所有 `HandlerInterceptor#preHandle()`，任何一个返回 false 则中断
-4. **执行 Handler** — `HandlerAdapter` 负责调用 Controller 方法（处理参数绑定、类型转换等）
-5. **执行拦截器后置** — 倒序执行 `HandlerInterceptor#postHandle()`
-6. **处理返回值** — 如果是 @ResponseBody，通过 `HttpMessageConverter` 转为 JSON；否则通过 `ViewResolver` 解析视图
-7. **执行拦截器完成** — 倒序执行 `HandlerInterceptor#afterCompletion()`（无论是否异常都会执行）
-8. **返回响应** — 将结果写入 HttpServletResponse
+1. **接收请求** — 所有请求先经过 Servlet Filter 链，然后到达 `DispatcherServlet`
+2. **查找 Handler** — `DispatcherServlet` 调用 `HandlerMapping` 根据 URL 找到对应的 `HandlerExecutionChain`（包含目标 Controller 方法与匹配的拦截器链）
+3. **执行拦截器前置** — 按顺序执行所有 `HandlerInterceptor#preHandle()`；一旦某个拦截器返回 `false`，立即中断后续 `preHandle`、Controller 与 `postHandle`，**只对前面已经返回 `true` 的拦截器逆序执行 `afterCompletion()`**
+4. **执行 Handler 与返回值处理（含 `@ResponseBody`）** — `HandlerAdapter` 负责参数绑定、校验与调用 Controller 方法，并通过 `HandlerMethodReturnValueHandler` 处理返回值：
+   - 若为 **`@ResponseBody` / `@RestController`**，`RequestResponseBodyMethodProcessor` 在 `HandlerAdapter` **内部**直接通过 `HttpMessageConverter` 完成 JSON 序列化并写出响应（返回 `ModelAndView` 为 `null`），**这一步早于 `Interceptor.postHandle()`**；
+   - 若为传统视图模式，则封装并返回 `ModelAndView`
+5. **执行拦截器后置** — 若 Controller 未抛出异常，倒序执行 `HandlerInterceptor#postHandle()`（视图模式可修改 `ModelAndView`；`@ResponseBody` 响应通常已写出，此时无法再修改响应体）
+6. **视图解析与渲染** — 若上一步存在非空 `ModelAndView`，通过 `ViewResolver` 解析视图并渲染输出；`@ResponseBody` 场景直接跳过此步
+7. **执行拦截器完成** — 对所有 **`preHandle()` 返回 `true` 的拦截器**倒序执行 `HandlerInterceptor#afterCompletion()`（无论 Controller 是否抛异常都会执行，用于清理资源、记录耗时与异常）
+8. **返回响应** — 经过 Filter 链后置逻辑，将 `HttpServletResponse` 返回给客户端
 
 ### HandlerMapping 的匹配规则
 
@@ -82,10 +84,16 @@ public class AuthInterceptor implements HandlerInterceptor {
 **多个拦截器的执行顺序：**
 
 ```
-preHandle1 → preHandle2 → Controller → postHandle2 → postHandle1 → afterCompletion2 → afterCompletion1
+全部通过：
+  preHandle1 → preHandle2 → Controller（@ResponseBody 在此由 HandlerAdapter 写出）
+  → postHandle2 → postHandle1 → afterCompletion2 → afterCompletion1
+
+若 preHandle2 返回 false：
+  preHandle1 (true) → preHandle2 (false) → 中断（不执行 Controller 和 postHandle）
+  → 仅执行 afterCompletion1（只对 preHandle 返回 true 的拦截器逆序回调）
 ```
 
-前置正序执行，后置和完成倒序执行（类似栈）。
+前置正序执行，后置和完成倒序执行（类似栈），且 `afterCompletion` **只针对 `preHandle` 返回 `true` 的拦截器**触发。
 
 ## 参数绑定
 
@@ -194,7 +202,7 @@ public class GlobalExceptionHandler {
 
 ### Q1: DispatcherServlet 的工作流程？
 
-请求到达 DispatcherServlet → HandlerMapping 根据 URL 找到 Controller 方法和拦截器链 → 执行拦截器 preHandle → HandlerAdapter 调用 Controller（处理参数绑定）→ 执行拦截器 postHandle → 处理返回值（@ResponseBody 走 HttpMessageConverter 转 JSON，否则走 ViewResolver）→ 执行拦截器 afterCompletion → 返回响应。
+请求先经 Filter 链进入 `DispatcherServlet` → `HandlerMapping` 匹配 `HandlerExecutionChain`（Controller + 拦截器链）→ 正序执行 `Interceptor#preHandle()`（任一返回 `false` 即中断，仅对已返回 `true` 的拦截器逆序触发 `afterCompletion()`）→ `HandlerAdapter` 完成参数绑定、校验并调用 Controller（若是 `@ResponseBody`，在 `HandlerAdapter` **内部**直接经 `HttpMessageConverter` 序列化并写出响应，早于 `postHandle`）→ 倒序执行 `postHandle()` → 若有视图则由 `ViewResolver` 渲染 → 对所有 `preHandle` 返回 `true` 的拦截器倒序执行 `afterCompletion()` → 经 Filter 返回响应。
 
 ### Q2: @Valid 和 @Validated 的区别？
 
