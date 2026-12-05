@@ -21,7 +21,8 @@ title: Go 基础
 | **Go 1.21** | 2023 | min/max/clear 内置、structured logging（slog）|
 | **Go 1.22** | 2024 | **for-range 语义修复**（每次新变量）、`http.ServeMux` 路由增强 |
 | **Go 1.23** | 2024.8 | **🔥 Range-over-func 迭代器** + 增强 GC |
-| **Go 1.24** | 2025.2 | **泛型类型别名 GA**、Swiss Table map（更快 30%）|
+| **Go 1.24** | 2025.2 | **泛型类型别名 GA**、基于 Swiss Table 的内置 map 实现 |
+| **Go 1.25** | 2025.8 | **容器感知 `GOMAXPROCS`**（默认读取 Linux cgroup CPU 限额） |
 
 ::: warning ⚠️ 2026 主流版本
 
@@ -67,16 +68,16 @@ var i int = 42
 var f float64 = float64(i)     // ★ Go 没有隐式转换
 ```
 
-### 2. 数组 / 切片 / Map（必背）
+### 2. 数组 / 切片 / Map
 
 ```go
 // 数组（定长，值类型）
 var arr [5]int = [5]int{1, 2, 3, 4, 5}
 arr2 := [...]int{1, 2, 3}             // 让编译器算长度
 
-// Slice（动态数组，引用类型）
+// Slice（动态数组，底层为 ptr + len + cap 结构体）
 s := []int{1, 2, 3}
-s = append(s, 4, 5)                   // ★ append（返回新 slice）
+s = append(s, 4, 5)                   // ★ append（返回新 slice header）
 s2 := make([]int, 0, 100)              // 长 0、容量 100
 
 // Slice 关键属性
@@ -87,16 +88,11 @@ s[1:3]                                 // [s[1], s[2]]
 s[:2]                                  // [s[0], s[1]]
 s[2:]                                  // 从 s[2] 到末尾
 
-// ⚠️ 共享底层数组陷阱
-a := []int{1, 2, 3, 4, 5}
-b := a[1:3]                            // b 共享 a 的底层
-b[0] = 99                              // ★ a[1] 也变 99
-
-// ✅ 安全拷贝
-c := slices.Clone(a)                    // Go 1.21+
+// ✅ 安全拷贝（彻底脱离原底层数组）
+c := slices.Clone(s)                    // Go 1.21+
 // 或
-c := make([]int, len(a))
-copy(c, a)
+c2 := make([]int, len(s))
+copy(c2, s)
 
 // Map
 m := map[string]int{"a": 1, "b": 2}
@@ -104,6 +100,48 @@ m["c"] = 3
 v, ok := m["a"]                        // ★ ok 判断 key 是否存在
 delete(m, "a")
 for k, v := range m { ... }            // ★ 遍历顺序随机
+```
+
+#### 可运行反例：Slice 共享底层数组与 `append` 扩容分叉
+
+子切片 `parent[low:high]` 默认继承从 `low` 到原底层数组末尾的全部剩余容量（`cap = cap(parent) - low`）。当 `len(sub) < cap(sub)` 时，`append(sub, x)` 不会分配新数组，而是**直接覆写父切片后面的槽位**；一旦后续 `append` 超出 `cap(sub)` 触发扩容，子切片就会悄悄切到新数组上，与父切片“分叉”——前半段互相污染、后半段互不感知，是 Go 面试与线上排障的经典隐患。
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+func main() {
+	// 1. 反例：二索引切片保留了父切片尾部容量，append 会静默篡改父切片
+	parent := []int{10, 20, 30, 40}
+	sub := parent[1:3] // 元素 [20, 30]，len=2，cap=3（尾部还连着 parent[3]）
+
+	sub = append(sub, 99) // 未超 cap，直接覆写 parent[3]！
+	fmt.Println("after 1st append -> parent:", parent, "sub:", sub)
+	// 输出: parent: [10 20 30 99]  sub: [20 30 99]
+
+	// 2. 扩容分叉：再次 append 超出 cap=3，sub 分配新底层数组并脱离 parent
+	sub = append(sub, 100)
+	sub[0] = 777 // 只改新数组，不再影响 parent[1]
+	fmt.Println("after growth    -> parent:", parent, "sub:", sub)
+	// 输出: parent: [10 20 30 99]  sub: [777 30 99 100]
+
+	// 3. 隔离 append 写入：三索引切片 s[low:high:max] 把 cap 锁死为 high-low
+	base := []int{10, 20, 30, 40}
+	safe := base[1:3:3]     // len=2, cap=2（full slice expression）
+	safe = append(safe, 88) // 首次 append 即触发独立扩容，不篡改 base[3]
+	fmt.Println("three-index     -> base:", base, "safe:", safe)
+	// 输出: base: [10 20 30 40]  safe: [20 30 88]
+
+	// 注意：三索引切片仅隔离 append 越界写；若还要避免 safe[0] = ... 改动原元素，直接 Clone
+	isolated := slices.Clone(base[1:3])
+	isolated[0] = -1
+	fmt.Println("cloned          -> base:", base, "isolated:", isolated)
+	// 输出: base: [10 20 30 40]  isolated: [-1 30]
+}
 ```
 
 ### 3. struct 与方法
@@ -234,9 +272,9 @@ c(); c(); c()                           // 1, 2, 3
 ### 6. 控制流
 
 ```go
-// if 可以有初始化语句
-if v, err := compute(); err == nil {
-    fmt.Println(v)
+// if 可以有初始化语句（与上文 compute() 的 3 个返回值一一对应）
+if x, y, err := compute(); err == nil {
+    fmt.Println(x, y)
 }
 
 // for（唯一的循环语句）
@@ -387,10 +425,23 @@ strings.Join([]string{"a","b"}, "-")
 strconv.Itoa(42)                         // int → string
 strconv.Atoi("42")                       // string → int
 
-// os / io / bufio
-file, err := os.Open("data.txt")
-scanner := bufio.NewScanner(file)
-for scanner.Scan() { fmt.Println(scanner.Text()) }
+// os / io / bufio（务必检查 Open 错误、关闭文件句柄以及 scanner.Err()）
+func readLines(path string) error {
+    file, err := os.Open(path)
+    if err != nil {
+        return err
+    }
+    defer file.Close()
+
+    scanner := bufio.NewScanner(file)
+    for scanner.Scan() {
+        fmt.Println(scanner.Text())
+    }
+    if err := scanner.Err(); err != nil {
+        return err
+    }
+    return nil
+}
 
 // encoding/json
 json.Marshal(obj)                        // → []byte

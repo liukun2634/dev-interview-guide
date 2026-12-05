@@ -29,10 +29,10 @@ title: Bloom Filter 与变种
 | 操作 | 流程 | 复杂度 |
 |------|------|--------|
 | **add(x)** | 用 k 个独立 hash 函数算出 k 个位置，全部置 1 | O(k) |
-| **contains(x)** | 算出 k 个位置，**全部为 1** → "可能存在"；**任一为 0** → "绝对不存在" | O(k) |
+| **contains(x)** | 算出 k 个位置，**全部为 1** → "可能存在"；**任一为 0** → "不在当前已完整写入的集合中" | O(k) |
 | **delete(x)** | **❌ 不能删** —— 多个元素可能共享同一 bit | — |
 
-### 假阳率推导（必背公式）
+### 假阳率推导
 
 ```
 m = 位数组长度
@@ -63,16 +63,17 @@ k = hash 函数数量
 | 1 亿 | 0.01% | 1.92 G bit | 14 | **240 MB** |
 | 10 亿 | 1% | 9.6 G bit | 7 | **1.2 GB** |
 
-> **对比 HashSet**：1 亿 String key（平均 16 字节）≈ **3-5 GB**（含 Java 对象头 / 引用 / HashMap.Entry 开销）。**Bloom Filter 省 25-40 倍**。
+> **对比 HashSet**：1 亿个 Java `String` key 除了字符数据外，还要承担对象头、数组引用与 `HashMap.Node` 等元数据开销，内存常在数 GB 量级；同等元素规模下 Bloom Filter 通常能节省一个数量级以上的内存（具体节省比例取决于 key 长度、目标假阳率与运行时内存布局）。
 
 ---
 
 ## Java 实现：从原理到生产
 
-### 实现 1：手撸版（面试白板）
+### 实现 1：手撸版（仅限单线程演示）
 
 ```java
 public class BloomFilter {
+    // ⚠️ 注意：java.util.BitSet 非线程安全！多线程并发 add() 会因读-改-写覆盖丢位，导致业务假阴性
     private final BitSet bits;
     private final int m;          // bit 数组长度
     private final int k;          // hash 函数数量
@@ -96,7 +97,7 @@ public class BloomFilter {
     public boolean mightContain(String key) {
         for (int i = 0; i < k; i++) {
             int idx = Math.floorMod(hashFunctions[i].hash(key), m);
-            if (!bits.get(idx)) return false;    // ★ 一个 0 → 绝对不存在
+            if (!bits.get(idx)) return false;    // ★ 任一 bit 为 0 → 未完整写入当前位图
         }
         return true;                              // 可能存在
     }
@@ -120,6 +121,23 @@ public class BloomFilter {
     interface HashFunction { int hash(String key); }
 }
 ```
+
+::: warning ⚠️ `java.util.BitSet` 非线程安全 —— 并发写会丢位产生假阴性
+`BitSet.set(idx)` 底层是对普通 `long[]` 执行非原子的读-改-写（`words[i] |= mask`），既无互斥也不保证跨线程可见性。若多线程并发调用 `add()`，两个线程同时修改同一个 64 位字的不同 bit 时可能互相覆盖，导致部分 bit 丢失，进而让**已经插入成功的元素**在后续 `mightContain()` 中返回 `false`（并发导致的业务假阴性）。多线程生产环境必须：
+1. 加外部同步（如读写锁，适合读远多于写）；或
+2. 采用**分段 `AtomicLongArray` + CAS 循环**按 64 位字原子置位（这也是 Guava `LockFreeBitArray` 的实现方式）：
+```java
+// AtomicLongArray 原子置位核心逻辑（无锁避免并发丢位）
+int wordIdx = bitIndex >>> 6;
+long bitMask = 1L << (bitIndex & 63);
+long oldVal, newVal;
+do {
+    oldVal = data.get(wordIdx);
+    newVal = oldVal | bitMask;
+    if (oldVal == newVal) break;
+} while (!data.compareAndSet(wordIdx, oldVal, newVal));
+```
+:::
 
 ::: tip 💡 双哈希技巧（Kirsch-Mitzenmacher，2006）
 可以在合适的哈希与参数条件下，通过 `h_i(x)=h1(x)+i*h2(x)` 获得与独立哈希相同的渐近假阳率，并减少哈希计算。它不代表生成的 k 个值真的相互独立，也不保证总性能固定提升 k 倍。上面的接口示意在每个函数内重复计算 h1、h2；实际实现应在一次 add / query 中预先计算两者，再循环组合，且要明确整数回绕与取模规则。`MurmurHash3` 还需要所选库对应的导入和 API，不是 JDK 内置类。
@@ -176,9 +194,9 @@ bf.contains("user:999");
 ```java
 @GetMapping("/users/{id}")
 public User get(@PathVariable String id) {
-    // 1. 布隆挡一层（1ms 内 ）
+    // 1. 布隆挡一层（前提：与 DB 写入可靠同步、底层位图线程安全，否则可能误拒新数据）
     if (!bloomFilter.mightContain(id)) {
-        return User.notFound();              // ★ 绝对不存在，直接拒绝
+        return User.notFound();
     }
     // 2. 查缓存（10ms 内）
     User u = redis.get("user:" + id);
@@ -194,7 +212,7 @@ public User get(@PathVariable String id) {
 
 ---
 
-## Bloom Filter 三大变种（2026 面试必背）
+## Bloom Filter 三大变种 {#bloom-filter-三大变种-2026-面试必背}
 
 ### 变种 1：Counting Bloom Filter（支持删除）
 
@@ -307,11 +325,13 @@ Counting / Cuckoo 删除必须确认元素确实已插入且尚未删除，不�
 
 ### Q1: Bloom Filter 的原理和复杂度？
 
-**结构**：长度 m 的 bit 数组 + k 个独立 hash 函数。**add(x)**：用 k 个 hash 算出 k 个位置全部置 1。**contains(x)**：k 个位置**全为 1** 才返回"可能存在"；**任一为 0** 必然返回"绝对不存在"。**复杂度**：插入 / 查询都是 **O(k)**——k 通常是 7-14，**近似 O(1)**。**空间**：远低于 HashSet——1 亿元素 0.1% FPR 仅 180 MB。
+**结构**：长度 m 的 bit 数组 + k 个独立 hash 函数。**add(x)**：用 k 个 hash 算出 k 个位置全部置 1。**contains(x)**：k 个位置**全为 1** 才返回“可能存在”；**任一为 0** 则说明该元素未完整写入当前位图。**复杂度**：插入 / 查询都是 **O(k)**——k 通常是 7-14，**近似 O(1)**。**空间**：显著低于在内存中保存完整 key 的 HashSet（例如 1 亿元素、0.1% 目标 FPR 的纯位图理论大小约 180 MB）。
 
-### Q2: Bloom Filter 有没有"假阴"（漏报）？为什么？
+### Q2: Bloom Filter 有没有“假阴”（漏报）？“不存在”是不是 100% 可信？
 
-**没有假阴，只有假阳**。**逻辑**：① 假阴 = "实际存在但 contains 返回 false" → 不可能，因为 add 时所有 k 个 bit 都被置 1，contains 时如果有任何一个 bit 为 0 说明从未被任何元素置 1，即一定没插入过；② 假阳 = "实际不存在但 contains 返回 true" → 可能，多个元素的 hash 位置碰撞导致 k 个 bit 都恰好被其他元素置 1。**结论**：Bloom Filter 的"绝对不存在"是 100% 可信的，所以适合"先用它挡一层"的过滤场景。
+要区分**数学模型**与**工程系统**两层：
+- **数学/数据结构层面**：在元素已完整写入、无位丢失且不支持删除（无清零）的前提下，标准 Bloom Filter **不会产生假阴性**，只会产生假阳性（多个元素的哈希碰撞把对应 k 个 bit 都置 1）。
+- **业务/工程层面**：**不能笼统宣称“返回 `false` 就 100% 业务不存在”**。生产中至少四类情况会造成**业务层假阴性（误杀真实数据）**：① 数据库新增记录后尚未同步（或异步同步失败）写入过滤器；② 使用了非线程安全位图（如多线程并发写 `java.util.BitSet`）导致读-改-写丢位；③ 服务重启恢复了过时的旧快照，或双缓冲重建期间漏录增量写；④ 变种过滤器误删元素或计数器饱和后递减。因此线上用作前置拦截时，必须同时设计同步一致性、原子位图（或集中式 RedisBloom）与重建补偿机制。
 
 ### Q3: 怎么选 m 和 k？
 

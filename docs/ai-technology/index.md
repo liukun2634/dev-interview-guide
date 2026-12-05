@@ -155,5 +155,5 @@ LLM 推理（以因果 Transformer 自回归生成作示例）
 | **Prefill vs Decode** | Prefill 并行处理输入（常偏计算密集）；Decode 逐 Token 自回归生成（低批量时常偏显存带宽密集），需结合 TTFT/TPOT 分别定位 | [推理优化](./inference-optimization) |
 | **MHA vs GQA / MQA / MLA** | 通过共享或低维压缩 K/V 降低 KV Cache 显存占用与访存带宽压力，具体表达力需结合架构评估 | [LLM 原理](./llm-fundamentals#transformer-架构) |
 | **LoRA vs 全量微调** | LoRA 冻结基座训练低秩增量，显存与切换成本低；全量微调更新全部权重，适合大规模分布改造，效果取决于数据与任务 | [模型训练](./model-training) |
-| **RLHF (PPO) vs DPO vs GRPO** | RLHF 需显式奖励模型与 Critic；DPO 用离线偏好对直接优化；GRPO 用组内相对优势省去 Critic，常与可验证奖励（RLVR）结合 | [对齐与安全](./evaluation-and-alignment) |
+| **RLHF (PPO) vs DPO vs GRPO** | 典型 Reward Model + PPO 路线的 RLHF 需显式奖励模型与 Critic/Value 模型（Critic 并非所有 RLHF 或偏好优化方法的必需组件）；DPO 用离线偏好对直接优化策略；GRPO 用组内相对优势省去 Critic，常与可验证奖励（RLVR）结合 | [对齐与安全](./evaluation-and-alignment) |
 | **单模型调用 vs 复合 AI 系统** | 路由/检索/验证可分离优化，也增加延迟和故障面；每个新增组件都应由离线/在线 Evals 证明收益 | [前沿趋势](./ai-trends) · [AI 评估](./ai-evaluation) |

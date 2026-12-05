@@ -164,10 +164,14 @@ spec:
 {{- printf "%s-%s" .Release.Name .Chart.Name | trunc 63 | trimSuffix "-" -}}
 {{- end }}
 
-{{- define "my-app.labels" -}}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
+{{- define "my-app.selectorLabels" -}}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "my-app.labels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
+{{ include "my-app.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
@@ -175,7 +179,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 ---
 
-## Helm 常用命令（生产必背）
+## Helm 常用命令 {#helm-常用命令-生产必背}
 
 ```bash
 # === Repository 管理 ===
@@ -207,8 +211,8 @@ helm get values my-release                                    # 当前生效的 
 helm get manifest my-release                                  # 渲染后的实际 YAML
 
 # === 卸载 ===
-helm uninstall my-release                                     # 删除 release（保留 history）
-helm uninstall my-release --keep-history                      # 显式保留
+helm uninstall my-release                                     # 默认删除 release 及全部历史记录（不保留 history）
+helm uninstall my-release --keep-history                      # 仅在显式加 --keep-history 时保留历史（可用于后续 rollback）
 ```
 
 ::: tip 💡 CI/CD 黄金命令

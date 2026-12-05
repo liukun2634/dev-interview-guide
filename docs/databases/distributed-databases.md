@@ -19,16 +19,16 @@ title: 分布式数据库（NewSQL）
    ✅ ACID + SQL
    ❌ 单机扩展上限：~ 千万行/单表，~ 5K QPS
 
-第 2 代：NoSQL（MongoDB / Cassandra / DynamoDB）
-   ✅ 横向扩展、超高吞吐
-   ❌ 牺牲 SQL + 牺牲事务（最终一致）
+第 2 代：NoSQL（MongoDB / Cassandra / DynamoDB 等）
+   ✅ 横向扩展、灵活数据模型与高吞吐
+   ❌ 多数以受限查询模型或较窄事务边界（如单分区/有限键集事务）换取扩展性，具体一致性与事务能力因产品而异
 
 第 3 代：NewSQL（TiDB / CockroachDB / Spanner / OceanBase / YugabyteDB）
    ✅ SQL + 强一致 + 横向扩展（兼得）
    ❌ 复杂运维 + 跨节点事务成本（10-100ms）
 ```
 
-### NewSQL vs MySQL 分库分表（必背追问）
+### NewSQL vs MySQL 分库分表
 
 | 维度 | **MySQL 分库分表** | **NewSQL（TiDB 等）** |
 |------|---------------|-------------------|
@@ -38,17 +38,17 @@ title: 分布式数据库（NewSQL）
 | **全局二级索引** | ❌ 只能查 shard key | ✅ 原生 |
 | **DDL 不停机** | ❌ 需 gh-ost / pt-osc | ✅ Online DDL |
 | **业务改造** | **每张表都要改**（加 shard key）| **几乎零改造**（兼容 MySQL 协议）|
-| **成本** | 便宜 + 成熟 | **贵 2-5×** + 团队学习曲线 |
+| **成本** | 便宜 + 成熟 | **更高基础设施与学习成本** |
 | **运维门槛** | 中 | 高（K8s / TiUP / 多组件）|
 
-::: warning ⚠️ 选 NewSQL 的关键阈值
+::: warning ⚠️ 何时考虑从单库/分库分表演进到 NewSQL
 
-> ① **数据量超过 10TB** 或 **单表 10 亿行**——MySQL 分库分表力不从心；
-> ② **跨业务 JOIN 频繁**——分库分表代码层拼会崩溃；
-> ③ **不可停机扩容**——电商大促前临时扩容场景；
-> ④ **全球部署 + 强一致**——只有 Spanner / CockroachDB / YugabyteDB 能做。
->
-> **不够痛就别上**：单库百亿数据用 MySQL 分表 + Read Replica 完全可行。
+不要按单一的“10TB / 10 亿行”硬阈值做决定，而要结合工作负载与团队能力综合评估：
+- ① **写吞吐与热点突破单主上限**，且业务需要频繁跨分片事务或跨维度 JOIN，手工分库分表改造代价过高；
+- ② **在线弹性扩缩容**成为刚需（如大促或高速增长业务难以承受手动重新分片）；
+- ③ **跨地域强一致与自动容灾**（如 Spanner / CockroachDB / YugabyteDB / OceanBase 的多副本共识）。
+
+如果读写压力可由主库 + 只读副本 + 分区表/归档承接，就不必急于引入分布式 SQL 的跨节点延迟与运维复杂度。
 
 :::
 
@@ -155,9 +155,13 @@ title: 分布式数据库（NewSQL）
    - 写 Primary Row 的 write 列 → 事务成功
    - 异步清理 Secondary Lock
 
-崩溃恢复:
-   - 看 Primary Lock 还在 → 回滚
-   - 看 Primary 已 commit → 完成 Secondary
+冲突与崩溃恢复（Resolve Lock）:
+   - 读写遇到残留 Lock → 按 Lock 中记录的 Primary Key 反查 Primary Row 状态：
+     1. Primary 已有 commit 记录（write 列已落盘）→ 推进提交/清理 Secondary（roll-forward）
+     2. Primary Lock 已消失且无 commit 记录 → 事务已回滚，清理 Secondary Lock
+     3. Primary Lock 仍在 → 不能盲目回滚！必须先检查事务状态、锁 TTL 是否已过期，以及主锁是否仍在活跃写入/续约（心跳）：
+        - TTL 未过期或主事务仍在活跃推进 → 等待或退避，防止误回滚活跃事务
+        - 确认 TTL 已过期且无活跃续约 → 才安全回滚 Primary 并清理 Secondary
 ```
 
 ::: warning ⚠️ Percolator 的代价
@@ -262,9 +266,9 @@ Spanner TrueTime:
 物理基础: GPS + 原子钟 → 时钟误差 < 7ms
 ```
 
-**外部一致性（External Consistency）= 比线性一致更强**：
-- 线性一致：单节点视角顺序
-- 外部一致性：**全球真实时间顺序**
+**线性一致性（Linearizability）vs 外部一致性（External Consistency / Strict Serializability）**：
+- **线性一致性**：针对**单个对象（单键）读写操作**的**跨所有客户端全局实时顺序保证**——一旦写操作在真实时间点完成返回，之后任意客户端发出的读都必须看到该值或更新的值（不是“单节点视角”）。
+- **外部一致性（严格可串行化）**：在线性一致性的实时顺序基础上，覆盖**跨多分片、多对象的分布式事务**——既满足可串行化（Serializability），又保证若事务 $T_1$ 在真实时间上早于 $T_2$ 提交完成，则所有客户端全局观察到的事务序都满足 $T_1 < T_2$。
 
 ### Spanner 局限
 
@@ -354,7 +358,7 @@ public synchronized long nextId() {
 > ② **大幅回拨**：抛异常 + 告警，**人工处理**；
 > ③ **百度 UidGenerator**：workerId 动态分配，回拨容忍度更高；
 > ④ **美团 Leaf-Snowflake**：用 ZK 注册 workerId + 上报时间防回拨；
-> ⑤ **彻底解决**：用 **UUID v7**（RFC 9562 2024）—— 单调递增 + 时间有序 + 抗回拨。
+> ⑤ **现代替代方案**：评估 **UUID v7**（RFC 9562，2024）—— 48 bit Unix 毫秒时间戳前缀 + 随机/可选单调计数器位，免去 `workerId` 协调；但**同毫秒内是否严格单调递增、以及时钟回拨时如何维持单调**，取决于具体生成器是否实现单调计数器子段或逻辑时钟保持策略，并非协议层面自动免疫回拨。
 
 :::
 
@@ -365,14 +369,14 @@ public synchronized long nextId() {
 | 维度 | Snowflake | **UUID v7** |
 |------|----------|-------------|
 | **长度** | 64 bit | 128 bit |
-| **时序** | 毫秒级有序 | **毫秒级有序** |
-| **workerId** | 需配置 + 防冲突 | **不需要**（含随机 74 bit） |
-| **时钟回拨** | 需处理 | **不敏感** |
+| **时序** | 毫秒级有序 | **毫秒级大致有序**（同毫秒严格单调与否取决于生成器是否带单调计数器子段） |
+| **workerId** | 需配置 + 防冲突 | **不需要**（含随机/计数器尾段） |
+| **时钟回拨** | 需处理 | **取决于生成器实现**（纯随机尾段可避碰撞但不保序；需单调计数器/逻辑时钟保持才在回拨时仍单调） |
 | **B+ 树插入** | 友好 | 友好 |
-| **跨语言** | 自己实现 | 标准库（PG 17+ / Java UUID 类）|
+| **跨语言** | 自己实现 | RFC 9562 标准（**PostgreSQL 18** 原生 `uuidv7()`；各语言使用支持 v7 的标准/主流库）|
 | **存储** | 8 byte | 16 byte（多 2 倍）|
 
-**2026 趋势**：新项目**用 UUID v7**（PostgreSQL 17 已原生支持 `uuidv7()`），老项目继续 Snowflake。
+**2026 趋势**：新项目可优先评估 **UUID v7**（**PostgreSQL 18** 已原生支持 `uuidv7()`，选型时核对所用库对同毫秒单调与时钟回拨的实现），已有 64 bit 主键体系的老项目继续 Snowflake。
 
 ---
 
@@ -412,7 +416,7 @@ public synchronized long nextId() {
 >
 > **关键代价**：跨节点事务 **5-20ms**（Percolator 2PC + Raft），运维门槛比 MySQL 高 2-3 倍。业务设计**让事务尽量局部化**。
 >
-> **2024-2026 趋势**：**TiDB 集成向量索引**（8.0），**OceanBase 全 HTAP**，**UUID v7 替代 Snowflake**（PG 17 原生支持，无回拨问题）。
+> **2024-2026 趋势**：**TiDB 集成向量索引**（8.0），**OceanBase 全 HTAP**，**UUID v7 逐步替代 Snowflake**（**PostgreSQL 18** 原生支持 `uuidv7()`，免 `workerId` 分配；同毫秒严格单调与时钟回拨行为仍取决于具体生成器实现）。
 
 ---
 

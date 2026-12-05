@@ -29,6 +29,7 @@ title: 系统设计实战题
 | 短视频推荐 | [抖音推荐流](./tiktok-feed) | 召回、排序与反馈闭环 |
 | 直播 | [抖音直播系统](./live-streaming) | 流媒体传输与互动 |
 | 在线协作 | [飞书协同编辑](./feishu-collab-doc) | 并发编辑与一致性 |
+| 云存储与同步 | [网盘与大文件分片同步](./cloud-drive-sync) | 内容分块、断点续传、秒传安全、冲突与 GC |
 | AI 基础设施 | [大模型推理服务设计](./llm-inference-service) | 调度、缓存与成本 |
 | AI 应用 | [向量数据库与 RAG 系统设计](./vector-db-rag) | 检索、权限与评估 |
 | ML 平台 | [实时特征平台设计](./feature-store) | 特征一致性与时效 |
@@ -39,6 +40,7 @@ title: 系统设计实战题
 |------|------|
 | 高并发 / 削峰 | [双十一洪峰](./double-eleven-spike)、[微信红包](./wechat-red-packet) |
 | 消息 / IM | [微信消息系统](./wechat-messaging)、[飞书协同编辑](./feishu-collab-doc) |
+| 云存储 / 同步 | [网盘与大文件分片同步](./cloud-drive-sync) |
 | Feed 流 / 推荐 | [微信朋友圈](./wechat-moments)、[抖音推荐流](./tiktok-feed) |
 | 支付 / 分布式事务 | [支付宝支付](./alipay-payment)、[阿里库存系统](./inventory-system) |
 | 金融 / 交易 / 撮合 | [证券交易系统](./trading-system)（另可参考算法章节的 [撮合引擎手撕](../../data-structures-and-algorithms/tree/matching-engine)） |

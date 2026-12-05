@@ -106,6 +106,32 @@ Context Rot 描述的是长上下文中信息利用能力可能退化，不是�
 
 服务端保存历史与 Prompt Cache 是不同能力。以 [Claude Message Threads](https://platform.claude.com/docs/en/build-with-claude/message-threads) 为例，文档将其定义为短期、best-effort 的会话保留，应用仍需维护自己的历史和重放路径；它也不自动启用 Prompt Cache。其他供应商的会话、保留期限和压缩接口不应直接套用这一契约。
 
+恢复状态机必须严格遵守**“先对账外部副作用终态 → 再修复历史与重建上下文 → 最后才恢复或重建模型会话”**的顺序，避免在退款结果未知时就把用户请求重放一遍：
+
+```mermaid
+stateDiagram-v2
+    state "鉴权并获取任务租约" as LockTask
+    state "1. 对账外部副作用终态 (reconcile)" as Reconcile
+    state "2. 补齐工具调用与结果 (repair-history)" as Repair
+    state "3. 重建最新上下文快照 (rebuild-context)" as Rebuild
+    state "4. 恢复或重建模型会话 (replay / continue)" as Resume
+    state "停止自动续接并转人工 (stop)" as Stop
+
+    [*] --> LockTask
+    LockTask --> Reconcile: 原操作 in-flight 或 unknown
+    LockTask --> Stop: 无持久化历史
+    LockTask --> Repair: 操作已终态但缺工具结果
+    LockTask --> Rebuild: 历史完整但快照版本过期
+    LockTask --> Resume: 历史与上下文版本一致
+
+    Reconcile --> Reconcile: 下游仍在途，等待退避对账
+    Reconcile --> Stop: 无持久化历史或对账超限
+    Reconcile --> Repair: 确认终态，写入可信账本
+    Repair --> Rebuild: 补全调用关联，刷新 historyRevision
+    Rebuild --> Resume: 新快照追平最新 historyRevision
+    Resume --> [*]: 会话 ready 则 continue，expired 则 replay
+```
+
 ### 沿着一次退款恢复
 
 1. **先锁定同一业务任务。** 恢复请求通过用户、租户和任务 ID 重新鉴权，Worker 使用租约或版本检查避免两个恢复进程同时推进。

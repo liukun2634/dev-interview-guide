@@ -10,15 +10,15 @@ title: Python 基础
 本页覆盖 **Python 基础语法**：版本演进、数据类型（list/tuple/dict/set + 推导式 / 生成器表达式）、可变 vs 不可变、字符串 + f-string、OOP（classmethod/staticmethod/property/abstract）、dataclass、装饰器、生成器与迭代器、上下文管理器、异常 + ExceptionGroup、match 模式匹配（3.10+）。GIL / asyncio 见 [Python 并发](./python-concurrency)；类型 + FastAPI 见 [Python 现代特性](./python-modern-features)；工程实战见 [Python 工程实战](./python-engineering)；AI 生态见 [Python 生态](./python-ecosystem)。
 :::
 
-## Python 版本演进（必背时间线）
+## Python 版本演进 {#python-版本演进-必背时间线}
 
 | 版本 | 年份 | 关键变化 |
 |------|------|---------|
-| **Python 2.7** | 2010 EOL 2020 | 已死，仍有遗留代码 |
+| **Python 2.7** | 2010 EOL 2020 | 已停止维护，仅偶见于遗留系统 |
 | **Python 3.7** | 2018 | f-string、dataclass、async 完善 |
 | **Python 3.9** | 2020 | 类型语法简化（`list[int]` 替代 `List[int]`）|
 | **Python 3.10** | 2021 | **结构化模式匹配** match/case |
-| **Python 3.11** | 2022 | **性能提速 25%**（adaptive interpreter）、异常组 |
+| **Python 3.11** | 2022 | **自适应特化解释器（官方基准在多数纯 Python 负载上显著提速）**、异常组 |
 | **Python 3.12** | 2023 | f-string 增强、类型参数简化、`Self` 类型 |
 | **Python 3.13** | 2024.10 | **🚀 Free-Threaded（可关 GIL）+ JIT 实验性** |
 | **Python 3.14** | 2025.10 | Free-Threaded 改进、defer/with 增强 |
@@ -46,14 +46,14 @@ b = True                  # bool
 s = "hello"               # str（不可变）
 none = None
 
-# 集合（必背 4 种）
+# 常用容器（4 种核心类型）
 lst = [1, 2, 3]                          # list（动态数组）
 tup = (1, 2, 3)                          # tuple（不可变）
 dct = {"a": 1, "b": 2}                   # dict（哈希表，3.7+ 保持插入顺序）
 st = {1, 2, 3}                           # set（去重）
 fz = frozenset([1, 2, 3])                # 不可变 set
 
-# 推导式（必背）
+# 推导式
 squares = [x**2 for x in range(10)]
 evens = [x for x in range(20) if x % 2 == 0]
 d = {x: x**2 for x in range(5)}
@@ -64,7 +64,7 @@ gen = (x**2 for x in range(1_000_000))   # ★ 不一次性算出
 sum(x**2 for x in range(1_000_000))      # 流式计算
 ```
 
-### 2. 可变 vs 不可变（必背）
+### 2. 可变 vs 不可变
 
 ```python
 # 不可变: int / float / bool / str / tuple / frozenset
@@ -123,7 +123,7 @@ s.split(', ')                             # ['Hello', 'World']
 s.replace('l', 'L')                       # 'HeLLo, WorLd'
 s.startswith('Hello')                     # True
 
-# f-string（必背，3.6+）
+# f-string（3.6+）
 name = "Alice"
 age = 30
 f"Hello {name}, age {age}"
@@ -210,11 +210,12 @@ class Point:
 # 现代替代品: Pydantic v2（含运行时校验）
 ```
 
-### 6. 装饰器（Decorator，必背）
+### 6. 装饰器（Decorator）
 
 ```python
 import functools
 import time
+from dataclasses import dataclass
 
 # 函数装饰器
 def timing(func):
@@ -249,11 +250,16 @@ def retry(times: int = 3):
 @retry(times=5)
 def unreliable_api(): ...
 
-# 类装饰器
-@dataclass                                 # ★ 内置
-@functools.lru_cache(maxsize=128)          # ★ 缓存（自动 LRU）
+# 类装饰器（@dataclass 只能装饰 class，不能装饰普通函数）
+@dataclass
+class TaskConfig:
+    name: str
+    retries: int = 3
+
+# 内置函数装饰器（LRU 缓存）
+@functools.lru_cache(maxsize=128)
 def fib(n: int) -> int:
-    return n if n < 2 else fib(n-1) + fib(n-2)
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
 ```
 
 ### 7. 生成器与迭代器
@@ -369,8 +375,8 @@ def handle(obj):
             return f"list head={first}"
         case {"name": name, "age": age}:           # 字典模式
             return f"person {name}/{age}"
-        case User(name=name) if age >= 18:         # 类模式
-            return f"adult {name}"
+        case User(name=name, age=age) if age >= 18: # 类模式：必须显式绑定 age 才能在 guard 中使用
+            return f"adult {name} ({age})"
         case _:
             return "unknown"
 ```

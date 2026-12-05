@@ -99,6 +99,36 @@ HTTPS、安全上下文与麦克风授权是浏览器接入的前提。还需处
 
 发送了取消请求不等于取消成功。对旧预约已经成功、但结果晚到的情况，应保存业务结果并按新要求走明确的更改流程；不能因为语音轮次过期就丢弃外部副作用记录。
 
+下面的带时间戳时序展示了典型的打断竞态：客户端和语音层可以在百毫秒内掐断旧音频，但下游已经落地的预约/扣款并不会自动回滚，迟到结果必须进入对账账本：
+
+```mermaid
+sequenceDiagram
+    participant User as "用户"
+    participant Client as "音频客户端"
+    participant Voice as "语音会话"
+    participant Backend as "Agent 后端"
+    participant Downstream as "预约/扣款系统"
+
+    Note over User,Downstream: T=0.0s 旧轮次 R1：已触发 15:00 预约/扣款并开始播报
+    Backend->>Downstream: T=0.2s create_booking(op_id=op-1, 15:00)
+    Voice-->>Client: T=0.4s 推送 R1 TTS 音频流（正在播放）
+
+    User->>Client: T=1.2s 语音打断 Barge-in："等一下，改到四点！"
+    Client->>Client: T=1.25s 清空本地播放缓冲，标记 R1 interrupted
+    Client->>Voice: T=1.3s 上报打断事件与已听进度（仅播到 0.8s）
+    Voice->>Voice: T=1.35s 取消 R1 剩余 TTS 与文本生成，切入新轮次 R2
+
+    Note over Backend,Downstream: T=1.5s 状态竞争：取消语音生成 ≠ 撤回已在途的下游写入
+    Downstream-->>Backend: T=1.6s op-1 迟到返回：成功（booking_id=bk-99，已扣款/占位）
+    Backend->>Backend: T=1.65s 严禁丢弃迟到终态！按 op-1 记入业务账本
+
+    Voice->>Backend: T=1.8s 转发 R2 新意图："改到 16:00"
+    Backend->>Backend: T=1.85s 对账发现 bk-99 已生效，禁止直接重复下单
+    Backend-->>Voice: T=1.9s 返回已验证状态：15:00 已成功，需走改签/取消
+    Voice-->>Client: T=2.1s 推送 R2 新音频（旧 R1 残包由 responseId 过滤丢弃）
+    Client-->>User: T=2.2s 播报："15:00 预约刚才已完成，需要帮您改签到 16:00 吗？"
+```
+
 ### 不要让旧音频重新响起
 
 应用应关联 session、用户输入轮次、模型 response 和业务 operation。下面是一个仅用于**播放层过滤**的纯 JavaScript 示例，不是供应商事件名，也不负责业务取消：

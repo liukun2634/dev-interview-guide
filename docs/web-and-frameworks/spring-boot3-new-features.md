@@ -7,7 +7,7 @@ title: Spring Boot 3 新特性
 <span class="dig-tag dig-tag--category">Web 与框架</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 高级</span> <span class="dig-tag dig-tag--hot">🔥🔥 高频</span>
 
 ::: tip 💡 核心要点
-Spring Boot 3（2022.11 GA）是 2014 以来**最大断代升级**。核心变化：**JDK 17 强制**、**Jakarta EE 9（`javax → jakarta`）**、**GraalVM Native Image 一等公民**、**虚拟线程（Boot 3.2+）一行开启**、**Observability 重构（Micrometer Observation）**、**ProblemDetail（RFC 9457）**、**Spring AI（2024-2025 重磅）**。2026 主流已到 3.4+。
+Spring Boot 3（2022.11 GA）是面向现代 Java 与云原生的大版本升级。核心变化：**JDK 17 基线**、**Jakarta EE（`javax → jakarta`）**、**GraalVM Native Image / AOT**、**虚拟线程（Boot 3.2+）**、**Observability 重构（Micrometer Observation）**、**ProblemDetail（RFC 9457）**、**CRaC 检查点恢复**与 **Spring AI（2025 年 5 月发布 1.0 GA）**。
 :::
 
 ---
@@ -87,9 +87,9 @@ com.example.OtherAutoConfig
 ### 优势与限制
 
 **优势：**
-- 毫秒级启动（50-100ms vs 传统 2-5s）
-- 内存占用降低 3-5 倍
-- 适合 Serverless（冷启动快）和容器化部署（镜像小）
+- 冷启动时间显著缩短（无类加载与 JIT 预热开销，适合快速拉起）
+- 常驻内存（RSS）通常明显低于传统 JVM 堆 + 元空间组合（具体幅度取决于应用依赖与负载）
+- 适合 Serverless（冷启动敏感）与轻量容器部署
 
 **限制：**
 - 反射需要提前声明（GraalVM 无法分析运行时反射）
@@ -150,16 +150,15 @@ spring:
 
 **不适合：** CPU 密集型计算（虚拟线程在 CPU 计算时没有优势）
 
-### 注意事项
+### 注意事项（区分 JDK 21–23 与 JDK 24+ 边界）
 
 ```java
-// ❌ 避免 synchronized — 会 pin 住载体线程
+// JDK 21–23：避免在 synchronized 内执行阻塞 I/O（会 pin 住载体线程）
 synchronized (lock) {
-    // I/O 操作时载体线程被占用，无法调度其他虚拟线程
-    dbQuery();
+    dbQuery(); // JDK 21–23 下可能阻塞 OS 载体线程，降低并发吞吐
 }
 
-// ✅ 用 ReentrantLock 替代
+// 兼容 JDK 21–23 的稳妥写法：改用 ReentrantLock
 private final ReentrantLock lock = new ReentrantLock();
 lock.lock();
 try {
@@ -169,7 +168,9 @@ try {
 }
 ```
 
-**为什么 synchronized 有问题？** 虚拟线程在 synchronized 块中执行 I/O 时会"pin"住底层的载体线程（OS 线程），导致载体线程无法服务其他虚拟线程。ReentrantLock 不存在这个问题。
+**JDK 版本边界**：
+- **JDK 21–23**：虚拟线程在 `synchronized` 块或同步方法内阻塞（如网络/数据库 I/O）时，会 **pin（钉住）底层载体线程（OS 线程）**，导致该载体线程无法调度其他虚拟线程；高并发阻塞路径建议用 `ReentrantLock` 替代，并配合 `-Djdk.tracePinnedThreads=full` 或 JFR `jdk.VirtualThreadPinned` 事件排查。
+- **JDK 24+（JEP 491: Synchronize Virtual Threads without Pinning）**：已解决绝大多数 Java `synchronized` monitor 导致的 pinning 场景，虚拟线程在 `synchronized` 内阻塞时可正常卸载（unmount）释放载体线程。但调用 JNI/native 方法阻塞或类初始化阻塞时仍可能发生 pinning，且无论哪个版本都要控制下游数据库连接池与锁竞争，避免把 `ThreadLocal` 当作大对象缓存池。
 
 ## 声明式 HTTP 客户端（@HttpExchange）
 
@@ -278,9 +279,9 @@ spring.mvc.problemdetails.enabled=true
 
 可以通过 @ExceptionHandler 返回 ProblemDetail 对象，实现统一且标准化的错误响应。
 
-## Spring AI（2024-2025 重磅新成员）
+## Spring AI（2025 年 1.0 GA） {#spring-ai-2024-2025-重磅新成员}
 
-Spring AI 是 Spring 官方在 2024 年正式 GA 的 AI 集成框架，**让 Java 后端能像调 JPA 一样调 LLM**。2025-2026 年 Java 后端面试**"你怎么在 Spring 里接 LLM？"** 已成为高频问题。
+Spring AI 是 Spring 官方推出的 AI 集成框架，于 **2025 年 5 月正式发布 1.0 GA**，让 Java 后端能够以符合 Spring 习惯的方式接入各类 LLM、向量存储与工具调用。
 
 ### 为什么需要 Spring AI
 
@@ -402,49 +403,41 @@ LLM 会自动识别"查订单状态"意图 → 解析参数 → 调用方法 →
 | **抽象成熟度** | 简洁、Spring 风格 | 概念多（Chain、Agent、Memory 完整移植 LangChain）|
 | **适合** | **Spring Boot 项目首选** | 非 Spring 项目、需要复杂 Chain 编排 |
 
-### 何时不用 Spring AI 直接裸调 SDK
+### 何时不用 Spring AI 直接调原生 SDK
 
 | 场景 | 原因 |
 |------|------|
-| **超高性能需求**（每毫秒延迟敏感）| Spring AI 多一层抽象，~1-2ms 开销 |
-| **使用框架未支持的新特性** | 等 Spring AI 跟进可能要数月 |
-| **极简一次性脚本** | 引入整套 Spring AI 太重 |
+| **对延迟和调用栈极其敏感** | 多一层通用抽象、Advisor 链与对象转换开销（尽管相对模型推理延迟通常很小，极端低延迟路径仍可评估直连） |
+| **需要第一时间使用厂商最新专有能力** | 抽象层适配新协议/新参数通常存在一定滞后 |
+| **极简一次性脚本** | 引入整套 Spring Boot + Spring AI 过重 |
 
-### 面试黄金回答
+### 选型总结
 
-> **"Spring AI 是 2024 GA 的官方 AI 框架，核心抽象是 ChatClient + VectorStore + ToolCallback，让 Java 后端接 LLM 像写 @RestController 一样自然。**关键价值是统一了 OpenAI / Claude / DeepSeek 的差异、把 RAG 抽象成一个 Advisor、Tool Calling 用 @Tool 注解自动注册**。Spring Boot 项目我会用 Spring AI；如果是非 Spring 项目或需要复杂的 Agent 编排，会选 LangChain4j。"**
+Spring AI（2025 年 1.0 GA）的核心价值在于提供 `ChatClient`、`VectorStore`/Advisor、`@Tool` 等统一抽象，降低切换模型厂商和接入 RAG/Tool Calling 的样板成本；已有 Spring Boot/Cloud 体系优先选 Spring AI，非 Spring 项目或需要深度定制链式编排时可对比 LangChain4j 或直接封装厂商 SDK。
 
 详见 [AI 技术 — RAG](../ai-technology/rag) 和 [AI Agent](../ai-technology/ai-agents)。
 
 ## CRaC（Coordinated Restore at Checkpoint）启动加速
 
-**2026 K8s / Serverless 必备**：Spring Boot 3.2+ 官方支持 CRaC，**JVM 启动从秒级到毫秒级**。
+Spring Boot 3.2+ 原生集成 CRaC 生命周期回调，可在支持的 Linux + JDK（如 Azul Zulu / BellSoft Liberica 的 CRaC 构建）上，把已完成启动与预热的 JVM 状态做成快照，缩短后续冷启动时间。
 
 ### 为什么需要 CRaC
 
-| 场景 | 痛点 | CRaC 解决 |
-|------|------|---------|
-| **K8s 滚动发布** | Spring Boot 启动 10-30 秒，N 个副本逐个起来很慢 | 启动从 10 秒 → **50ms** |
-| **Serverless 冷启动** | 每次冷启动 5-15 秒，用户等不及 | 冷启动从 5 秒 → **50-200ms** |
-| **HPA 弹性扩缩** | 应付突发流量来不及拉起新副本 | 秒级扩缩可行 |
-| **CI 自动化测试** | 起 100 个测试实例花数分钟 | 秒级起完 |
+| 场景 | 传统启动痛点 | CRaC 思路 |
+|------|-------------|----------|
+| **K8s 滚动发布 / HPA 扩容** | 常规 JVM 每次启动都要重复类加载、Bean 初始化与 JIT 预热 | 从离线预热后的 checkpoint 直接恢复进程状态，大幅缩短启动与预热窗口 |
+| **Serverless 冷启动** | 冷启动慢、首请求尾延迟高 | 跳过冷启动初始化链路，但受快照体积与磁盘/存储读取速度制约 |
 
 ### CRaC 原理
 
 ```text
-传统启动: JVM 启动 → 类加载 → Bean 初始化 → 应用就绪
-              1-3s        5-10s        2-5s       = 10-20s 总和
-
+传统启动: JVM 启动 → 类加载 → Bean 初始化 → JIT 预热 → 应用稳定
 CRaC:
-  ① 一次性准备阶段（offline）:
-     正常启动应用 → 业务流量预热（warm JIT）→ checkpoint 把整个 JVM 进程序列化到磁盘
-
-  ② 运行阶段:
-     从 checkpoint 文件 restore → 已经"启动好"的 JVM 进程瞬间恢复 → 业务就绪
-     仅需 50-200ms
+  ① 离线准备阶段: 启动应用 → 预热关键路径 → 触发 checkpoint，把 JVM 进程状态持久化
+  ② 运行恢复阶段: 从 checkpoint 恢复已初始化的 JVM 进程，按需重建外部连接后立即对外服务
 ```
 
-底层是 **Linux CRIU（Checkpoint/Restore In Userspace）**——把整个进程的内存、文件描述符、网络连接全部序列化。
+底层依赖 **Linux CRIU（Checkpoint/Restore In Userspace）**，要求在制作快照前关闭外部网络连接、打开的动态文件句柄等不可直接跨环境复用的资源，并在恢复后重新建立。
 
 ### Spring Boot 3 启用 CRaC
 
@@ -458,106 +451,92 @@ CRaC:
 ```
 
 ```bash
-# 1. 用 Azul Zulu / Liberica（支持 CRaC 的 JDK）启动应用
+# 1. 用支持 CRaC 的 JDK（如 Azul Zulu / Liberica CRaC 版）启动应用
 java -XX:CRaCCheckpointTo=./checkpoint -jar app.jar
 
-# 2. 待应用预热完成，触发 checkpoint
+# 2. 待应用预热完成，触发 checkpoint（或使用 Spring Boot -Dspring.context.checkpoint=onRefresh）
 jcmd <pid> JDK.checkpoint
 
-# 3. 之后从 checkpoint 启动
+# 3. 从 checkpoint 恢复启动
 java -XX:CRaCRestoreFrom=./checkpoint
-# ↑ 50-200ms 即可对外服务
 ```
 
 ```java
-// 应用代码处理资源生命周期（连接池、文件句柄等）
+// 自定义 CRaC Resource 的关键要求：
+// 1. 必须向全局上下文注册 Core.getGlobalContext().register(this)（全局上下文持弱引用，Bean 本身须保持强引用）
+// 2. DataSource/连接池没有虚构的 reinit() 方法：常规 Spring Boot 应用应优先使用 Spring 内置的
+//    SmartLifecycle / CRaC 生命周期管理（或 Hikari 允许挂起时的 suspendPool/evict/resumePool，或重建连接池实例）
 @Component
-public class DbResource implements org.crac.Resource {
-    @Override
-    public void beforeCheckpoint(Context<? extends Resource> ctx) {
-        // checkpoint 前关闭 DB 连接（防止 restore 时连接已失效）
-        dataSource.close();
+public class ManagedPoolCracResource implements org.crac.Resource {
+    private final HikariConfig config;
+    private volatile HikariDataSource delegate;
+
+    public ManagedPoolCracResource(HikariConfig config) {
+        this.config = config;
+        this.delegate = new HikariDataSource(config);
+        org.crac.Core.getGlobalContext().register(this); // ★ 必须注册，否则回调不会触发
     }
+
+    public DataSource current() {
+        return delegate;
+    }
+
     @Override
-    public void afterRestore(Context<? extends Resource> ctx) {
-        // restore 后重连
-        dataSource.reinit();
+    public void beforeCheckpoint(org.crac.Context<? extends org.crac.Resource> context) {
+        HikariDataSource ds = this.delegate;
+        if (ds != null && !ds.isClosed()) {
+            ds.close(); // 快照前彻底关闭底层 socket 与连接池线程
+        }
+    }
+
+    @Override
+    public void afterRestore(org.crac.Context<? extends org.crac.Resource> context) {
+        // 恢复后按最新配置重建真实连接池实例（也可用 HikariPoolMXBean 挂起/驱逐/恢复方案）
+        this.delegate = new HikariDataSource(config);
     }
 }
 ```
 
+> **Spring Boot 3.2+ 推荐做法**：业务代码通常无需直接操作 `org.crac.Resource`。Spring Framework 的 `LifecycleProcessor` 已对接 CRaC：在 checkpoint 前自动按阶段停止所有 `SmartLifecycle` Bean（包括嵌入式 Web 服务器、消息监听容器等），restore 后自动重启；标准数据源连接池也可依托框架或驱动提供的 CRaC 适配管理，避免手写脆弱的重连状态机。
+
 ### CRaC vs GraalVM Native Image 对比
 
-| 维度 | **CRaC** | **GraalVM Native** |
-|------|---------|------------------|
-| **启动时间** | 50-200ms | **10-50ms**（更快）|
-| **峰值性能** | **同 JIT** | 不如 JIT（缺动态优化）|
-| **内存占用** | 同 JVM | **减少 50-80%** |
-| **构建时间** | 短 | **长（5-15 分钟）** |
-| **反射/动态代理** | 完全支持 | 需提前注册（运行时反射有限）|
-| **JFR / 监控工具** | 完全支持 | 部分支持 |
-| **依赖兼容** | 兼容所有 Java 库 | 部分库需打补丁 |
-| **适用场景** | **K8s 滚动 / 弹性扩缩** | **Serverless / 资源紧张** |
-
-::: tip 💡 决策
-
-> **CRaC** 是"启动速度+生产兼容性"最佳折中——已有项目几乎不改代码即可用，**首选**。
-> **GraalVM** 适合内存极度敏感（Lambda）或全新构建——但兼容性问题多。
-> 两者都需要 **Azul Zulu / Liberica / GraalVM** 等专门 JDK，OpenJDK 主线尚未集成。
-
-:::
+| 维度 | **CRaC** | **GraalVM Native Image** |
+|------|---------|-------------------------|
+| **冷启动速度** | 快（取决于快照体积与磁盘恢复 I/O） | 极快（本地机器码直接启动） |
+| **峰值吞吐** | 保留完整 JIT 优化与预热状态 | 通常低于充分预热的 JIT（除非配 PGO） |
+| **常驻内存** | 与常规 JVM 接近 | 显著更低（无完整 JVM 运行时开销） |
+| **构建与兼容** | 构建快，兼容绝大多数反射/动态代理库 | 构建耗时长，反射/代理需 AOT 提示，部分库不兼容 |
+| **环境限制** | 强依赖 Linux + CRIU 权限 + 支持 CRaC 的 JDK，且需妥善处理密钥/随机数/时间/连接状态 | 产物为目标平台原生二进制，部署环境限制少 |
+| **典型适用** | 需要高冷启动速度且不愿牺牲 JIT 峰值与库兼容性的 K8s 服务 | 内存严格受限或极短生命周期的 Serverless / CLI |
 
 ## Spring Boot 3.3 / 3.4 新特性速查
 
-**2026 已主流到 3.4+**，能讲出新版本特性是跟得上节奏的强信号。
+3.3 与 3.4 延续了 Boot 3 的启动优化、可观测性与工程体验主线，重点关注以下高价值能力：
 
-### Spring Boot 3.3（2024.5）
-
-| 特性 | 价值 |
-|------|------|
-| **类数据共享（CDS）官方文档化** | 启动提速 30-50%，配合 CRaC 更快 |
-| **服务连接 docker-compose 支持** | 本地开发自动连容器，无需手写 application-local.yml |
-| **OAuth2 / SAML 集成增强** | Spring Security 6.3 一体化 |
-| **SBOM 端点** | actuator/sbom 输出软件物料清单，合规必备 |
-| **新观测指标**（HTTP Client）| RestClient / WebClient 自动出指标 |
-
-### Spring Boot 3.4（2024.11）
-
-| 特性 | 价值 |
-|------|------|
-| **结构化日志支持** | 内置 JSON / GELF / Logstash 格式，无需 Logback 配置 |
-| **更好的虚拟线程兼容**（配合 JDK 24 JEP 491）| synchronized Pinning 问题彻底消失 |
-| **MockMvcTester（流式 API）** | 替代旧 MockMvc，断言更清晰 |
-| **Mockito 5.x** | 默认支持 |
-| **`@HttpExchange` 增强** | 支持 reactive + 错误处理 |
-| **REST client metrics 默认开启** | 无需配置即可获得 P50/P99 |
+| 方向 | 关键特性（3.3 / 3.4） | 工程价值 |
+|------|----------------------|---------|
+| **启动加速** | **CDS（Class Data Sharing）官方文档化与提取命令支持** | 无需换 JDK 发行版即可通过归档类元数据降低重复类加载开销，可与 AOT 组合使用（收益依应用规模实测） |
+| **日志与可观测** | **内置结构化日志（3.4）**、**RestClient/WebClient 指标增强**、**SBOM 端点（3.3）** | 原生支持 ECS / GELF / Logstash JSON 日志格式、默认 HTTP 客户端指标与合规软件物料清单 |
+| **测试与本地开发** | **`MockMvcTester`（3.4，基于 AssertJ 流式断言）**、**Docker Compose Service Connection 增强** | 更清晰的 Web 层断言，本地开发自动对接容器依赖 |
+| **运行时协同** | **虚拟线程适配完善**（搭配 JDK 24 JEP 491 解决绝大多数 `synchronized` pinning） | 在保留同步编程模型的同时更安全地使用虚拟线程 |
 
 ### Spring Modulith（模块化单体）
 
-**2024-2026 新趋势**：微服务"过头"了，回归"**模块化单体（Modular Monolith）**"。
+当团队规模和业务流量还不足以支撑微服务治理成本时，**模块化单体（Modular Monolith）** 提供了清晰的演进路径：
 
 ```java
-// 把单体拆成强边界模块（但仍是单进程）
+// 把单体拆成强边界模块（仍是单进程部署）
 src/main/java/com/example/
   ├── order/          ← Module 1
   │   ├── api/         (跨模块对外接口)
   │   ├── domain/      (聚合根/实体)
   │   └── package-info.java  // @ApplicationModule
   ├── payment/        ← Module 2
-  │   └── ...
   └── shipping/       ← Module 3
 ```
 
-**核心能力**：
-- ✅ **编译期检查模块边界**——不允许 `order` 直接 import `payment.internal.*`
-- ✅ **事件驱动通信**——模块间用 `@ApplicationModuleListener`（取代直接调用）
-- ✅ **自动生成模块文档**（PlantUML / AsciiDoc）
-- ✅ **集成测试只起单个模块**——大幅加速 CI
-
-**何时选模块化单体**：
-- 团队 < 30 人，业务复杂但流量没那么大
-- 想要清晰边界但不想运维 K8s + 服务网格
-- 早期项目想给未来留拆微服务的余地
+**核心能力**：编译期/测试期校验模块边界（阻止直接依赖其他模块内部包）、基于 `@ApplicationModuleListener` 与持久化事件发布表解耦跨模块通信、自动生成模块文档，以及按单模块运行集成测试。团队较小时可先以模块化单体落地清晰边界，未来确有独立扩缩容需求再拆微服务。
 
 详见 [Spring Modulith 官方文档](https://spring.io/projects/spring-modulith)。
 
@@ -565,15 +544,15 @@ src/main/java/com/example/
 
 ### Q1: Spring Boot 3 有哪些重大变化？
 
-四个核心变化：1) Jakarta 迁移（javax → jakarta）；2) GraalVM Native Image 支持（毫秒级启动、低内存）；3) 虚拟线程支持（JDK 21，I/O 密集型服务性能提升）；4) Observability 统一（Micrometer Tracing 替代 Sleuth）。基础要求从 Java 8 提升到 Java 17。
+四个核心变化：1) Jakarta 迁移（`javax` → `jakarta`）与自动配置迁移至 `AutoConfiguration.imports`；2) GraalVM Native Image / AOT 及 CRaC、CDS 等冷启动优化体系；3) 虚拟线程支持（JDK 21+，面向 I/O 密集型服务）；4) Observability 统一（Micrometer Observation / Tracing 替代 Sleuth）以及 `RestClient`、`@HttpExchange`、ProblemDetail 等现代 API。最低要求从 Java 8 提升到 Java 17。
 
 ### Q2: GraalVM Native Image 的优势和限制？
 
-优势：毫秒级启动（50-100ms）、内存降低 3-5 倍、适合 Serverless。限制：反射和动态代理需要预声明、部分库不兼容、构建时间长、峰值性能不如 JIT。适合 Serverless 和轻量微服务，不适合 CPU 密集型长运行服务。
+优势：冷启动快、常驻内存明显低于传统 JVM、产物为单一可执行文件，适合 Serverless、CLI 和资源紧张的轻量服务。限制：反射与动态代理需在构建期通过 AOT 提示预声明、部分老库不兼容、构建耗时长、缺少运行时 JIT 持续优化（峰值吞吐通常不如预热后的 JVM）。适合冷启动和内存敏感场景，不适合长运行计算密集型服务。
 
 ### Q3: 虚拟线程和平台线程的区别？
 
-平台线程 1:1 映射 OS 线程，创建成本高（~1MB），受 OS 限制只能数千个。虚拟线程由 JVM 调度，创建成本极低（~几 KB），可以创建数百万个。适合 I/O 密集型服务。注意避免在虚拟线程中使用 synchronized（会 pin 住载体线程），用 ReentrantLock 替代。
+平台线程 1:1 映射 OS 线程，栈与调度成本高；虚拟线程由 JVM 挂载到少量载体 OS 线程上调度，内存占用极小，适合高并发阻塞式 I/O 场景。注意 JDK 版本边界：**JDK 21–23** 在 `synchronized` 块内阻塞 I/O 会 pin 住载体线程，需用 `ReentrantLock` 替代；**JDK 24（JEP 491）** 已解决绝大多数 monitor pinning 场景，但仍需控制下游连接池并发与避免在 `ThreadLocal` 中缓存大对象。
 
 ## 看到什么就先想到这类
 

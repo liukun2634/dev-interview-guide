@@ -34,8 +34,8 @@ title: 数据仓库与 Lakehouse
 | **存储** | 专有列存格式 | 对象存储 + Parquet | **对象存储 + 表格式（Iceberg / Delta）** |
 | **Schema** | Schema-on-Write（先建表）| Schema-on-Read | **可选** |
 | **ACID** | ✅ | ❌ | ✅（表格式提供）|
-| **Time Travel** | ❌ | ❌ | ✅ |
-| **数据类型** | 结构化 | 结构化 / 半结构化 / 非结构化 | 全支持 |
+| **Time Travel** | 传统数仓通常无；现代云数仓（如 Snowflake / BigQuery）已支持 | ❌（裸文件无表级快照事务） | ✅（Iceberg / Delta 原生支持） |
+| **数据类型** | 结构化（现代云数仓也支持 JSON 等半结构化） | 结构化 / 半结构化 / 非结构化 | 全支持 |
 | **代表** | Snowflake / BigQuery / Redshift | S3 + Hive / Parquet | **Databricks / Apache Iceberg + Trino** |
 | **2026 趋势** | 仍主流 | 已被 Lakehouse 取代 | **新项目首选** |
 
@@ -123,7 +123,7 @@ SELECT * FROM orders WHERE created_at > '2026-06-01';
 > ① **AUTO_SUSPEND**：60 秒无查询自动暂停（不付计算费）
 > ② **AUTO_RESUME**：来查询自动启动
 > ③ **不同业务用不同 VW**（避免抢资源，且独立计费可见）
-> ④ **大查询用大 VW**（线性变快，不更贵——8 倍大跑 1/8 时间，钱一样）
+> ④ **按并行度匹配 VW 规格（而非盲目认为线性扩容一定更省钱）**：高度可并行、或因内存不足发生磁盘 spill 的重查询，升配 VW 可能接近线性提速、总 Credits 持平甚至减少；但受串行算子、数据倾斜、小查询或结果集写出限制的作业不会线性提速，强行升配反而白白放大 Credits 消耗（且每次启动按至少 60 秒计费）
 > ⑤ **物化视图 + Result Cache**（24h 内同查询直接返）
 
 :::
@@ -450,13 +450,17 @@ GRANT SELECT ON COLUMN sales.users.email TO ROLE pii_reader;
 ```
 ClickHouse 存储引擎全家桶
 ├── MergeTree（基础）       — 按 ORDER BY 排序，类似 LSM
-├── ReplacingMergeTree      — 同主键去重（保留最新版本）
+├── ReplacingMergeTree      — 同排序键后台 Merge 时异步去重（不保证写入后立即可见唯一）
 ├── SummingMergeTree        — 同主键自动 SUM 聚合
 ├── AggregatingMergeTree    — 同主键自动聚合（任意函数）
 ├── CollapsingMergeTree     — 状态合并（适合"撤销"语义）
 ├── ReplicatedMergeTree     — ★ 加副本（ZooKeeper 协调）
 └── Distributed             — ★ 不是表，是分布式视图
 ```
+
+::: warning ⚠️ `ReplacingMergeTree` 仅在后台 Merge 时异步去重
+`ReplacingMergeTree` 不会在写入当下校验唯一或合并重复行，而是在后台异步合并分区（Merge）时才按 `ORDER BY` 键保留最新版本。未完成 Merge 或跨分区/跨 Part 期间，同一主键依然会查出多条记录。需要精确唯一视图时，查询侧必须配合 `SELECT ... FINAL`（注意额外 CPU/内存开销）、`argMax(col, version) GROUP BY key` 或业务层聚合，不能假定写入后立即可见唯一。
+:::
 
 #### 三大核心概念
 
@@ -573,7 +577,7 @@ SELECT user_id, COUNT(*) FROM events_all GROUP BY user_id;
 | Tip | 收益 |
 |-----|------|
 | **批量插入 ≥ 1000 行**（默认 max_insert_block_size=1048576） | 单行插入 100 行/秒 → 批量 100 万行/秒（差 1 万倍）|
-| **不要频繁删/更新** | ALTER MUTATIONS 异步 + 重写 part 文件，**生产应改用 ReplacingMergeTree + version 列** |
+| **不要频繁删/更新** | ALTER MUTATIONS 异步 + 重写 part 文件，**生产常用 ReplacingMergeTree + version 列追加写，查询侧配合 `FINAL` / `argMax` 去重** |
 | **避免 GROUP BY 高基数** | 几亿 distinct 内存爆炸；用 `uniqCombined` / `uniqHLL12` 近似函数 |
 | **JOIN 慎用** | 默认 Hash JOIN 把右表全部加载内存；优先 dictionary JOIN 或反规范化 |
 | **物化视图（MATERIALIZED VIEW）** | 写入时自动聚合，查询时直接读结果 |
@@ -632,6 +636,6 @@ SELECT user_id, COUNT(*) FROM events_all GROUP BY user_id;
 - **"嵌入式分析"** → DuckDB
 - **"联邦查询 Hive + S3 + MySQL"** → Trino / Presto
 - **"避免厂商锁定"** → **Iceberg** + 多引擎
-- **"Snowflake 怎么省钱"** → AUTO_SUSPEND + 大 VW 跑大查询 + Result Cache
+- **"Snowflake 怎么省钱"** → AUTO_SUSPEND + 按查询并行度实测匹配 VW + Result Cache
 - **"BigQuery 怎么省钱"** → 必走 partition + cluster，或转 Capacity
 - **"实时 + 离线一套"** → TiDB HTAP / Databricks Lakehouse / 阿里 Hologres

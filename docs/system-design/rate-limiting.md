@@ -192,26 +192,49 @@ public class TokenBucketRateLimiter {
 
 #### 4. 漏桶 (Leaky Bucket)
 
-请求被放入桶中，桶以**固定速率**处理请求。桶满时新请求被拒绝。不管请求到达的速度如何波动，处理速率始终恒定。
+漏桶分为两种容易混淆的工程形态，面试时务必分清：
+- **队列整形型（Leaky Bucket as a Queue，真正的漏桶整形）**：请求先进入**有界 FIFO 队列**（桶），由独立的**恒速调度器/消费线程**以严格固定的时间间隔 $1/\text{leakRate}$ 取出并发送给下游；队列满则拒绝。无论上游突发多猛，下游看到的请求速率都严格恒定。
+- **水表计数型（Leaky Bucket as a Meter / 仅判放行）**：不缓存请求，只在收到请求时按经过的时间扣减“水量”，若 `currentWater < capacity` 就**立即同步放行**。这种写法本质是**固定平均速率限制器**——当桶初始为空时，瞬间涌入 `capacity` 个请求会被一次性立刻放行，**无法实现真正的恒速流量整形**（突发行为实际上等价于令牌桶）。
 
 ```
-请求涌入 ──► ┌─────────────┐
-             │  漏桶         │
-             │  容量=100     │ ──► 以固定速率漏出处理
-             │  当前=45      │     （匀速消费）
-             └──────┬──────┘
-                    │
-              恒定速率流出
+真正的漏桶整形（队列 + 恒速调度）：
+请求涌入 ──► ┌─────────────────────┐   恒速调度器（每 1/leakRate 取出 1 个）
+             │ 有界 FIFO 队列 (桶)  │ ──────────────────────────────────► 下游服务
+             │ 容量=100, 满则拒绝   │      严格匀速流出，无突发穿透
+             └─────────────────────┘
 ```
 
 ```java
-public class LeakyBucketRateLimiter {
-    private final int capacity;       // 桶容量
-    private final double leakRate;    // 每秒漏出速率
+// 1. 真正的漏桶整形：有界队列 + 恒速调度输出（保护脆弱下游）
+public class ShapingLeakyBucket {
+    private final BlockingQueue<Runnable> queue;
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+
+    public ShapingLeakyBucket(int capacity, int requestsPerSecond) {
+        this.queue = new ArrayBlockingQueue<>(capacity);
+        long periodNanos = 1_000_000_000L / requestsPerSecond;
+        // 按固定周期恒速取出并执行任务，实现严格匀速输出
+        scheduler.scheduleAtFixedRate(() -> {
+            Runnable task = queue.poll();
+            if (task != null) {
+                task.run();
+            }
+        }, 0, periodNanos, TimeUnit.NANOSECONDS);
+    }
+
+    public boolean submit(Runnable task) {
+        return queue.offer(task); // 桶满立即拒绝，否则排队等待匀速流出
+    }
+}
+
+// 2. 水表/计数型（仅决定是否立即放行）：本质是固定速率限制器，空桶时仍允许瞬时放行 capacity 个请求
+public class LeakyBucketMeter {
+    private final int capacity;       // 桶容量（可吸收的突发上限）
+    private final double leakRate;    // 每秒漏出速率（长期平均速率）
     private double currentWater;
     private long lastLeakTime;
 
-    public LeakyBucketRateLimiter(int capacity, double leakRate) {
+    public LeakyBucketMeter(int capacity, double leakRate) {
         this.capacity = capacity;
         this.leakRate = leakRate;
         this.currentWater = 0;
@@ -222,24 +245,23 @@ public class LeakyBucketRateLimiter {
         leak();
         if (currentWater < capacity) {
             currentWater += 1;
-            return true;
+            return true;   // 立即放行，并未排队整形
         }
-        return false; // 桶满，拒绝
+        return false;      // 桶满，拒绝
     }
 
     private void leak() {
         long now = System.currentTimeMillis();
         double elapsed = (now - lastLeakTime) / 1000.0;
-        double leaked = elapsed * leakRate;
-        currentWater = Math.max(0, currentWater - leaked);
+        currentWater = Math.max(0, currentWater - elapsed * leakRate);
         lastLeakTime = now;
     }
 }
 ```
 
-**优点：** 输出速率严格恒定，适合对下游调用要求匀速的场景。
+**优点：** 队列型漏桶输出速率严格恒定，适合对下游调用要求匀速的场景（如流量整形、消息匀速消费）。
 
-**缺点：** 无法利用突发处理能力，即使系统空闲也不会提速。
+**缺点：** 队列型漏桶会引入排队延迟且占用队列内存，无法利用突发处理能力；水表型漏桶虽无排队延迟，但不具备恒速整形效果。
 
 #### 四种算法对比
 
@@ -248,28 +270,28 @@ public class LeakyBucketRateLimiter {
 | 固定窗口 | 有突刺 | 低 | 简单 | 简单计数场景 |
 | 滑动窗口 | 较平滑 | 中 | 中等 | Sentinel、Nginx |
 | 令牌桶 | 允许突发 | 高 | 中等 | Guava RateLimiter、API Gateway |
-| 漏桶 | 严格匀速 | 最高 | 中等 | 流量整形、消息队列消费 |
+| 漏桶（队列整形） | 严格匀速（满则拒） | 最高 | 中等 | 流量整形、消息队列匀速消费 |
 
 #### 复杂度与决策矩阵
 
-四个算法不是简单"哪个好"，而是按场景选——这是 2025-2026 年最常被追问的点。
+四个算法不是简单"哪个好"，而是按场景选——这是系统设计面试最常被追问的点。
 
 | 算法 | 时间复杂度 | 空间复杂度 | 状态结构 | 何时**必选** | 何时**不要用** |
 |------|----------|-----------|---------|-----------|-------------|
 | **固定窗口** | O(1) | O(1) 一个计数器 | `count + windowStart` | 监控统计、调用计费 | 严格限流（边界双倍流量问题）|
-| **滑动窗口（日志）** | O(N) 清理过期记录 | O(N) 存每个请求时间戳 | ZSet / List | 精确限流 + 中小流量 | 高 QPS（内存爆炸）|
-| **滑动窗口（计数）** | O(1) 摊还 | O(M) M=窗口分桶数 | 数组桶 | 高 QPS 精确限流 | 需要请求级粒度溯源 |
+| **滑动窗口（日志）** | O(N) 清理过期记录 | O(N) 存每个请求时间戳 | ZSet / List | **严格精确**限流 + 中小流量 | 高 QPS（内存爆炸）|
+| **滑动窗口（计数）** | O(1) 摊还 | O(M) M=窗口分桶数（或 O(1) 两窗加权） | 分桶数组 / 双窗计数 | 高 QPS **分桶加权近似**平滑限流 | 对任意毫秒窗口要求零误差精确溯源 |
 | **令牌桶** | O(1) | O(1) 两个变量 | `tokens + lastRefillTime` | 允许突发的 API 限流 | 严格匀速（如下游脆弱）|
-| **漏桶** | O(1) | O(1) 两个变量 | `water + lastLeakTime` | 流量整形、下游保护 | 用户体验优先（突发被削平）|
+| **漏桶（队列整形）** | O(1) 入队/出队 | O(capacity) 有界队列 | `FIFO Queue + 恒速调度器` | 流量整形、下游保护 | 用户同步低延迟优先（排队增延迟）|
 
 ::: tip 💡 一个例子区分四者
 
 某接口限制 **100 req/min**，瞬间来 200 个请求会怎样？
 
 - **固定窗口**：第 0-59 秒挡掉后 100 个，第 60 秒立刻又能再放 100 个 → **边界双倍流量风险**
-- **滑动窗口**：任意 60 秒内只能 100 个，第 100 个之后全挡，**最精确**
-- **令牌桶**（容量 100，速率 100/分）：桶内有 100 token 时秒放 100 个，后 100 个排队等令牌补充 → **允许突发**
-- **漏桶**（容量 100，漏速 100/分）：先收 100 个进桶，按 600ms/个匀速漏给下游，**对下游最友好**
+- **滑动窗口（日志 vs 计数）**：**滑动窗口日志**记录每条精确时间戳，保证任意 60 秒内严格不超过 100 个；**滑动窗口计数**通过分桶汇总或前后窗口加权做**近似估算**（误差取决于子窗口粒度或均匀分布假设），大幅缓解边界突刺但不等同于零误差精确窗口
+- **令牌桶**（容量 100，速率 100/分）：桶内有 100 token 时秒放 100 个，后 100 个按令牌补充速率通过或拒绝 → **允许突发**
+- **漏桶（队列整形）**（容量 100，漏速 100/分）：先收 100 个进队列（余下 100 个拒绝），后台按 600ms/个匀速漏给下游 → **对下游最友好**
 
 :::
 
@@ -282,37 +304,46 @@ public class LeakyBucketRateLimiter {
   但 第 59 秒末 → 第 60 秒初 (2 秒内 = 200 req) → 实际峰值 2x
                   ↑ 因为窗口重置
 
-滑动窗口（计数）解法:
-  把 1 分钟切成 10 个 6 秒的桶，每次只看最近 60 秒覆盖到的桶之和
-  → 内存 O(M), 精度高
+滑动窗口（计数）近似解法:
+  方式 A（多子桶）：把 1 分钟切成 10 个 6 秒子桶，累加覆盖到的子桶（最大边界误差缩至 1 个子桶粒度）
+  方式 B（双窗加权）：当前窗口计数 + 上一窗口计数 × (1 - 当前窗口已过比例)，内存 O(1)
+  → 均为分桶加权近似而非精确日志窗口，适合高 QPS 场景权衡精度与内存
 ```
 
 ### 分布式限流（Redis 实现）
 
 单机限流只能保护单个实例。在微服务场景下，通常需要**全局限流**，使用 Redis 作为中心化计数器。
 
-**Redis + Lua 实现滑动窗口限流：**
+**Redis + Lua 实现滑动窗口日志限流（统一用 Redis `TIME` + 唯一 `requestId` 防碰撞）：**
+
+> **两个常见生产漏洞**：
+> 1. **客户端时钟偏差**：如果时间戳由各业务节点用 `System.currentTimeMillis()` 传入，多机 NTP 偏移会导致窗口判断错乱；应统一在 Lua 脚本内调用 **`redis.call('TIME')`** 获取 Redis 服务端权威时钟。
+> 2. **同毫秒成员碰撞少计数**：如果 ZSet member 用 `now .. ':' .. math.random(10000)`，高并发同一毫秒内极易碰撞（按生日悖论，同毫秒 100 并发碰撞概率约 40%），`ZADD` 遇到相同 member 只会覆盖 score 而不增加成员数，导致**少计数（超放流量）**！必须用调用方传入的唯一 `requestId`（如 UUID）或 Redis 单调递增 `seq` 拼接 member。
 
 ```lua
 -- KEYS[1]: 限流的 key（如 rate_limit:user:1001）
 -- ARGV[1]: 窗口大小（毫秒）
 -- ARGV[2]: 最大请求数
--- ARGV[3]: 当前时间戳（毫秒）
+-- ARGV[3]: 全局唯一请求 ID（UUID 或单调递增 seq，避免同毫秒成员碰撞覆盖导致少计数）
 
 local key = KEYS[1]
 local windowMs = tonumber(ARGV[1])
 local maxCount = tonumber(ARGV[2])
-local now = tonumber(ARGV[3])
+local reqId = ARGV[3]
 
--- 移除窗口外的数据
-redis.call('ZREMRANGEBYSCORE', key, 0, now - windowMs)
+-- 统一使用 Redis 服务端时钟，避免不同应用节点的时钟偏差
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+
+-- 移除窗口外的历史记录
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now - windowMs)
 
 -- 统计当前窗口内的请求数
 local count = redis.call('ZCARD', key)
 
 if count < maxCount then
-    -- 未超限，添加当前请求
-    redis.call('ZADD', key, now, now .. ':' .. math.random(10000))
+    -- member 结合时间戳与唯一 reqId，确保同毫秒并发请求绝不碰撞
+    redis.call('ZADD', key, now, now .. ':' .. reqId)
     redis.call('PEXPIRE', key, windowMs)
     return 1  -- 允许
 else
@@ -321,16 +352,16 @@ end
 ```
 
 ```java
-// Java 调用 Lua 脚本
+// Java 调用 Lua 脚本（时间戳由 Redis TIME 统一生成，只需传入唯一 requestId）
 public boolean isAllowed(String userId, int maxRequests, long windowMs) {
     String key = "rate_limit:" + userId;
-    long now = System.currentTimeMillis();
+    String requestId = UUID.randomUUID().toString(); // 或分布式递增 seq
     Long result = redisTemplate.execute(
         rateLimitScript,
         Collections.singletonList(key),
         String.valueOf(windowMs),
         String.valueOf(maxRequests),
-        String.valueOf(now)
+        requestId
     );
     return result != null && result == 1L;
 }

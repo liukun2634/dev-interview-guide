@@ -488,6 +488,129 @@ dmesg | grep -i "killed process"
 
 详见 [K8s — Pod 故障 5 大模式](../engineering-practice/kubernetes#pod-故障-5-大模式速查)。
 
+### Linux 性能排障证据链闭环：P99 飙升与容器偶发 OOM 实战
+
+在生产故障中，CPU、I/O 与内存问题往往互为因果——只看单一指标极易被伪因误导。下面以一道经典现场题为例，完整演练从症状到复测验收的证据链闭环。
+
+#### 1. 故障症状
+
+某在线数据聚合服务部署在 Kubernetes（Linux 6.x，cgroup v2，容器配置 `memory.high = 3.5GiB`、`memory.max = 4.0GiB`、`memory.swap.max = 0`）。流量高峰持续约 40 分钟后出现：
+
+- 接口 **P99 延迟从 30ms 飙升至 1.8s**（同期 P50 仅从 8ms 升至 22ms）；
+- 每隔 15~20 分钟容器偶发重启，`kubectl describe pod` 显示 `Reason: OOMKilled`，`Exit Code: 137`；
+- 登录宿主机执行 `top` 观察，发现**用户态 CPU（`%us`）仅 18%~25%**，总 CPU 利用率也不到 55%，看起来完全不像“计算打满”。
+
+#### 2. 提出 3 个可证伪的候选假设
+
+先不盲目扩容或重启，列出三个互斥且可通过内核指标证伪的假设：
+
+1. **假设 H1（Swap 换页或业务磁盘 I/O 阻塞）**：进程触发 Swap 换入换出，或同步写日志/本地磁盘 I/O 饱和，导致工作线程频繁进入 `D` 状态等待 I/O，拖慢 P99（但单纯磁盘 I/O 慢本身通常不会直接引发 OOMKilled）。
+2. **假设 H2（Page Cache 回收抖动，无真实匿名内存泄漏）**：服务大量读写本地文件导致 Page Cache 冲到 cgroup 上限，频繁触发直接内存回收（Direct Reclaim）造成延迟毛刺；因为文件页可回收，通常只抖动而不应持续触发 OOMKilled（除非回收赶不上瞬时分配或存在大量不可回收脏页/tmpfs）。
+3. **假设 H3（真实匿名内存泄漏 → cgroup 内存压力 + 页缓存颠簸 + 最终 OOM）**：进程匿名堆内存（`anon`）持续增长逼近 `memory.high` / `memory.max`，先触发 cgroup 节流与直接回收（抬高 `%sy`），同时反复把可执行代码页与文件页踢出 Page Cache 又立刻缺页重读（产生高 `bi` 与 `wa` 的“假 I/O 症状”），最终无页可收触发 cgroup OOM Killer。
+
+#### 3. 按证据链依次采集 4 组关键指标
+
+**证据 1：`vmstat 1`（全局区分 CPU / Swap / 块 I/O）**
+
+```text
+$ vmstat 1
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+ 3  4      0 612480  48120 1842304   0    0 14820   640 9420 18600 21 28 24 27  0
+ 2  5      0 598120  48120 1810944   0    0 19240   580 10850 21400 19 31 20 30  0
+ 4  3      0 584640  48120 1779200   0    0 16510   720 10120 19800 22 29 22 27  0
+```
+
+- `swpd = 0`、`si = 0`、`so = 0`：**直接排除 Swap 换页**（证伪 H1 的 Swap 分支）。
+- `us ≈ 19%~22%` 确实不高，但 **`sy ≈ 28%~31%` 明显偏高**；同时 `b = 3~5`（阻塞在不可中断 I/O 的任务数）、`wa ≈ 27%~30%`、**`bi` 读盘高达 14~19 MiB/s**（`bo` 写盘仅约 600 KiB/s）。
+- 疑点浮现：该服务平时几乎不读本地大文件，为何同时出现高 `sy` 与高 `bi` 读盘？继续下钻到进程级。
+
+**证据 2：`pidstat -d -u 1`（把 CPU 内核态与磁盘读归因到具体进程）**
+
+```text
+$ pidstat -d -u 1
+14:22:01      UID       PID    %usr %system  %guest   %wait    %CPU   CPU  Command
+14:22:02     1000     18421   18.00   26.00    0.00    2.00   44.00     2  agg-worker
+14:22:02        0        89    0.00    5.00    0.00    0.00    5.00     1  kswapd0
+
+14:22:01      UID       PID   kB_rd/s   kB_wr/s kB_ccwr/s iodelay  Command
+14:22:02     1000     18421  15360.00    512.00      0.00     142  agg-worker
+```
+
+- 业务进程 `agg-worker`（PID 18421）的 **`%system = 26%` 高于 `%usr = 18%`**，且内核回收线程 `kswapd0` 持续活跃（5% `%system`）——明确指向**内核内存回收路径**。
+- `kB_rd/s = 15360`（约 15 MiB/s）、`iodelay = 142`（高 I/O 等待），而 `kB_wr/s` 仅 `512` → 排除了“写日志打爆磁盘”的假设（证伪 H1 的同步写盘分支）。补充执行 `pidstat -r -p 18421 1` 可观测到 `majflt/s`（主缺页次数/秒）同步飙升，说明读盘来自频繁主缺页重读。
+
+**证据 3：`/proc/pressure/memory`（Linux PSI 量化内存导致的任务停顿占比）**
+
+```text
+$ cat /proc/pressure/memory
+some avg10=46.80 avg60=38.12 avg300=21.45 total=184920315
+full avg10=28.40 avg60=22.65 avg300=11.30 total=96341820
+```
+
+> 注：在容器内也可读取 `/sys/fs/cgroup/memory.pressure` 获取该 cgroup 隔离维度的 PSI 数据。
+
+- `some avg10=46.80`：过去 10 秒内有 **46.8% 的时间至少有 1 个任务因等待内存回收/缺页重读而停顿**；
+- `full avg10=28.40`：有 **28.4% 的时间所有非空闲任务全部卡在内存压力上**（健康节点通常接近 `0.00`）。
+- 到这一步，已经将 P99 1.8s 长尾延迟直接锚定到**内存压力停顿**，但还需区分究竟是 H2（Page Cache 冲高）还是 H3（匿名内存泄漏）。
+
+**证据 4：cgroup v2 `memory.current`、`memory.events` 与 `memory.stat`（一锤定音）**
+
+```bash
+$ cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.high /sys/fs/cgroup/memory.max
+4198490112          # ≈ 3.91 GiB（已越过 memory.high，贴近 4.00 GiB 硬上限）
+3758096384          # 3.50 GiB（memory.high 软节流阈值）
+4294967296          # 4.00 GiB（memory.max 硬上限）
+
+$ cat /sys/fs/cgroup/memory.events
+low 0
+high 4821           # 4821 次触及 memory.high，内核强制对分配线程节流并同步回收
+max 312             # 312 次撞击 memory.max 触发强同步直接回收
+oom 1               # 触发 cgroup OOM
+oom_kill 1          # 杀死 1 个进程（对应 K8s OOMKilled / Exit 137）
+
+$ grep -E '^(anon|file|inactive_file|active_file|workingset_refault_file|pgscan|pgsteal) ' /sys/fs/cgroup/memory.stat
+anon 3892314112              # ≈ 3.63 GiB（匿名内存占已用内存 92% 以上，且无 swap 不可回收）
+file 192937984               # ≈ 184 MiB（Page Cache 被挤压至极低水平）
+inactive_file 41943040
+active_file 150994944
+workingset_refault_file 184320   # 刚被驱逐的工作集文件页/代码页反复重新缺页读入（页缓存颠簸）
+pgscan 2451800
+pgsteal 1984200
+```
+
+#### 4. 排除伪因：三类相似症状的鉴别要点
+
+- **为什么不是 H1（Swap / 业务写盘瓶颈）**：`vmstat` 中 `si/so = 0` 且 `bo` 很低；高 `bi` 与高 `wa` 并非业务主动读盘，而是 **`workingset_refault_file` 飙升** 导致的次生现象——`anon` 不断侵占配额，内核被迫把正在使用的共享库/可执行代码页与数据文件页踢出 Page Cache，下毫秒又立刻触发主缺页从磁盘重读（Thrashing）。如果只看 `vmstat` 的 `wa=30%` 就去升级 SSD，问题根本不会消失。
+- **为什么不是 H2（单纯 Page Cache 回收抖动）**：若根因是日志/文件读写冲高 Page Cache，`memory.stat` 中应是 `file` 占大头、`anon` 保持平稳，且一般可通过回收文件页避免持续 OOM。本案中 `anon` 单调爬坡到 `3.63 GiB`（超过 `memory.high`）、`file` 仅剩 `184 MiB`，且 `high/max/oom_kill` 持续递增，铁证指向 **H3：真实匿名内存泄漏（或无界缓存）**。
+
+#### 5. 排障决策树
+
+```mermaid
+flowchart TD
+    Sym["P99 飙升 + 低 %us + 容器偶发 OOMKilled"] --> Vm["1. 采集 vmstat 1"]
+    Vm -->|"si/so 持续 > 0"| SwapCase["Swap 换页颠簸<br/>检查 swappiness / 关闭容器 swap / 控内存"]
+    Vm -->|"si/so = 0<br/>sy 或 wa 偏高"| PidPsi["2. 采集 pidstat -d -u 1<br/>+ /proc/pressure/memory (PSI)"]
+    PidPsi -->|"PSI memory ≈ 0<br/>且 kB_wr/s 或业务 kB_rd/s 高"| IoCase["真实业务磁盘 I/O 饱和<br/>下钻 iostat -xz / 异步日志 / 磁盘队列"]
+    PidPsi -->|"PSI memory some/full 飙高<br/>kswapd 活跃 / %system 偏高"| Cg["3. 采集 cgroup v2<br/>memory.current / events / stat"]
+    Cg -->|"file 占大头, anon 稳定<br/>无持续 oom_kill"| CacheCase["Page Cache 冲高回收抖动<br/>优化顺序大文件 I/O (O_DIRECT / fadvise)<br/>或调优 memory.high 留足余量"]
+    Cg -->|"anon 持续增长逼近 memory.max<br/>workingset_refault_file 飙升<br/>high/max/oom_kill 递增"| LeakCase["真实匿名内存泄漏 + 页缓存颠簸<br/>进入应用层堆剖析 (jmap / pprof / jeprof)<br/>定位泄漏对象并设缓存上限"]
+```
+
+#### 6. 变更落地与复测验收
+
+1. **应用层定位与修复**：对 `agg-worker` 采集运行时堆剖析（如 Java 使用 Async-Profiler / `jmap`、Go 使用 `pprof heap`、C/C++ 使用 `jeprof`），定位到按请求维度缓存聚合中间结果的本地 `Map` 缺少容量上限与 TTL 淘汰，高并发下 `anon` 持续膨胀。改造为**有界 LRU 缓存（上限 512 MiB + TTL 过期）**，并补充大对象池复用。
+2. **水位告警前置**：在监控中新增 `anon / memory.max > 75%` 与 cgroup PSI `memory.some avg60 > 5%` 预警，避免等到 `OOMKilled` 才感知。
+3. **同流量模型压测 2 小时验收对照**：
+
+| 验收维度 | 变更前（故障态） | 变更后（稳态验收） |
+|---------|----------------|------------------|
+| cgroup `memory.stat` (`anon`) | 单调爬坡至 `3.63 GiB` 直至被杀 | 稳定在 `1.6~1.9 GiB` 平台期，无增长斜率 |
+| cgroup `memory.events` (`high/max/oom_kill`) | `4821 / 312 / 1`（持续递增） | 压测全程增量均为 `0` |
+| `/proc/pressure/memory` (`some / full avg60`) | `38.12% / 22.65%` | `< 0.5% / 0.00%` |
+| `vmstat 1` (`sy / wa / bi`) | `29% / 28% / 16 MiB/s` | `< 5% / < 2% / 正常基线` |
+| 接口 P99 与稳定性 | `1.8s`，每 15~20 分钟 OOM 重启 | `28~35ms`，连续运行零 `OOMKilled` |
+
 ---
 
 ## CPU 缓存与并发底层

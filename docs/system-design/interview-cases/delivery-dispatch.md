@@ -17,27 +17,28 @@ title: 美团外卖调度系统设计
 
 外卖调度是美团核心竞争力之一。与打车调度不同，外卖调度需要同时处理"多对多"问题——一个骑手可以同时携带多笔订单（并单），且每笔订单有取餐+送餐两个节点，路径规划远比出行复杂。配送时效直接决定用户体验和复购率，30分钟送达是基本 SLA。
 
-**规模量级（2024年数据）：**
+**规模量级（教学假设）：**
 
-- 日订单量：9,000,000+ 单/天
-- 注册骑手：700,000+（实时在线约 400,000）
-- 高峰期（午餐 11:30-13:00）：并发订单约 500,000 单/小时
+- 日订单量：9,000,000 单/天（日均约 104 单/秒）
+- 注册骑手：700,000（午高峰实时在线约 400,000）
+- 午高峰（11:30–13:00，按日均 5× 峰值系数估算）：新订单到达约 **520 单/秒**（约 187 万单/小时）
 - 配送 SLA：P90 ≤ 30 分钟，P99 ≤ 45 分钟
-- GPS 上报：骑手每 5 秒上报一次位置，高峰期约 80,000 次/秒写入
+- GPS 上报：在线骑手每 5 秒上报一次位置，高峰期约 80,000 次/秒写入
 - 调度决策延迟要求：单次调度决策 < 500ms
 
 ## 关键指标估算
 
-| 指标 | 估算过程 | 结果 |
-|------|----------|------|
-| 峰值订单到达速率 | 500,000 单/小时 ÷ 3600s | ~139 单/秒 |
-| 骑手 GPS 写入 QPS | 400,000 骑手 × (1次/5s) | 80,000 次/秒 |
-| 骑手位置数据量 | 400,000 × (lat, lng, ts, status) × 24B | ~10 MB（全量内存） |
-| 调度决策次数 | 每单至少1次调度 + 超时改派 | ~160 次/秒（峰值） |
-| 配送轨迹存储 | 9M 单 × 100 轨迹点 × 50B | ~45 GB/天（InfluxDB） |
-| ETA 模型推理 QPS | 每单分配 + 实时更新 | ~500 次/秒 |
+| 指标 | 估算过程（统一口径） | 结果 |
+|------|----------------------|------|
+| 峰值订单到达速率 | 9,000,000 单/天 ÷ 86,400s × 5（午高峰峰值系数） | **~520 单/秒**（约 187 万单/小时） |
+| 骑手 GPS 写入 QPS | 400,000 在线骑手 ÷ 5s/次 | **80,000 次 GEOADD/秒** |
+| 骑手位置数据量 | 400,000 × (lat, lng, ts, status) × 24B | **~10 MB**（全量常驻内存） |
+| 调度决策次数 | 520 新单/秒 + 约 15% 超时/拒单改派 | **~600 次调度/秒** |
+| GEO 范围查询 QPS | 每笔调度发起 **1 次** `GEORADIUS ... COUNT 50` 返回 50 名候选 | **~600 次 GEORADIUS/秒** |
+| 配送轨迹存储 | 9M 单 × 100 轨迹点 × 50B | **~45 GB/天**（InfluxDB） |
+| ETA 候选打分吞吐 | 600 次调度/秒 × 50 候选骑手（按单批量打分） | **~30,000 对(单,骑手)/秒**（600 次批量推理/秒） |
 
-> **调度服务 Redis QPS 推导**：578 订单/s × 50 候选骑手/订单 = **28,900 次 GEORADIUS/s**；骑手位置更新（5s 一次，700K 骑手）= 700,000 ÷ 5 = **14 万 GEOADD/s**。合计 Redis 地理位置服务 QPS 约 **17 万/s**，需 Redis Cluster 3-4 个主节点（每节点上限 5 万 QPS）。
+> **调度服务 Redis QPS 推导（口径对齐）**：一次 `GEORADIUS ... COUNT 50` 只需 **1 次查询**就能返回 50 个候选骑手，而不是发 50 次 `GEORADIUS` 查询。因此高峰期 `GEORADIUS` 约为 **600 次/秒**，随后通过 1 次 Pipeline 批量读取 50 名候选骑手的当前状态；真正占写入大头的是在线骑手位置上报（400,000 在线骑手 ÷ 5s = **80,000 次 GEOADD/秒**）。合计 Redis 地理位置与骑手状态集群约 **8.1 万次命令/秒**，按城市/商圈分片后 3～4 个 Redis Cluster 主节点即可留出充足冗余。
 
 ## 高层架构
 
@@ -112,71 +113,116 @@ GEORADIUS riders:city:beijing 116.404 39.915 3 km
 
 **理论最优 vs 工程实现：**
 
-理论上，骑手-订单匹配是一个经典的**最小权二部图匹配**问题（匈牙利算法可以求全局最优），但匈牙利算法时间复杂度为 O(V³)，在 400,000 骑手 × 139 单/秒的规模下完全不可行（全局匹配一次需要数秒）。
+理论上，骑手-订单匹配是一个经典的**最小权二部图匹配**问题（匈牙利算法可以求全局最优），但匈牙利算法时间复杂度为 $O(V^3)$，在 400,000 在线骑手 × 520 单/秒的规模下完全不可行（全城全局匹配一次需要数秒）。
 
-**美团实际策略——贪心近似 + 周期性重优化：**
+**本例推荐策略——实时贪心近似 + 周期性局部重优化 + CAS 并发裁决：**
 
 ```
 Phase 1（实时贪心，<100ms）：
   for each new_order in order_queue:
-    candidates = GEORADIUS(order.location, 3km, max=20)
-    candidates = filter(candidates, status=IDLE or carrying<3)
+    candidates = GEORADIUS(order.location, 3km, count=50)
+    candidates = filter(candidates, status=IDLE/DELIVERING and carrying < MAX_CARRYING)
     best_rider = argmin(ETA(rider, order) for rider in candidates)
-    assign(best_rider, new_order)
+    reserve_rider_slot_and_cas_assign(order, best_rider)
 
-Phase 2（周期重优化，每30秒）：
-  in_transit_orders = get_orders(status=IN_DELIVERY)
-  batch_optimize(in_transit_orders)  # 局部最优化，考虑路径重组
+Phase 2（周期重优化，每30秒按商圈并行）：
+  pending_or_unpicked_orders = get_orders_in_zone(zone_id)
+  batch_optimize(pending_or_unpicked_orders)  # 局部二部图/启发式重排，考虑并单与路径重组
 ```
 
-**贪心分配算法伪代码：**
+**带排除集、在途单数上限与 CAS 并发裁决的调度伪代码：**
+
+> 注意：仅仅从本地变量 `available_riders` 移除骑手**不会改变下一次 Redis `GEORADIUS` 的查询结果**，也无法防止多个调度 Worker 或骑手手动抢单之间的并发冲突。必须在调度循环内维护本轮已排除集合，并在 **Redis（骑手在途单数上限原子预占）** 与 **数据库（订单带 `version` 的条件更新 CAS）** 两层完成最终裁决：
 
 ```python
-def dispatch_cycle(unassigned_orders: List[Order], available_riders: List[Rider]):
+MAX_CARRYING = 3  # 单骑手最多同时背负 3 单
+
+def dispatch_cycle(zone_id: str, unassigned_orders: List[Order]):
     """
-    每 30 秒执行一次分配循环
-    复杂度：O(orders × riders_per_area)
+    按商圈执行的调度批次：
+    1. 记录本轮 excluded_riders，避免对无余量/刚失败骑手重复尝试
+    2. Redis Lua 原子校验骑手在途单数 < MAX_CARRYING 并预占配额
+    3. DB 带 version CAS 更新订单状态（PENDING_DISPATCH -> OFFERED），裁决并发抢占与超时改派
     """
-    # 按订单创建时间排序（先来先服务，避免饿死）
     unassigned_orders.sort(key=lambda o: o.created_at)
-    
     assignments = {}
+    full_riders = set()  # 本轮已达背单上限的骑手集合
+
     for order in unassigned_orders:
-        # 查询 2km 内的可用骑手（Redis GEORADIUS，O(N) N=候选骑手数）
-        candidates = redis.georadius(
-            "riders:online",
+        # 1 次 GEORADIUS 返回最多 50 个候选骑手（不是 50 次查询）
+        geo_candidates = redis.georadius(
+            f"riders:zone:{zone_id}",
             order.restaurant_lng, order.restaurant_lat,
-            radius=2000,  # 2km
-            unit="m",
-            withcoord=True
+            radius=2000, unit="m", count=50, withcoord=True
         )
-        if not candidates:
-            continue
-        
-        # 选择预计取餐时间最短的骑手
-        best_rider = min(
-            candidates,
-            key=lambda r: estimate_pickup_time(r, order)
-        )
-        assignments[order.order_id] = best_rider.rider_id
-        # 从候选池移除已分配骑手（防止一个骑手被分配多个订单）
-        available_riders.remove(best_rider)
-    
+        excluded_for_order = set(full_riders)
+
+        while True:
+            # 过滤掉本轮已排除/已满载的骑手，再批量查骑手实时状态
+            filtered = [r for r in geo_candidates if r.rider_id not in excluded_for_order]
+            if not filtered:
+                break
+
+            states = batch_get_rider_states([r.rider_id for r in filtered])
+            eligible = [
+                r for r in filtered
+                if states[r.rider_id].online
+                and states[r.rider_id].carrying_count < MAX_CARRYING
+            ]
+            if not eligible:
+                break
+
+            # 按 ETA 选出当前最优候选
+            best_rider = min(eligible, key=lambda r: estimate_pickup_time(r, order))
+
+            # Step A: Redis Lua 原子预占骑手在途名额（校验 carrying_count < MAX_CARRYING 后 +1）
+            if not try_reserve_rider_slot_lua(best_rider.rider_id, order.order_id, MAX_CARRYING):
+                full_riders.add(best_rider.rider_id)
+                excluded_for_order.add(best_rider.rider_id)
+                continue
+
+            # Step B: DB 条件更新（CAS），裁决并发派单/取消/超时改派竞争
+            updated = db.execute(
+                """
+                UPDATE `order`
+                SET rider_id = :rider_id,
+                    status = :offered,
+                    dispatch_round = dispatch_round + 1,
+                    version = version + 1,
+                    assigned_at = NOW(3)
+                WHERE order_id = :order_id
+                  AND status = :pending_dispatch
+                  AND version = :expected_version
+                """,
+                rider_id=best_rider.rider_id,
+                offered=STATUS_OFFERED,
+                order_id=order.order_id,
+                pending_dispatch=STATUS_PENDING_DISPATCH,
+                expected_version=order.version,
+            )
+
+            if updated == 1:
+                assignments[order.order_id] = best_rider.rider_id
+                break
+            else:
+                # 订单已被其他 Worker 派走或被用户取消：立刻释放刚预占的骑手名额
+                release_rider_slot_lua(best_rider.rider_id, order.order_id)
+                break
+
     return assignments
 ```
 
-**复杂度与规模分析：**
+**复杂度与规模分析（统一 520 单/秒口径）：**
 
 | 参数 | 数值 | 说明 |
 |------|------|------|
-| 峰值 TPS | ~578 订单/s | 9M 订单/天 ÷ 86400s × 5（午高峰系数） |
-| 30s 调度窗口内积累订单数 | 578 × 30 = **17,340 个** | 每次调度循环处理量 |
-| 每订单候选骑手数 | ~50 个 | 2km 内平均骑手数 |
-| 总距离计算次数 | 17,340 × 50 = **867,000 次** | 单次调度循环 |
-| 每次 GEORADIUS 耗时 | ~1ms | Redis 空间索引 |
-| 调度循环总耗时 | ~20s（并行化后） | 17,340 个并发 GEORADIUS |
+| 峰值新单速率 | ~520 订单/s | 9M 订单/天 ÷ 86,400s × 5（午高峰系数） |
+| 30s 周期重优化窗口订单数 | 520 × 30 = **15,600 单** | 全城合计，实际按城市 × 商圈拆为数百个并行分区 |
+| 每订单候选骑手数 | ~50 人 | 1 次 `GEORADIUS ... COUNT 50` 返回 |
+| 单批 ETA 候选打分次数 | 15,600 × 50 = **780,000 对** | 批量向量化推理，按商圈并行 |
+| 每次 `GEORADIUS` 耗时 | ~0.5–1ms | Redis 空间索引，单批 15,600 次查询分散到多商圈多节点 |
 
-实际生产中按地理区域（城市 × 商圈）并行化，每个区域独立调度线程，互不阻塞。
+实际生产中按地理区域（城市 × 商圈）并行调度，每商圈独立分区处理，避免全局锁与长尾阻塞。
 
 **并单（多订单合并）算法：**
 
@@ -223,23 +269,27 @@ def dispatch_cycle(unassigned_orders: List[Order], available_riders: List[Rider]
 
 ## 详细设计
 
-### 订单状态机
+### 订单状态机（带版本号 CAS 与超时改派裁决）
 
 ```mermaid
 stateDiagram-v2
-    [*] --> 待接单: 用户下单
-    待接单 --> 已接单: 骑手接单
-    待接单 --> 调度超时: 5分钟无骑手接单
-    调度超时 --> 待接单: 扩大范围重新调度
+    [*] --> 待派单: 用户下单 (version=0)
+    待派单 --> 已派单待接单: CAS 派单 + 预占骑手名额 (version+1)
+    已派单待接单 --> 已接单: 骑手 60s 内 CAS 确认接单 (version+1)
+    已派单待接单 --> 待派单: 60s 超时/拒单 CAS 回收 + 释放原骑手名额 (version+1)
+    待派单 --> 调度超时: 5分钟无人接单
+    调度超时 --> 待派单: 扩大范围重新调度
     已接单 --> 取餐中: 骑手到达商家
     取餐中 --> 配送中: 骑手取餐完成
-    取餐中 --> 超时改派: 15分钟未取餐
-    超时改派 --> 待接单: 重新调度
-    配送中 --> 已送达: 骑手确认送达
+    取餐中 --> 超时改派: 15分钟未取餐 CAS 改派 + 释放名额
+    超时改派 --> 待派单: 重新调度
+    配送中 --> 已送达: 骑手确认送达 + 释放名额
     配送中 --> 配送异常: 骑手上报异常
     已送达 --> [*]
     配送异常 --> 人工处理: 客服介入
 ```
+
+**超时改派与骑手卡点接单的并发裁决：** 任何状态跃迁（派单、骑手接单、超时回收改派、用户取消）都必须附带 `WHERE order_id = ? AND status = ? AND version = ?` 条件更新。如果骑手在第 59.9 秒点击接单、而定时器在第 60.0 秒触发超时回收，两者只有一个能 CAS 成功：若回收先提交，`version` 递增且原骑手配额释放，迟到的接单请求 CAS 影响 0 行并提示“订单已改派”，彻底杜绝一单派给两位骑手。
 
 ### 数据模型
 
@@ -250,8 +300,10 @@ CREATE TABLE `order` (
   `order_id`        BIGINT      NOT NULL COMMENT '订单ID，雪花算法',
   `user_id`         BIGINT      NOT NULL,
   `merchant_id`     BIGINT      NOT NULL,
-  `rider_id`        BIGINT      DEFAULT NULL COMMENT '分配的骑手ID',
-  `status`          TINYINT     NOT NULL COMMENT '0:待接单 1:已接单 2:取餐中 3:配送中 4:已送达 5:异常',
+  `rider_id`        BIGINT      DEFAULT NULL COMMENT '当前分配/接单的骑手ID',
+  `status`          TINYINT     NOT NULL COMMENT '0:待派单 1:已派单待接单 2:已接单 3:取餐中 4:配送中 5:已送达 6:异常',
+  `dispatch_round`  INT         NOT NULL DEFAULT 0 COMMENT '派单轮次（改派递增）',
+  `version`         INT         NOT NULL DEFAULT 0 COMMENT '乐观锁版本号（CAS 裁决并发抢占与超时改派）',
   `pickup_lat`      DECIMAL(10,7) NOT NULL COMMENT '取餐点纬度',
   `pickup_lng`      DECIMAL(10,7) NOT NULL COMMENT '取餐点经度',
   `delivery_lat`    DECIMAL(10,7) NOT NULL COMMENT '送餐点纬度',
@@ -321,18 +373,21 @@ sequenceDiagram
     OMS-->>U: 返回订单ID + 预计等待
 
     MQ->>DE: 消费 order.created
-    DE->>RC: GEORADIUS(商家位置, 3km)
-    RC-->>DE: 返回候选骑手列表(20人)
-    DE->>ETA: 批量预估ETA(订单×候选骑手)
+    DE->>RC: 1 次 GEORADIUS(商家位置, 3km, COUNT 50)
+    RC-->>DE: 返回候选骑手列表(≤50人)
+    DE->>ETA: 批量预估ETA(订单×符合在途上限的候选骑手)
     ETA-->>DE: 返回ETA矩阵
-    DE->>DE: 贪心选优(最小ETA + 并单评估)
-    DE->>OMS: 更新订单 rider_id, eta
-    DE->>RA: WebSocket推送派单消息
+    DE->>DE: 贪心选优(最小ETA + 并单约束)
+    DE->>RC: Lua 原子校验在途单数 < 3 并预占名额
+    DE->>OMS: CAS 更新 rider_id, status=OFFERED, version+1
+    DE->>RA: WebSocket推送派单消息(带 dispatch_round, version)
 
     alt 骑手60s内接单
-        RA->>OMS: 骑手确认接单
+        RA->>OMS: CAS 确认接单(WHERE status=OFFERED AND rider_id=? AND version=?)
         OMS->>U: 推送"骑手已接单"通知
-    else 骑手超时未响应
+    else 骑手拒单或60s超时未响应
+        DE->>OMS: CAS 回收为待派单(WHERE status=OFFERED AND version=?)
+        DE->>RC: 释放原骑手在途预占名额，加入该单排除集
         DE->>DE: 重新触发调度流程
     end
 ```

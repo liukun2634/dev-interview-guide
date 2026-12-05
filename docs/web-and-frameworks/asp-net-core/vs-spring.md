@@ -70,9 +70,9 @@ Spring 偏"约定 + 注解扫描"（少写代码但有魔法），ASP.NET Core �
 | "每请求一个" | `@Scope("request")` | **Scoped**（最常用） |
 | 注入方式 | 字段 / 构造器 / Setter | **构造器为主** |
 | 按名称限定 | `@Qualifier` | **Keyed Services**（.NET 8+） |
-| 循环依赖 | 三级缓存自动解决 | **不支持，直接抛异常** |
+| 循环依赖 | 仅三级缓存支持单实例 Setter/字段注入；**构造器循环依赖无法自动解决，且 Spring Boot 2.6+ 默认禁止循环依赖** | **不支持，直接抛异常** |
 
-最大区别：Spring 默认 Singleton 且能用三级缓存自动解决字段循环依赖；ASP.NET Core 没有默认作用域、循环依赖直接抛异常逼你重构。详见 [依赖注入 DI](./dependency-injection)。
+最大区别：Spring 默认 Singleton，历史上虽可用三级缓存解决 Setter/字段注入循环依赖，但构造器循环依赖本身无法自动解决，且 **Spring Boot 2.6+ 默认也已禁止循环依赖**（除非显式开启 `spring.main.allow-circular-references=true`）；ASP.NET Core 没有默认作用域，循环依赖一律直接抛异常逼你重构。详见 [依赖注入 DI](./dependency-injection)。
 
 ---
 
@@ -98,11 +98,11 @@ Spring 的 AOP 建立在**运行时动态代理**之上（也是 `@Transactional
 |------|-----------|------------------|
 | 前端控制器 | `DispatcherServlet` | 中间件 + Endpoint Routing |
 | 控制器 | `@RestController` | `[ApiController]` + `ControllerBase` |
-| 路由 | `@GetMapping` | `[HttpGet]` / Minimal API `MapGet` |
+| 路由 | `@GetMapping` / `RouterFunctions.route()` | `[HttpGet]` / Minimal API `MapGet` |
 | 参数绑定 | `@RequestBody` / `@RequestParam` | `[FromBody]` / `[FromQuery]` |
 | 校验 | `@Valid` + Bean Validation | DataAnnotations / FluentValidation |
 | 全局异常 | `@ControllerAdvice` | `IExceptionHandler` / 异常中间件 |
-| 轻量接口 | 无官方等价 | **Minimal API** |
+| 轻量函数式接口 | **WebMvc.fn / WebFlux.fn（`RouterFunctions`）** | **Minimal API** |
 
 | 维度 | Spring | ASP.NET Core |
 |------|--------|--------------|
@@ -158,7 +158,7 @@ Spring 的 AOP 建立在**运行时动态代理**之上（也是 `@Transactional
 
 ### Q2: 两者依赖注入最大的区别？
 
-三点：Spring 靠**组件扫描**自动发现 Bean，ASP.NET Core 要**显式 `AddXxx` 注册**；Spring 默认 Singleton，ASP.NET Core 无默认作用域；Spring 三级缓存自动解决字段循环依赖，ASP.NET Core **直接抛异常**逼你重构。
+三点：Spring 靠**组件扫描**自动发现 Bean，ASP.NET Core 要**显式 `AddXxx` 注册**；Spring 默认 Singleton，ASP.NET Core 无默认作用域；循环依赖方面，ASP.NET Core 直接抛异常，Spring 仅在显式允许时通过三级缓存处理单实例 Setter/字段循环依赖——构造器循环依赖 Spring 本身无法自动解决，且 Spring Boot 2.6+ 默认同样禁止循环依赖。
 
 ### Q3: 为什么 ASP.NET Core 没有 `@Transactional`？
 

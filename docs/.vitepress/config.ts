@@ -5,10 +5,24 @@ import { sections } from './sections'
 
 const siteBase = '/dev-interview-guide/'
 const siteOrigin = 'https://liukun2634.github.io'
+const defaultDescription = '系统化的程序员面试知识体系，涵盖算法、系统设计、数据库、AI 工程、全栈基础与项目深挖，聚焦原理、反例与高频追问'
+const ogImageUrl = new URL(`${siteBase}og-cover.png`, siteOrigin).href
+
+const sectionLabels: Record<string, string> = {
+  'ai-technology': 'AI 技术',
+  'data-structures-and-algorithms': '数据结构与算法',
+  'programming-languages': '编程语言',
+  'operating-systems': '操作系统',
+  'computer-networks': '计算机网络',
+  'databases': '数据库',
+  'web-and-frameworks': 'Web 与框架',
+  'system-design': '系统设计',
+  'engineering-practice': '工程实践',
+}
 
 export default withMermaid(defineConfig({
   title: '程序员面试手册',
-  description: '系统化的程序员面试知识体系，涵盖算法、系统设计、数据库、AI 等 9 大领域，含代码示例与高频真题',
+  description: defaultDescription,
   lang: 'zh-CN',
   base: siteBase,
   ignoreDeadLinks: false,
@@ -27,6 +41,11 @@ export default withMermaid(defineConfig({
     const pathname = pageData.relativePath
       .replace(/(^|\/)index\.md$/, '$1')
       .replace(/\.md$/, '.html')
+    const sectionKey = pageData.relativePath.split('/')[0]
+    const sectionName = sectionLabels[sectionKey]
+    if (!pageData.description && sectionName && pageData.title) {
+      pageData.description = `${pageData.title}（${sectionName}）— 程序员面试手册：聚焦核心原理、失败边界、可验证示例与高频追问。`
+    }
     pageData.frontmatter.head ??= []
     pageData.frontmatter.head.push([
       'link',
@@ -34,8 +53,25 @@ export default withMermaid(defineConfig({
     ])
   },
 
-  transformHead({ page }) {
-    return page === '404.md' ? [['meta', { name: 'robots', content: 'noindex' }]] : []
+  transformHead({ page, pageData }) {
+    if (page === '404.md') return [['meta', { name: 'robots', content: 'noindex' }]]
+    const pathname = pageData.relativePath
+      .replace(/(^|\/)index\.md$/, '$1')
+      .replace(/\.md$/, '.html')
+    const canonicalHref = new URL(`${siteBase}${pathname}`, siteOrigin).href
+    const pageTitle = pageData.title && pageData.title !== '程序员面试手册'
+      ? `${pageData.title} | 程序员面试手册`
+      : '程序员面试手册 — 后端、全栈与 AI 工程面试知识体系'
+    const pageDesc = pageData.description || defaultDescription
+    return [
+      ['meta', { property: 'og:url', content: canonicalHref }],
+      ['meta', { property: 'og:title', content: pageTitle }],
+      ['meta', { property: 'og:description', content: pageDesc }],
+      ['meta', { property: 'og:image', content: ogImageUrl }],
+      ['meta', { name: 'twitter:title', content: pageTitle }],
+      ['meta', { name: 'twitter:description', content: pageDesc }],
+      ['meta', { name: 'twitter:image', content: ogImageUrl }],
+    ]
   },
 
   head: [
@@ -43,12 +79,8 @@ export default withMermaid(defineConfig({
     ['meta', { name: 'author', content: 'Dev Interview Guide' }],
     ['meta', { name: 'theme-color', content: '#0969da' }],
     ['meta', { property: 'og:type', content: 'website' }],
-    ['meta', { property: 'og:site_name', content: 'Dev Interview Guide' }],
-    ['meta', { property: 'og:title', content: 'Dev Interview Guide — 程序员面试知识体系' }],
-    ['meta', { property: 'og:description', content: '系统化的程序员面试知识体系，涵盖算法、系统设计、数据库、AI 等 9 大领域，含代码示例与高频真题' }],
+    ['meta', { property: 'og:site_name', content: '程序员面试手册' }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
-    ['meta', { name: 'twitter:title', content: 'Dev Interview Guide — 程序员面试知识体系' }],
-    ['meta', { name: 'twitter:description', content: '系统化的程序员面试知识体系，涵盖算法、系统设计、数据库、AI 等 9 大领域' }],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/dev-interview-guide/favicon.svg' }],
   ],
 
@@ -339,6 +371,7 @@ export default withMermaid(defineConfig({
             { text: '抖音推荐流', link: '/system-design/interview-cases/tiktok-feed' },
             { text: '抖音直播系统', link: '/system-design/interview-cases/live-streaming' },
             { text: '飞书协同编辑', link: '/system-design/interview-cases/feishu-collab-doc' },
+            { text: '网盘与大文件分片同步', link: '/system-design/interview-cases/cloud-drive-sync' },
             { text: '🔥 大模型推理服务', link: '/system-design/interview-cases/llm-inference-service' },
             { text: '🔥 向量数据库与 RAG', link: '/system-design/interview-cases/vector-db-rag' },
             { text: '实时特征平台设计', link: '/system-design/interview-cases/feature-store' },
@@ -358,6 +391,7 @@ export default withMermaid(defineConfig({
           text: '工程实践',
           collapsed: false,
           items: [
+            { text: '项目深挖、故障复盘与行为面试', link: '/engineering-practice/project-deep-dive-and-bq' },
             { text: '章节概览', link: '/engineering-practice/' },
             { text: '设计模式', link: '/engineering-practice/design-patterns' },
             { text: '测试策略与可靠交付', link: '/engineering-practice/testing-and-delivery' },
@@ -529,9 +563,11 @@ export default withMermaid(defineConfig({
           ],
         },
         {
-          text: '前端框架',
+          text: '前端基础与框架',
           collapsed: false,
           items: [
+            { text: 'JavaScript 核心与异步机制', link: '/web-and-frameworks/javascript-core' },
+            { text: '浏览器渲染、缓存与安全性能', link: '/web-and-frameworks/browser-and-performance' },
             { text: '🔥 TypeScript 5.x 类型系统深度', link: '/web-and-frameworks/typescript' },
             { text: 'React', link: '/web-and-frameworks/react' },
             { text: 'Angular', link: '/web-and-frameworks/angular' },

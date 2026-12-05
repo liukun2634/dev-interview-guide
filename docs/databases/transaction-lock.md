@@ -328,50 +328,121 @@ SELECT * FROM performance_schema.data_locks;
 SET GLOBAL innodb_print_all_deadlocks = ON;
 ```
 
-#### 死锁日志解读模板（必背）
+#### 6.4 完整可复现的 MySQL 死锁日志实战拆解
 
-**面试经常给一段死锁日志让你解读**——能讲清"哪两个事务、各持什么锁、等什么锁、谁被回滚"立刻显出实战经验。
+只看“A 锁行 1 等行 2、B 锁行 2 等行 1”往往不足以应对线上排查——MySQL 默认 **RR（Repeatable Read）** 级别下，更隐蔽、更高频的是**二级唯一索引上的 Gap Lock 与 Insert Intention Lock 死锁**。下面给出一个在 MySQL 8.0（默认 RR）中完整可复现的案例，从建表、交错时间线到真实格式的 `LATEST DETECTED DEADLOCK` 日志逐行拆解。
 
+##### ① 建表与初始数据（含主键、唯一二级索引与普通二级索引）
+
+```sql
+CREATE TABLE `inventory_reservation` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `biz_no` VARCHAR(32) NOT NULL COMMENT '幂等业务单号',
+  `sku_id` BIGINT NOT NULL COMMENT '商品 SKU',
+  `qty` INT NOT NULL,
+  `status` TINYINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_biz_no` (`biz_no`),
+  KEY `idx_sku_id` (`sku_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT INTO `inventory_reservation` (`id`, `biz_no`, `sku_id`, `qty`, `status`) VALUES
+  (1, 'ORD-1001', 100, 2, 1),
+  (5, 'ORD-1005', 200, 1, 1),
+  (10, 'ORD-1010', 300, 3, 1);
 ```
+
+此时唯一索引 `uk_biz_no` 中按字典序存在 3 条记录：`'ORD-1001'`（id=1）、`'ORD-1005'`（id=5）、`'ORD-1010'`（id=10）。两个互不相同的新单号 `'ORD-1002'` 与 `'ORD-1003'`，**恰好都落在同一个间隙 `('ORD-1001', 'ORD-1005')` 内**。
+
+##### ② 精确交错时间线（RR 隔离级别，“先锁定查不存在，再插入”幂等写法）
+
+| 时刻 | 事务 T1（trx id `421081`） | 事务 T2（trx id `421082`） | 索引 `uk_biz_no` 锁状态变化 |
+|------|---------------------------|---------------------------|----------------------------|
+| t1 | `BEGIN;` | | — |
+| t2 | `SELECT id FROM inventory_reservation WHERE biz_no = 'ORD-1002' FOR UPDATE;`（返回空集） | | 记录不存在，InnoDB 扫到下一条记录 `'ORD-1005'`，T1 在 `uk_biz_no` 上获得**间隙锁** `X, GAP`（锁住 `('ORD-1001', 'ORD-1005')`） |
+| t3 | | `BEGIN;` | — |
+| t4 | | `SELECT id FROM inventory_reservation WHERE biz_no = 'ORD-1003' FOR UPDATE;`（返回空集） | **间隙锁之间相互兼容！** T2 同样成功获得 `uk_biz_no` 记录 `'ORD-1005'` 之前的**间隙锁** `X, GAP` |
+| t5 | `INSERT INTO inventory_reservation (biz_no, sku_id, qty, status) VALUES ('ORD-1002', 150, 1, 0);` | | T1 先写入聚簇索引 `PRIMARY`（产生 1 条 undo），随后写入 `uk_biz_no` 时申请**插入意向锁**，因 T2 持有同一间隙的 Gap Lock 而**阻塞等待** |
+| t6 | | `INSERT INTO inventory_reservation (biz_no, sku_id, qty, status) VALUES ('ORD-1003', 150, 1, 0);` | T2 写入 `PRIMARY` 后，写入 `uk_biz_no` 时申请插入意向锁，被 T1 的 Gap Lock 阻塞 → **死锁环路成立！InnoDB 立刻报错回滚 T2（ERROR 1213）**，T1 解除阻塞并成功插入 |
+
+##### ③ `SHOW ENGINE INNODB STATUS\G` 真实格式日志节选
+
+```text
 ------------------------
 LATEST DETECTED DEADLOCK
 ------------------------
-2026-06-04 10:00:00
-*** (1) TRANSACTION:                              ← 事务 1
-TRANSACTION 12345, ACTIVE 5 sec starting index read
+2026-10-18 14:32:19 0x7f8c2a1fe700
+*** (1) TRANSACTION:
+TRANSACTION 421081, ACTIVE 6 sec inserting
 mysql tables in use 1, locked 1
-LOCK WAIT 3 lock struct(s), heap size 1136
-MySQL thread id 100, query id 1000 user1
-UPDATE orders SET status=1 WHERE id=2
+LOCK WAIT 3 lock struct(s), heap size 1128, 2 row lock(s), undo log entries 1
+MySQL thread id 512, OS thread handle 140239981655808, query id 94012 10.0.1.21 app_user update
+INSERT INTO inventory_reservation (biz_no, sku_id, qty, status) VALUES ('ORD-1002', 150, 1, 0)
 
-*** (1) HOLDS THE LOCK(S):                        ← 事务 1 持有的锁
-RECORD LOCKS space id 30 page no 4 n bits 72 index PRIMARY
-of table `db`.`orders` trx id 12345
-Record lock, heap no 2 PHYSICAL RECORD ... id=1   ← 持有 id=1 的行锁
+*** (1) HOLDS THE LOCK(S):
+RECORD LOCKS space id 42 page no 5 n bits 72 index uk_biz_no of table `shop`.`inventory_reservation` trx id 421081 lock_mode X locks gap before rec
+Record lock, heap no 3 PHYSICAL RECORD: n_fields 2; compact format; info bits 0
+ 0: len 8; hex 4f52442d31303035; asc ORD-1005;;
+ 1: len 8; hex 8000000000000005; asc         ;;
 
-*** (1) WAITING FOR THIS LOCK TO BE GRANTED:      ← 事务 1 等待的锁
-RECORD LOCKS space id 30 page no 4 n bits 72 index PRIMARY
-of table `db`.`orders` trx id 12345
-Record lock, heap no 3 PHYSICAL RECORD ... id=2   ← 想拿 id=2 的行锁
+*** (1) WAITING FOR THIS LOCK TO BE GRANTED:
+RECORD LOCKS space id 42 page no 5 n bits 72 index uk_biz_no of table `shop`.`inventory_reservation` trx id 421081 lock_mode X locks gap before rec insert intention waiting
+Record lock, heap no 3 PHYSICAL RECORD: n_fields 2; compact format; info bits 0
+ 0: len 8; hex 4f52442d31303035; asc ORD-1005;;
+ 1: len 8; hex 8000000000000005; asc         ;;
 
-*** (2) TRANSACTION:                              ← 事务 2
-TRANSACTION 12346, ACTIVE 5 sec
-UPDATE orders SET status=1 WHERE id=1
+*** (2) TRANSACTION:
+TRANSACTION 421082, ACTIVE 4 sec inserting
+mysql tables in use 1, locked 1
+LOCK WAIT 3 lock struct(s), heap size 1128, 2 row lock(s), undo log entries 1
+MySQL thread id 513, OS thread handle 140239982708480, query id 94018 10.0.1.21 app_user update
+INSERT INTO inventory_reservation (biz_no, sku_id, qty, status) VALUES ('ORD-1003', 150, 1, 0)
 
-*** (2) HOLDS THE LOCK(S):                        ← 持有 id=2
-RECORD LOCKS ... id=2
+*** (2) HOLDS THE LOCK(S):
+RECORD LOCKS space id 42 page no 5 n bits 72 index uk_biz_no of table `shop`.`inventory_reservation` trx id 421082 lock_mode X locks gap before rec
+Record lock, heap no 3 PHYSICAL RECORD: n_fields 2; compact format; info bits 0
+ 0: len 8; hex 4f52442d31303035; asc ORD-1005;;
+ 1: len 8; hex 8000000000000005; asc         ;;
 
-*** (2) WAITING FOR THIS LOCK TO BE GRANTED:      ← 等待 id=1
-RECORD LOCKS ... id=1
+*** (2) WAITING FOR THIS LOCK TO BE GRANTED:
+RECORD LOCKS space id 42 page no 5 n bits 72 index uk_biz_no of table `shop`.`inventory_reservation` trx id 421082 lock_mode X locks gap before rec insert intention waiting
+Record lock, heap no 3 PHYSICAL RECORD: n_fields 2; compact format; info bits 0
+ 0: len 8; hex 4f52442d31303035; asc ORD-1005;;
+ 1: len 8; hex 8000000000000005; asc         ;;
 
-*** WE ROLL BACK TRANSACTION (2)                  ← MySQL 回滚事务 2
+*** WE ROLL BACK TRANSACTION (2)
 ```
 
-**解读 4 步流程**：
-1. 看 **TRANSACTION (1) / (2)** 各执行的 SQL
-2. 看 **HOLDS THE LOCK(S)** 各自持有什么锁（哪个表、哪行、什么锁）
-3. 看 **WAITING FOR THIS LOCK** 各自在等什么锁
-4. 看 **WE ROLL BACK TRANSACTION** 哪个被牺牲（**通常是 undo log 量较小的**）
+##### ④ 等待图（Wait-For Graph）与日志 4 步拆解
+
+```mermaid
+flowchart LR
+    Gap["uk_biz_no 间隙 ('ORD-1001', 'ORD-1005')<br/>锚点记录: heap no 3 ('ORD-1005', id=5)"]
+    T1["事务 T1 (trx 421081)<br/>INSERT 'ORD-1002'"]
+    T2["事务 T2 (trx 421082)<br/>INSERT 'ORD-1003'"]
+
+    Gap -.->|"已持有: X locks gap before rec (兼容)"| T1
+    Gap -.->|"已持有: X locks gap before rec (兼容)"| T2
+    T1 -->|"申请 insert intention<br/>被 T2 的 Gap Lock 阻塞"| T2
+    T2 -->|"申请 insert intention<br/>被 T1 的 Gap Lock 阻塞"| T1
+```
+
+面试现场拿到这样一段日志，按 **4 步拆解** 即可精准归因：
+
+1. **先看两个 `TRANSACTION` 头部与 SQL**：日志只展示**触发死锁时正在执行的那条语句**（这里是两条 `INSERT`），**不展示事务里更早执行的语句**！看到 `undo log entries 1` 说明 `INSERT` 已写完聚簇索引 `PRIMARY`，卡在写二级索引阶段；而双方却已经提前持有了 `uk_biz_no` 的间隙锁，由此即可反推出事务前面一定执行过查空（如 `SELECT ... FOR UPDATE` 或 `UPDATE/DELETE` 未命中行）。
+2. **定位表、索引与物理记录**：`index uk_biz_no of table shop.inventory_reservation` 明确冲突点不在主键，而在唯一索引 `uk_biz_no`；`PHYSICAL RECORD` 的两个字段分别是索引列值 `0: asc ORD-1005`（十六进制 `4f52442d31303035`）与隐藏附带的主键值 `1: hex 8000000000000005`（InnoDB 对有符号 `BIGINT` 翻转符号位以便字节序比较，即 `id = 5`）。`heap no 3` 表示该页第 2 条用户记录（0=Infimum，1=Supremum，2=`ORD-1001`，3=`ORD-1005`）。
+3. **解码锁模式，解释为何成环**：
+   - `lock_mode X locks gap before rec`（无 `insert intention`）：纯**间隙锁**，只锁 `'ORD-1005'` 之前的开区间 `('ORD-1001', 'ORD-1005')`，**不包含记录 `'ORD-1005'` 本身**，且**间隙锁之间不互斥**，所以 T1、T2 同时持有；
+   - `lock_mode X locks gap before rec insert intention waiting`：**插入意向锁**，与**他人的间隙锁互斥**（但两个插入意向锁之间不互斥）。因此 T1 等 T2 放开间隙锁，T2 等 T1 放开间隙锁，等待图成环。
+4. **看回滚牺牲品**：`WE ROLL BACK TRANSACTION (2)`。InnoDB 按 `TRX_WEIGHT`（undo log 条数 + 持锁数量）优先回滚代价更小的事务；本例两者权重相同（各 1 条 undo、3 个 lock struct），于是回滚触发死锁检测的后来者 T2。
+
+##### ⑤ 修复前后对比（按根因选策略）
+
+| 死锁根因 | 修复前（问题写法） | 修复后（落地改造） |
+|---------|------------------|------------------|
+| **“先 `FOR UPDATE` 探空再 `INSERT`”产生间隙锁**（本例主因） | `BEGIN;` → `SELECT ... WHERE biz_no = ? FOR UPDATE;` → 无记录则 `INSERT ...;` → `COMMIT;` | **去掉探空加锁，直接依赖 `uk_biz_no` 唯一约束做原子写入**：使用 `INSERT IGNORE INTO inventory_reservation (...) VALUES (...);`（判断 `ROW_COUNT()`）或 `INSERT INTO ... ON DUPLICATE KEY UPDATE qty = qty;`；或先普通 `SELECT` 快照查，再直接 `INSERT` 捕获 `1062` 唯一键冲突走幂等分支 |
+| **大事务持锁时间长 / 间隙锁范围过大** | 事务内夹杂远程 RPC、参数校验与多次查询；或对无索引列执行 `UPDATE/DELETE` 导致全聚簇索引扫出大面积临键锁 | **减小事务粒度**：把非 DB 逻辑移出事务，确保 `WHERE` 命中高选择性索引；若业务不依赖 RR 事务级快照且 binlog 为 `ROW` 模式，可评估切为 **RC 隔离级别**（消除普通搜索扫描的间隙锁，但仍须留意唯一键冲突检查与外键检查） |
+| **多行/多单据加锁顺序不一致**（如批量扣减多个 SKU） | 事务 A 先锁 `sku_id = 100` 再锁 `200`；事务 B 先锁 `sku_id = 200` 再锁 `100` | **统一访问顺序**：业务层先按主键 `id`（或 `sku_id`）升序排序后再逐行更新；若走二级索引更新且存在并发回表交叉，可先查出目标主键 `id` 列表，排序后用 `WHERE id IN (...)` 按主键定点加锁 |
 
 #### 常见死锁场景速判
 

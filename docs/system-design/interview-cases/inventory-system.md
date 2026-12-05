@@ -61,19 +61,19 @@ graph TB
 
     subgraph Cache["缓存层"]
         LOCAL["JVM 本地缓存<br/>Caffeine<br/>售罄标记 TTL 30s"]
-        REDIS_BUCKET["Redis 分桶<br/>inventory:sku:{id}:bucket:{0~99}<br/>DECR 原子扣减"]
-        REDIS_IDEMPOTENT["Redis 幂等<br/>deducted:order:{orderId}<br/>TTL 30min"]
+        REDIS_BUCKET["Redis 分桶（同 slot hash tag）<br/>inventory:{sku:id:bucket:0~99}<br/>单桶原子扣减 + 桶内重试去重"]
+        BUCKET_BITMAP["非空桶位图 / 活跃桶索引<br/>跳过已耗尽分桶"]
         SOLD_OUT_FLAG["Redis 售罄标记<br/>soldout:sku:{id}<br/>TTL 30s"]
     end
 
     subgraph MQ["消息队列 RocketMQ"]
         DEDUCT_TOPIC["库存扣减 Topic<br/>（异步落库）"]
-        ROLLBACK_TOPIC["库存回滚 Topic<br/>（超时归还）"]
+        ROLLBACK_TOPIC["库存回滚 Topic<br/>（Outbox 投递归还）"]
     end
 
     subgraph DB["数据层 MySQL"]
         INVENTORY_TABLE["inventory 表<br/>total / available / frozen"]
-        JOURNAL_TABLE["inventory_journal 流水表<br/>每次扣减有记录"]
+        JOURNAL_TABLE["inventory_journal 流水表<br/>uk_order_no 权威幂等兜底"]
     end
 
     subgraph Monitor["监控告警"]
@@ -84,11 +84,11 @@ graph TB
     APP -->|"下单请求"| ORDER_HANDLER
     ORDER_HANDLER --> DEDUCT_API
     DEDUCT_API --> LOCAL
-    LOCAL -->|"未售罄"| REDIS_IDEMPOTENT
-    REDIS_IDEMPOTENT -->|"非重复请求"| REDIS_BUCKET
+    LOCAL -->|"未售罄"| BUCKET_BITMAP
+    BUCKET_BITMAP -->|"路由非空分桶"| REDIS_BUCKET
     REDIS_BUCKET -->|"扣减成功"| DEDUCT_TOPIC
-    DEDUCT_TOPIC -->|"异步消费"| INVENTORY_TABLE
-    REDIS_BUCKET -->|"某桶售罄"| SOLD_OUT_FLAG
+    DEDUCT_TOPIC -->|"事务落库+幂等校验"| INVENTORY_TABLE
+    REDIS_BUCKET -->|"全部分桶耗尽"| SOLD_OUT_FLAG
 
     TIMEOUT_JOB --> ROLLBACK_API
     ROLLBACK_API --> REDIS_BUCKET
@@ -110,14 +110,20 @@ graph TB
 
 **问题：** 单一 Redis Key（`inventory:sku:1001`）在 50 万 QPS 下是一个超级热点，即使 Redis 本身能支撑，单个 Key 也会被路由到集群中一个特定节点，该节点成为瓶颈（Redis 集群按 Key 的 slot 路由，热点 Key 只在一个节点上）。
 
+**Redis Cluster 的 `CROSSSLOT` 陷阱与正确分桶设计：**
+- 如果在同一个 Lua 脚本里同时操作分桶 Key（`inventory:sku:1001:bucket:37`）和全局幂等 Key（`deducted:order:9876543210`），两个 Key 在 Redis Cluster 中会落到不同 hash slot，执行会直接报 `CROSSSLOT Keys in request don't hash to the same slot`。
+- 如果强行给两者都加上同 SKU 的 hash tag（如 `{sku:1001}`），则该 SKU 的 100 个分桶又会被路由回同一个 slot 与同一个分片节点，彻底抵消分桶的水平扩展效果。
+- **正确做法**：以 `{sku}:{bucket}` 作为 hash tag（如 `inventory:{sku:1001:bucket:37}` 与桶内短时重试去重 Key `deducted:{sku:1001:bucket:37}:order:9876543210`），保证**单桶内原子扣减落在同一 slot，同时不同分桶仍均匀打散到集群各节点**；而跨桶探测、故障切换场景下的全局强幂等，则交由 **权威 DB 唯一幂等表（`uk_order_no`）+ Outbox** 兜底（重试时先按订单号核验权威状态，避免把 Redis 缓存当作唯一幂等边界）。
+- **防误判全局售罄**：切忌“某个分桶空了 → 查一个兜底桶空了 → 直接标全局售罄”，因为其他未探测的分桶可能仍有库存，会造成大面积**少卖**。应结合**非空桶位图**（或本地活跃桶索引）跳过已耗尽分桶，按环形顺序轮询探测其余非空分桶，只有**所有分桶均不足**时才触发售罄核验。
+
 **分桶策略：**
 
 ```java
 public class BucketInventoryService {
-    private static final int BUCKET_COUNT = 100;  // 正常活动用100桶
+    private static final int BUCKET_COUNT = 100;  // 教学示例：大促热点 SKU 拆为 100 桶
 
     /**
-     * 库存扣减（分桶路由）
+     * 库存扣减（分桶路由 + 非空桶探测）
      * @return true=扣减成功, false=库存不足
      */
     public boolean deductInventory(Long skuId, Long orderId, int qty) {
@@ -126,46 +132,39 @@ public class BucketInventoryService {
             return false; // 已售罄，直接拒绝
         }
 
-        // Step 2: 幂等检查（防止网络重试导致重复扣减）
-        String idempotencyKey = "deducted:order:" + orderId;
-        if (redis.exists(idempotencyKey)) {
-            // 已处理过，幂等返回成功
-            return true;
+        // Step 2: 结合非空桶位图，从订单路由到的起始桶开始环形探测
+        int startBucket = Math.floorMod(CRC32.checksum(orderId), BUCKET_COUNT);
+        BitSet emptyMask = getEmptyBucketBitmap(skuId); // 仅作跳过提示，回滚/补货时清除对应位
+
+        for (int step = 0; step < BUCKET_COUNT; step++) {
+            int bucketIndex = (startBucket + step) % BUCKET_COUNT;
+            if (emptyMask.get(bucketIndex)) {
+                continue; // 快速跳过已知为空的桶，降低无效探测
+            }
+
+            // 同一分桶内使用 {sku}:{bucket} hash tag，保证 Lua 内所有 Key 位于同一 slot
+            String hashTag = "{sku:" + skuId + ":bucket:" + bucketIndex + "}";
+            String bucketKey = "inventory:" + hashTag;
+            String bucketIdemKey = "deducted:" + hashTag + ":order:" + orderId;
+
+            // Step 3: 单桶内 Lua 原子扣减（含同桶短时重试去重；全局跨桶强幂等由 DB 唯一约束/Outbox 兜底）
+            Long remaining = executeDeductLua(bucketKey, bucketIdemKey, qty, 1800);
+            if (remaining != null && remaining >= 0) {
+                if (remaining == 0) {
+                    markBucketEmpty(skuId, bucketIndex);
+                }
+                // 写入待确认扣减事件（权威落库由 Outbox/MQ + DB 唯一幂等表保障）
+                publishDeductEvent(skuId, orderId, bucketIndex, qty);
+                return true;
+            }
+
+            // 当前桶不足（可能已被其他请求抢空），标记位图并继续尝试其他非空桶
+            markBucketEmpty(skuId, bucketIndex);
         }
 
-        // Step 3: 路由到具体桶（CRC32 保证均匀分布）
-        int bucketIndex = (int) (CRC32.checksum(orderId) % BUCKET_COUNT);
-        String bucketKey = "inventory:sku:" + skuId + ":bucket:" + bucketIndex;
-
-        // Step 4: Lua 脚本原子扣减（DECR + 幂等标记一起做）
-        Long remaining = executeDeductLua(bucketKey, idempotencyKey, qty);
-
-        if (remaining == null || remaining < 0) {
-            // 当前桶售罄，尝试溢出到全局兜底桶
-            return tryGlobalFallbackBucket(skuId, orderId, qty);
-        }
-
-        // Step 5: 如果桶剩余库存接近 0，设置售罄标记
-        if (remaining == 0) {
-            checkAndMarkSoldOut(skuId);
-        }
-
-        return true;
-    }
-    
-    /**
-     * 全局兜底桶（预留 5% 库存）
-     * 当分桶均售罄时，从全局桶兜底
-     */
-    private boolean tryGlobalFallbackBucket(Long skuId, Long orderId, int qty) {
-        String globalKey = "inventory:sku:" + skuId + ":global";
-        String idempotencyKey = "deducted:order:" + orderId;
-        Long remaining = executeDeductLua(globalKey, idempotencyKey, qty);
-        if (remaining == null || remaining < 0) {
-            markAllSoldOut(skuId);  // 全局桶也空了，标记完全售罄
-            return false;
-        }
-        return true;
+        // Step 4: 仅当所有分桶均探测不足后，再做全桶核验并设置售罄标记（避免误拒其他有货桶）
+        checkAndMarkSoldOut(skuId);
+        return false;
     }
 }
 ```
@@ -192,12 +191,13 @@ N = ceil(预期峰值 QPS / 单 Redis 节点 QPS 上限)
 
 ### 决策二：Redis 预扣 + MySQL 最终确认
 
-**核心 Lua 脚本（幂等原子扣减）：**
+**核心 Lua 脚本（单桶同 slot 原子扣减）：**
 
 ```lua
--- KEYS[1]: bucket key，如 inventory:sku:1001:bucket:37
--- KEYS[2]: 幂等 key，如 deducted:order:9876543210
--- ARGV[1]: 扣减数量（通常为 1）
+-- KEYS[1]: bucket key，如 inventory:{sku:1001:bucket:37}
+-- KEYS[2]: 同桶短时幂等 key，如 deducted:{sku:1001:bucket:37}:order:9876543210
+--          两者共用 {sku:1001:bucket:37} hash tag，在 Redis Cluster 中必落同一 slot，避免 CROSSSLOT
+-- ARGV[1]: 扣减数量（正整数，通常为 1）
 -- ARGV[2]: 幂等 key TTL（秒）
 
 local bucket_key = KEYS[1]
@@ -205,32 +205,25 @@ local idempotent_key = KEYS[2]
 local qty = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 
--- 幂等检查：此 orderId 是否已扣减过
+if not qty or qty <= 0 then
+    return {-2, 0}
+end
+
+-- 同桶短时重试去重（跨桶与容灾级强幂等由权威 DB uk_order_no 兜底）
 if redis.call("EXISTS", idempotent_key) == 1 then
-    -- 已处理，幂等成功，返回当前剩余库存
     return {1, tonumber(redis.call("GET", bucket_key) or "0")}
 end
 
--- 检查库存是否充足
+-- Redis 单线程执行 Lua，判断 current >= qty 后再扣减，不会出现负库存
 local current = tonumber(redis.call("GET", bucket_key) or "0")
 if current < qty then
-    -- 库存不足
     return {-1, current}
 end
 
--- 原子扣减
 local remaining = redis.call("DECRBY", bucket_key, qty)
-
-if remaining < 0 then
-    -- 扣减后为负数（并发导致，需回滚）
-    redis.call("INCRBY", bucket_key, qty)
-    return {-1, 0}
-end
-
--- 记录幂等 key（防止重试）
 redis.call("SETEX", idempotent_key, ttl, "1")
 
-return {remaining, remaining}
+return {0, remaining}
 ```
 
 **三层数据状态流转：**
@@ -263,41 +256,53 @@ stateDiagram-v2
     已取消 --> Redis可用库存充足: INCR 归还库存
 ```
 
-**异步写 MySQL 的消费者设计：**
+**异步写 MySQL 的消费者设计（扣库存与写流水同事务 + `uk_order_no` 唯一约束幂等）：**
 ```java
 @RocketMQMessageListener(topic = "inventory-deduct-topic", consumerGroup = "inventory-consumer")
 public class InventoryDeductConsumer implements RocketMQListener<InventoryDeductMessage> {
-    
+
+    private final InventoryDeductTxService txService;
+
     @Override
     public void onMessage(InventoryDeductMessage msg) {
-        // 幂等处理（MQ 可能重复投递）
-        if (journalRepo.existsByOrderId(msg.getOrderId())) {
-            log.info("库存扣减消息重复，orderId={}", msg.getOrderId());
+        txService.deductAndRecordInTx(msg);
+    }
+}
+
+@Service
+public class InventoryDeductTxService {
+
+    /**
+     * 必须在同一数据库事务中完成“写幂等流水 + 扣减库存”：
+     * 1. 不能先查 exists 再分别执行扣减和插流水（崩溃或并发重投会导致双扣）
+     * 2. 借助 inventory_journal.uk_order_no 唯一约束原子拦截重复消费
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void deductAndRecordInTx(InventoryDeductMessage msg) {
+        try {
+            // 先插入流水占位（依赖 uk_order_no 唯一索引做原子幂等防重）
+            journalRepo.insert(InventoryJournal.builder()
+                .skuId(msg.getSkuId())
+                .orderId(msg.getOrderId())
+                .delta(-msg.getQty())
+                .type(JournalType.DEDUCT)
+                .createdAt(LocalDateTime.now())
+                .build());
+        } catch (DuplicateKeyException e) {
+            // 唯一索引冲突说明该订单已成功落库，幂等返回即可
+            log.info("库存扣减消息重复，已幂等跳过，orderId={}", msg.getOrderId());
             return;
         }
-        
-        // MySQL 扣减（乐观锁 + 最终一致校验）
-        int affected = inventoryRepo.deductAvailable(
-            msg.getSkuId(), msg.getQty(), msg.getOrderId()
-        );
-        
+
+        // 同事务执行 MySQL 条件扣减（UPDATE inventory SET available = available - ?, frozen = frozen + ?
+        // WHERE sku_id = ? AND available >= ?）
+        int affected = inventoryRepo.deductAvailable(msg.getSkuId(), msg.getQty());
         if (affected == 0) {
-            // MySQL 库存不足（Redis 已扣了但 MySQL 没有）
-            // 这是异常情况：需要告警 + 人工介入
-            alertService.critical("MySQL库存不足！skuId=" + msg.getSkuId() 
-                + " 但Redis已扣减，需要人工核查");
-            // 不重试，避免死循环；发送到死信队列
-            throw new ImmediateAcknowledgeAmqpException("进入死信队列等待人工处理");
+            // 事务将自动回滚上面的流水插入，避免脏流水；随后触发告警并投递死信队列人工核查
+            alertService.critical("MySQL库存不足！skuId=" + msg.getSkuId()
+                + ", orderId=" + msg.getOrderId() + "，需核查 Redis 与 DB 差异");
+            throw new InventoryShortageException("DB 库存不足，回滚事务并转死信处理");
         }
-        
-        // 记录库存流水（审计用）
-        journalRepo.insert(InventoryJournal.builder()
-            .skuId(msg.getSkuId())
-            .orderId(msg.getOrderId())
-            .delta(-msg.getQty())
-            .type(JournalType.DEDUCT)
-            .createdAt(LocalDateTime.now())
-            .build());
     }
 }
 ```
@@ -311,20 +316,15 @@ public class InventoryDeductConsumer implements RocketMQListener<InventoryDeduct
 **售罄标记方案：**
 
 ```java
-// 售罄检测：所有桶库存之和 = 0
+// 售罄检测：仅在全部分桶汇总库存 = 0 时才设置售罄标记
 private void checkAndMarkSoldOut(Long skuId) {
     long totalRemaining = 0;
     for (int i = 0; i < BUCKET_COUNT; i++) {
-        String key = "inventory:sku:" + skuId + ":bucket:" + i;
+        String key = "inventory:{sku:" + skuId + ":bucket:" + i + "}";
         String val = redis.get(key);
         totalRemaining += (val != null ? Long.parseLong(val) : 0);
     }
-    
-    // 加上全局兜底桶
-    String globalKey = "inventory:sku:" + skuId + ":global";
-    String globalVal = redis.get(globalKey);
-    totalRemaining += (globalVal != null ? Long.parseLong(globalVal) : 0);
-    
+
     if (totalRemaining <= 0) {
         // 设置 Redis 售罄标记（TTL 30s，防止补货后还显示售罄）
         redis.setex("soldout:sku:" + skuId, 30, "1");
@@ -374,48 +374,67 @@ flowchart TD
     K -->|"仍售罄"| M["保持售罄标记"]
 ```
 
-**定时任务实现（分布式锁保证单实例执行）：**
+**定时任务实现（分布式锁 + 独立事务 Bean + Outbox）：**
 ```java
-@Scheduled(fixedDelay = 60000)  // 每分钟执行
-public void processTimeoutOrders() {
-    // 分布式锁，防止多实例重复执行
-    String lockKey = "lock:timeout-order-job";
-    boolean locked = redis.setNX(lockKey, "1", 90);  // 90s 过期（大于任务执行时间）
-    if (!locked) return;
-    
-    try {
-        LocalDateTime timeout = LocalDateTime.now().minusMinutes(15);
-        // 分批处理，避免大事务
-        List<Order> timeoutOrders = orderRepo.findTimeoutOrders(timeout, 1000);
-        
-        for (Order order : timeoutOrders) {
-            try {
-                cancelAndRollback(order);
-            } catch (Exception e) {
-                // 单条失败不影响其他，记录日志告警
-                log.error("超时订单处理失败，orderId={}", order.getId(), e);
+@Component
+public class TimeoutOrderCompensationJob {
+    private final OrderCancellationTxService cancellationTxService;
+
+    @Scheduled(fixedDelay = 60000)  // 每分钟执行
+    public void processTimeoutOrders() {
+        // 分布式锁（携带唯一 token，释放时用 Lua 校验归属，防锁过期后误删他人锁）
+        String lockKey = "lock:timeout-order-job";
+        String lockToken = UUID.randomUUID().toString();
+        boolean locked = redis.setIfAbsent(lockKey, lockToken, Duration.ofSeconds(90));
+        if (!locked) return;
+
+        try {
+            LocalDateTime timeout = LocalDateTime.now().minusMinutes(15);
+            // 分批处理，避免大事务
+            List<Order> timeoutOrders = orderRepo.findTimeoutOrders(timeout, 1000);
+
+            for (Order order : timeoutOrders) {
+                try {
+                    // 通过独立 Spring Bean 调用 public @Transactional 方法，避免同类 private 自调用绕过 AOP 代理
+                    cancellationTxService.cancelAndWriteOutbox(order);
+                } catch (Exception e) {
+                    log.error("超时订单处理失败，orderId={}", order.getId(), e);
+                }
             }
+            log.info("超时订单处理完成，共处理 {} 条", timeoutOrders.size());
+        } finally {
+            releaseLockIfOwner(lockKey, lockToken);
         }
-        
-        log.info("超时订单处理完成，共处理 {} 条", timeoutOrders.size());
-    } finally {
-        redis.del(lockKey);
     }
 }
 
-@Transactional
-private void cancelAndRollback(Order order) {
-    // 1. CAS 更新订单状态（防并发）
-    int updated = orderRepo.cancelIfPending(order.getId());
-    if (updated == 0) return;  // 已被其他操作处理（如用户刚付款）
-    
-    // 2. 发送回滚 MQ 消息（异步处理 Redis + MySQL 回滚）
-    mqSender.send("inventory-rollback-topic", InventoryRollbackMessage.builder()
-        .skuId(order.getSkuId())
-        .orderId(order.getId())
-        .qty(order.getQuantity())
-        .reason("TIMEOUT")
-        .build());
+@Service
+public class OrderCancellationTxService {
+
+    /**
+     * 取消订单与写 Outbox 放在同一数据库事务：
+     * - 避免“DB 取消成功但发 MQ 失败”或“MQ 已发但 DB 事务回滚”的双写不一致
+     * - 由独立 Outbox Relay / CDC 异步投递至 RocketMQ，下游按 orderId 幂等回滚库存
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void cancelAndWriteOutbox(Order order) {
+        // 1. CAS 更新订单状态（防与用户刚付款并发冲突）
+        int updated = orderRepo.cancelIfPending(order.getId());
+        if (updated == 0) return;
+
+        // 2. 同事务写入 Outbox 事件表
+        outboxRepo.insert(OutboxEvent.builder()
+            .eventKey("rollback:" + order.getId())
+            .topic("inventory-rollback-topic")
+            .payload(toJson(InventoryRollbackMessage.builder()
+                .skuId(order.getSkuId())
+                .orderId(order.getId())
+                .qty(order.getQuantity())
+                .reason("TIMEOUT")
+                .build()))
+            .status("PENDING")
+            .build());
+    }
 }
 ```
 
@@ -427,13 +446,13 @@ private void cancelAndRollback(Order order) {
 
 ```
 Step 1：预估峰值流量
-    - 参考历史双十一数据 + 今年活动力度（营销预算增幅）
+    - 参考历史大促数据 + 当次活动力度（营销预算增幅）
     - 爆款商品单独评估：某款商品预计备货 10 万件，用户预约数 200 万人
     - 预计峰值 QPS = min(备货量 ÷ 30秒, 500,000)
 
 Step 2：计算分桶数
     N = ceil(峰值 QPS / (Redis 单节点 QPS × 0.7))  // 0.7 为安全系数
-    iPhone 15 Pro：500,000 ÷ 70,000 = ceil(7.14) = 8 → 取 100（留充足 buffer）
+    教学示例爆款 SKU：500,000 ÷ 70,000 = ceil(7.14) = 8 → 取 100（留充足 buffer）
 
 Step 3：Redis 内存规划
     每桶：key（50B）+ value（8B）= ~58B
@@ -443,21 +462,21 @@ Step 3：Redis 内存规划
     合计：~1GB（Redis 集群 ÷ 节点数）
 
 Step 4：全链路压测
-    - 使用 jmeter / 阿里 PTS 模拟 100万用户同时下单
+    - 使用 JMeter / 压测平台模拟 100万用户同时下单
     - 压测目标：峰值 QPS ×1.5 的流量下，P99 < 100ms，成功率 > 99%，零超卖
     - 压测必须在隔离环境（压测标）下进行，避免污染生产数据
 ```
 
-**压测关键指标：**
+**压测验收基线（教学示例）：**
 
-| 指标 | 目标值 | 压测结果 | 是否达标 |
-|------|--------|----------|----------|
-| 库存扣减成功率 | > 99% | 99.7% | 达标 |
-| P99 延迟 | < 100ms | 67ms | 达标 |
-| 超卖件数 | = 0 | 0 | 达标 |
-| Redis CPU | < 70% | 58% | 达标 |
-| MySQL CPU | < 60% | 43% | 达标 |
-| 幂等重复请求正确处理 | 100% | 100% | 达标 |
+| 指标 | 验收目标值 | 示例压测基线（教学假设） | 关注重点 |
+|------|----------|--------------------------|----------|
+| 库存扣减成功率 | > 99% | 99.7% | 排除售罄拒绝后的系统异常率 |
+| P99 延迟 | < 100ms | 67ms | 关注分桶探测与重试尾延迟 |
+| 超卖件数 | = 0 | 0 | 以 MySQL 最终账务流水对账为准 |
+| Redis CPU | < 70% | 58% | 排查是否存在单分片热点倾斜 |
+| MySQL CPU | < 60% | 43% | 排查异步落库堆积与行锁竞争 |
+| 幂等重复请求正确处理 | 100% | 100% | 覆盖同桶重试、跨桶重试与 MQ 重复投递 |
 
 ---
 
@@ -493,7 +512,7 @@ CREATE TABLE inventory_journal_0001 (
     before_val  INT NOT NULL,               -- 变更前 available 值（审计用）
     after_val   INT NOT NULL,               -- 变更后 available 值
     created_at  DATETIME NOT NULL,
-    UNIQUE KEY uk_order_type (order_id, type),   -- 防重复流水
+    UNIQUE KEY uk_order_no (order_id, type),     -- 权威幂等唯一约束，防重复扣减/重复回滚流水
     KEY idx_sku_created (sku_id, created_at)
 ) ENGINE=InnoDB;
 ```
@@ -563,9 +582,9 @@ sequenceDiagram
 
 ## 踩过的坑 / 生产经验
 
-### 坑一：超卖复现——DECR 后网络超时导致重复扣减
+### 坑一：超卖推演——DECR 后网络超时导致重复扣减
 
-**事故复现：**
+**故障推演：**
 ```
 时序：
 T1: 用户下单，订单服务调用库存服务 DECR Redis
@@ -575,71 +594,63 @@ T4: 订单服务认为失败，触发重试
 T5: 重试再次 DECR，库存从 0 变为 -1（超卖！）
 ```
 
-**根因：** DECR 本身幂等性不够——同一个 orderId 可以触发多次 DECR。
+**根因：** 裸 `DECR` 没有条件检查与幂等校验——同一个 `orderId` 重试可以触发多次扣减，且未校验 `current >= qty` 会把库存扣成负数。
 
-**解决方案（Lua 幂等脚本）：**
+**解决方案（同 slot 原子 Lua + DB 唯一约束兜底）：**
 
-在上文 Lua 脚本中，先检查 `deducted:order:{orderId}` 是否存在：
-- 存在 → 说明已扣过，直接返回成功（幂等）
-- 不存在 → 执行 DECR，然后 SET 幂等 key
-
-关键点：DECR 和 SET 幂等 key 在一个 Lua 脚本中原子执行，不会出现"DECR 成功但幂等 key 未写入"的中间状态。
+- 在单个分桶内，使用 `{sku}:{bucket}` hash tag 将分桶库存 Key 与桶内去重 Key 绑定到同一 slot，用 Lua 原子执行“检查去重 → 校验 `current >= qty` → `DECRBY` → 写入去重 Key”，避免 `CROSSSLOT` 与负库存；
+- 在权威数据库层，扣库存与写 `inventory_journal` 置于同一事务，由 `uk_order_no (order_id, type)` 唯一索引兜底跨桶重试与 MQ 重复投递。
 
 ### 坑二：分桶数过多导致汇总查询成本飙升
 
-**事故经过：**  
-大促期间将分桶数设为 1000（过度优化），查询"当前可用库存"时需要聚合 1000 个 Redis key。1000 次 GET 操作约耗时 20ms，在高并发下成为瓶颈（每次下单前的库存展示都需要查询）。
+**典型故障场景：**  
+若将分桶数盲目设为 1000（过度拆分），查询"当前可用库存"时需要聚合 1000 个 Redis Key。1000 次分散读取耗时约 20ms，在高并发下反而成为瓶颈（每次下单前的库存展示都需要查询）。
 
 **解决方案：**
 1. 库存查询与库存扣减分离：
-   - **扣减路径**：不需要查总库存，直接 DECR 目标桶，结果 >= 0 即成功
+   - **扣减路径**：不需要查总库存，通过非空桶位图路由并原子扣减目标桶
    - **展示路径**：每 30 秒批量汇总一次总库存，写入单独的 `inventory:sku:{id}:total_cache` key，展示用这个值（允许 30s 延迟）
 2. 桶数动态调整：活动前扩桶（100），活动结束后缩桶（10）：
 ```java
-// 活动结束后缩桶（将 100 桶合并到 10 桶）
+// 活动结束后缩桶（将 100 桶合并到 10 桶；实际操作需在低峰/停写窗口或通过版本切换避免并发丢更新）
 public void shrinkBuckets(Long skuId, int fromBuckets, int toBuckets) {
-    List<Long> allValues = new ArrayList<>();
-    // 读取所有桶的当前值
+    long total = 0;
     for (int i = 0; i < fromBuckets; i++) {
-        String val = redis.get("inventory:sku:" + skuId + ":bucket:" + i);
-        allValues.add(val != null ? Long.parseLong(val) : 0);
+        String val = redis.get("inventory:{sku:" + skuId + ":bucket:" + i + "}");
+        total += (val != null ? Long.parseLong(val) : 0);
     }
-    long total = allValues.stream().mapToLong(Long::longValue).sum();
-    
-    // 重新均分到新的桶数
+
     long perBucket = total / toBuckets;
     long remainder = total % toBuckets;
-    try (Pipeline pipe = jedis.pipelined()) {
-        for (int i = 0; i < toBuckets; i++) {
-            pipe.set("inventory:sku:" + skuId + ":bucket:" + i,
-                     String.valueOf(perBucket + (i == 0 ? remainder : 0)));
-        }
-        // 删除多余的桶
-        for (int i = toBuckets; i < fromBuckets; i++) {
-            pipe.del("inventory:sku:" + skuId + ":bucket:" + i);
-        }
-        pipe.sync();
+    for (int i = 0; i < toBuckets; i++) {
+        redis.set("inventory:{sku:" + skuId + ":bucket:" + i + "}",
+                  String.valueOf(perBucket + (i == 0 ? remainder : 0)));
+    }
+    for (int i = toBuckets; i < fromBuckets; i++) {
+        redis.del("inventory:{sku:" + skuId + ":bucket:" + i + "}");
     }
 }
 ```
 
 ### 坑三：Redis 主从切换导致库存短暂"复活"
 
-**事故经过：**  
-Redis 主节点故障，Sentinel 在 30 秒内完成主从切换，新主节点（原从节点）数据比主节点落后约 2 秒，导致约 2 秒内的 DECR 操作被"丢失"，库存从 0 恢复为若干件，又有新的订单能创建，导致轻微超卖（约 50 件）。
+**典型故障场景：**  
+Redis 主节点故障后，Sentinel / Cluster 将原从节点提升为新主节点。由于 Redis 主从复制默认是**异步**的，新主节点可能落后原主节点数秒的写入，导致近期已执行的 `DECRBY` 丢失，库存凭空恢复，新流量继续进入引发超卖风险。
+
+**常见误区：** 仅仅把主库配置为 `AOF + appendfsync always` **无法消除**主从异步复制切换丢数——`fsync=always` 只保证原主库本地磁盘落盘（而且会严重拉低写入吞吐），只要增量命令尚未复制到从库，主节点宕机切换后这部分扣减依然会丢失。
 
 **解决方案：**
-1. 短期：主从切换后，主动触发一次 DB → Redis 的库存校验，如发现 Redis > MySQL available，强制将 Redis 调整为 MySQL 值
-2. 长期：将 Redis 配置为 AOF + fsync=always（每次写操作都刷盘），性能下降 20% 但数据安全性大幅提升
-3. 超卖兜底：MySQL Consumer 在执行 `UPDATE inventory SET available=available-1` 时，加 WHERE 条件 `available > 0`；若 affected=0，说明超卖，触发告警 + 人工处理
+1. **DB 权威兜底**：MySQL 消费扣减必须在事务内带条件 `WHERE sku_id = ? AND available >= ?` 并配合 `uk_order_no` 唯一流水校验；若 `affected = 0` 说明预扣与权威库存冲突，立即触发告警、取消异常未支付订单或走人工核查，确保不突破真实库存底线。
+2. **切换后权威对账与状态核查**：监听主从切换事件，对高热 SKU 触发一次 DB → Redis 对账——以 MySQL `available` 扣除在途未落库扣减事件（Outbox/MQ 状态核查）后的净可用库存为准，重算并覆盖 Redis 分桶值，必要时在短暂对账窗口内降级限流或回源 DB。
+3. **降低复制窗口（仅作缓解，非零丢失承诺）**：优化主从网络、监控复制偏移量（`repl_offset`），对极少核心资产场景直接走数据库强一致扣减，而不依赖 Redis 主从。
 
 ### 坑四：售罄标记未及时清除导致少卖
 
-**事故经过：**  
-某商品在 00:00:05 短暂售罄（100 桶库存瞬间耗尽），售罄标记 TTL 设置的是 5 分钟。00:00:10 时，大量支付超时订单被取消（15 万用户只下单未支付），库存回滚到 Redis，商品实际已有库存，但售罄标记仍有效（还剩 4 分钟 50 秒），导致 4 分钟 50 秒内所有用户看到"售罄"，损失约 8000 笔可能的成交。
+**典型故障场景：**  
+某商品在活动开始后瞬间售罄，若售罄标记 TTL 设为 5 分钟，而几分钟内大量超时未支付订单被取消并归还库存，商品实际已有货却因为缓存标记尚未过期，导致后续用户在剩余窗口内仍看到"售罄"，造成明显少卖。
 
 **解决方案：**
-- 库存回滚时主动清除售罄标记：回滚 Consumer 在 INCRBY 之后，检查总库存，如总库存 > 0，立即 DEL `soldout:sku:{id}`，同时广播清除本地缓存（通过 Redis Pub/Sub）
+- 库存回滚时主动清除售罄标记与对应分桶的空桶位图：回滚 Consumer 在 `INCRBY` 归还库存之后，立即清除空桶位图对应 bit 与 `soldout:sku:{id}`，同时通过消息/广播通知各节点失效 JVM 本地缓存
 - TTL 从 5 分钟缩短为 30 秒（权衡：频繁重查 Redis 的成本 vs 少卖的损失）
 
 ---
@@ -682,9 +693,9 @@ Phase 4：Redis 分桶（当前架构）
     优点：水平扩展，500,000+ QPS
     瓶颈：桶数调优 + 一致性保障复杂度
     ↓ 更严苛的一致性要求
-Phase 5：Redis + MQ + MySQL 三层 + 全链路对账
+Phase 5：Redis + Outbox/MQ + MySQL 三层 + 全链路对账
     优点：完整的一致性保障体系
-    现状：阿里当前生产方案
+    定位：大型高并发电商推荐演进方案（教学参考）
 ```
 
 ### 监控与告警指标

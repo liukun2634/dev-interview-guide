@@ -4,16 +4,9 @@ title: 操作系统
 
 # 操作系统
 
-本章覆盖操作系统核心原理，按 **进程与并发 / 内存与存储 / I/O 与系统调用 / 虚拟化与容器** 四大板块组织，系统讲解后端面试必考知识点。
+本章覆盖操作系统核心原理，按 **进程与并发 / 内存与存储 / I/O 与系统调用 / 虚拟化与容器** 四大板块组织，系统梳理后端与基础架构面试高频问题。
 
-## 怎么使用这一章
-
-1. 先看进程与线程，建立对并发执行、上下文切换、IPC 的基本认知。
-2. 再看同步与锁原理，理解 CAS / futex / RCU——这是并发面试的底层基石。
-3. 然后看内存管理与 I/O 模型，掌握虚拟内存和 select/poll/epoll、零拷贝——高频考点。
-4. 最后补齐系统调用、文件系统与容器隔离，形成完整体系。
-
-## 分类地图
+## 知识地图 {#分类地图}
 
 ### 进程与并发
 
@@ -43,9 +36,20 @@ title: 操作系统
 |------|------|------|
 | [🔥 容器隔离原理](./containers-and-isolation) | 容器的内核实现机制 | Namespace、cgroup v2、Capabilities、seccomp、OverlayFS |
 
-## 建议顺序
+## 推荐阅读顺序 {#建议顺序}
 
-1. 先看 [进程与线程](./process-and-thread)，打牢并发基础。
-2. 再看 [同步与锁原理](./synchronization)，吃透 CAS / futex / RCU。
-3. 然后看 [内存管理](./memory-management) 与 [I/O 模型](./io-model)，这是后端面试的高频考点。
-4. 最后看 [系统调用与中断](./syscall-interrupt)、[文件系统](./file-system) 和 [容器隔离原理](./containers-and-isolation)，补全体系。
+1. **建立并发执行模型**：先读 [进程与线程](./process-and-thread) 与 [CPU 调度](./cpu-scheduling)，厘清上下文切换、IPC、死锁与 CFS/EEVDF 调度。
+2. **打通底层同步基石**：接着读 [同步与锁原理](./synchronization)，把 CAS、内存屏障、futex 与 RCU 串到语言级锁实现上。
+3. **攻克最高频考点**：随后精读 [内存管理](./memory-management) 与 [I/O 模型](./io-model)，吃透虚拟内存/OOM 与 epoll/零拷贝/io_uring。
+4. **补全内核边界与生产形态**：最后看 [系统调用与中断](./syscall-interrupt)、[文件系统](./file-system) 与 [容器隔离原理](./containers-and-isolation)，把单机内核机制映射到容器与线上排障。
+
+## 反例自测入口
+
+读完任意专题后，试着脱离正文回答下面 6 个线上反例——答不上来的地方直接点进对应页面精读：
+
+- **高核数自旋反而更慢**：为什么把互斥锁全换成自旋锁后，CPU 100% 但系统吞吐反而骤降？ → [同步与锁原理](./synchronization)
+- **还有空余内存却被 OOM Killer 干掉**：为什么宿主机还有可用内存，容器内进程却突然退出（Exit 137）？ → [内存管理](./memory-management) · [容器隔离原理](./containers-and-isolation)
+- **CPU 利用率不高但 P99 飙升**：为什么容器 CPU 均值只有 40%，业务接口却频繁出现百毫秒长尾（CFS Throttling）？ → [CPU 调度](./cpu-scheduling) · [容器隔离原理](./containers-and-isolation)
+- **换了 `epoll` ET 或零拷贝却踩坑**：`epoll` 边缘触发（ET）漏读或饿死怎么发生的？`sendfile` 在什么场景下根本“零”不了？ → [I/O 模型](./io-model)
+- **删了 50GB 日志磁盘却没释放**：为什么 `rm` 掉大日志文件后 `df -h` 使用率依然 100%？ → [文件系统](./file-system)
+- **同样像“系统调用”开销差十倍**：为什么高频调用 `gettimeofday`/`clock_gettime` 几乎不陷入内核，而 `read`/`write` 却有明显上下文切换代价？ → [系统调用与中断](./syscall-interrupt)

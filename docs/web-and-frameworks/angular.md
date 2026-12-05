@@ -57,7 +57,7 @@ Angular 的发展可分为**两段历史**：AngularJS（1.x）和 Angular（2+�
 3. **"Ivy 是什么？为什么重要？"** → Angular 9 默认启用的新编译器/运行时，相比 View Engine：**bundle 体积减小、增量编译更快、调试更友好、为 Standalone / Signals 等新特性铺路**。Angular 12 后 View Engine 完全移除。
 4. **"Standalone Components 解决了什么问题？"** → 干掉 NgModule 的样板代码，组件可以独立声明依赖（直接在 `imports` 中写其他组件/指令/管道），**学习曲线接近 React/Vue**。
 5. **"Signals 和 RxJS 是替代关系吗？"** → 不是。Signals 用于**组件内细粒度同步状态**，RxJS 用于**异步事件流**。两者共存：Signal 替代 `BehaviorSubject + async pipe` 的简单场景，复杂异步仍用 RxJS。
-6. **"Zoneless 是什么？"** → Angular 18+ 实验、20 稳定的特性，**不再依赖 Zone.js 自动检测变更**，改由 Signals 驱动精确更新。优势：bundle 更小、性能更可预测；代价：需要全面采用 Signals。
+6. **"Zoneless 是什么？"** → Angular 18+ 实验、20 稳定的特性，**不再依赖 Zone.js 全局劫持异步 API 触发全树检查**，而是由显式变更来源通知 Angular 刷新视图（包括 Signals、`async` 管道、模板事件、`@Input` 更新以及 `ChangeDetectorRef.markForCheck()` 等）。优势是体积更小、检测更可预测；**并不强制把存量代码全量改写为 Signals**，但需要淘汰“在裸异步回调中直接改普通属性却不通知框架”的写法。
 :::
 
 ### 三大阶段心智模型
@@ -71,7 +71,7 @@ Angular 的发展可分为**两段历史**：AngularJS（1.x）和 Angular（2+�
    Controller     依赖注入 + RxJS    inject() 函数     精确细粒度更新
 ```
 
-**面试黄金答法**：被问到"Angular 这些年发展"时按这四个阶段讲，并明确指出"AngularJS 已 EOL，现代 Angular 走向 Signal + Standalone + Zoneless 这一套'去样板化'路线"。
+**演进主线总结**：AngularJS 1.x 已 EOL，现代 Angular 沿着 Standalone（去 NgModule 样板）→ Signals（细粒度同步状态）→ Zoneless（去掉 Zone.js 全局补丁、转向显式通知变更）的方向持续演进。
 
 ---
 
@@ -126,21 +126,32 @@ export class AppModule {}
   selector: 'app-user-card',       // CSS 选择器，在模板中用 <app-user-card>
   templateUrl: './user-card.component.html',
   styleUrls: ['./user-card.component.scss'],
-  changeDetection: ChangeDetectionStrategy.OnPush // 可选，性能优化
+  changeDetection: ChangeDetectionStrategy.OnPush // 性能优化策略
 })
-export class UserCardComponent implements OnInit, OnDestroy {
+export class UserCardComponent implements OnChanges, OnDestroy {
   @Input() userId: string = '';          // 接收父组件传入的数据
   @Output() selected = new EventEmitter<string>(); // 向父组件发出事件
-  
+
   user: User | null = null;
   private destroy$ = new Subject<void>();
 
-  constructor(private userService: UserService) {}
+  constructor(
+    private userService: UserService,
+    private cdr: ChangeDetectorRef
+  ) {}
 
-  ngOnInit(): void {
-    this.userService.getUser(this.userId)
-      .pipe(takeUntil(this.destroy$))
-      .subscribe(user => this.user = user);
+  // 注意：@Input() 后续每次变化触发的是 ngOnChanges，不会再次调用 ngOnInit
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['userId'] && this.userId) {
+      this.userService.getUser(this.userId)
+        .pipe(takeUntil(this.destroy$))
+        .subscribe(user => {
+          this.user = user;
+          // OnPush 下手动订阅异步赋值不会自动标脏，必须显式 markForCheck()
+          // （更推荐直接暴露 user$ 给模板配合 async 管道，或用 Signal / rxResource）
+          this.cdr.markForCheck();
+        });
+    }
   }
 
   ngOnDestroy(): void {
@@ -149,6 +160,11 @@ export class UserCardComponent implements OnInit, OnDestroy {
   }
 }
 ```
+
+::: warning ⚠️ OnPush 组件两个高频易错点
+1. **手动 `subscribe()` 赋值不会自动触发视图更新**：在 `ChangeDetectionStrategy.OnPush` 下，订阅回调里直接写 `this.user = user` 不会把视图标脏；必须配合 `async` 管道、`Signal`（如 `user = signal<User | null>(null)`），或显式调用 `this.cdr.markForCheck()`。
+2. **`@Input()` 变化触发 `ngOnChanges` 而非重复调用 `ngOnInit`**：`ngOnInit` 只在组件首次初始化时执行一次。若依赖 `@Input()` 重新拉取数据，应在 `ngOnChanges` 中响应（且多请求场景用 `switchMap` 避免竞态），或使用 Angular 17+ `input()` Signal 配合响应式派生。
+:::
 
 ### 服务与依赖注入（DI）
 
@@ -555,9 +571,10 @@ export class ListComponent {
   }
 }
 
-// 2. trackBy 优化列表渲染
-// 没有 trackBy：列表变化时 Angular 会销毁重建所有 DOM
-// 有 trackBy：Angular 只更新变化的 DOM 节点
+// 2. trackBy 优化列表渲染（Angular 17+ 新控制流 @for 强制要求写 track）
+// 没有 trackBy：*ngFor 按元素对象引用身份（===）追踪；仅末尾增删且保留原对象引用时仍可复用 DOM，
+// 但一旦接口重新拉取或不可变更新生成了新对象引用，对应 DOM 节点就会被销毁重建
+// 有 trackBy（如按 item.id 追踪）：即使对象引用变了，只要 id 相同即可复用已有 DOM 节点
 @Component({
   template: `
     <li *ngFor="let user of users; trackBy: trackByUserId">{{ user.name }}</li>
@@ -659,7 +676,7 @@ export class CartService {
 #### NgRx vs Signals：Angular 2026 状态管理决策
 
 ::: tip 💡 一句话定位
-**"Signals 吃掉了 80% 的 NgRx 应用场景"**——Angular 16+ 的 Signals 让"细粒度响应式状态"不再需要 Redux 风格样板代码。**NgRx 仍适合大型企业应用 + 严格的 Event Sourcing 模式**。
+Angular 16+ 的 Signals 覆盖了大多数中小型局部与共享状态场景，让细粒度响应式状态不再需要 Redux 风格样板代码；**NgRx 仍适合大型企业应用及需要严格事件溯源、时间旅行调试或统一副作用编排的团队**。
 :::
 
 ```
@@ -673,7 +690,7 @@ export class CartService {
 │   否 ↓                                         │
 ├────────────────────────────────────────────────┤
 │ Q3: 跨组件简单共享？                            │
-│   是 → 共享 Service + signal（Boot 16+）       │
+│   是 → 共享 Service + signal（Angular 16+）    │
 │   否 ↓                                         │
 ├────────────────────────────────────────────────┤
 │ Q4: 大型应用、需要 Event Sourcing / DevTools？  │
@@ -735,8 +752,8 @@ class CartIcon {
 | **互转** | `toSignal(obs$)` / `toObservable(sig)` | 同左 |
 | **变更检测** | **细粒度**（只更新读取的组件） | 依赖 Zone.js / async pipe |
 
-::: warning ⚠️ Zoneless（Angular 18+ 实验、20 稳定）
-启用 Zoneless 后**必须用 Signal 驱动 UI**——RxJS Observable + async pipe 仍工作（async pipe 内部用 Signal 桥接），但**手动 ChangeDetectorRef.markForCheck() 完全失效**。这是迁移 Zoneless 的最大坑。
+::: warning ⚠️ Zoneless（Angular 18+ 实验、20 稳定）的真实边界
+Zoneless 的核心不是“强制把全项目改写成 Signals”，而是**去掉 Zone.js 对异步 API 的隐式全局拦截，改为只响应显式通知 Angular 的变更来源**——包括模板中读取的 Signal 变化、`async` 管道、模板事件监听、组件输入更新以及显式调用 `ChangeDetectorRef.markForCheck()`。真正会失效的写法，是在 `setTimeout`/`Promise`/手动 `subscribe()` 中直接修改普通组件属性却不通知 Angular（因此已严格遵循 `OnPush` 规范的组件通常更容易平滑迁移到 Zoneless）。
 :::
 
 ---
@@ -749,7 +766,7 @@ Angular 通过 Zone.js 实现自动变更检测。Zone.js 在应用启动时对�
 
 ### Q2: OnPush 策略是什么？什么时候用？
 
-OnPush 是一种性能优化策略，告诉 Angular 该组件只在以下情况才检查：Input 引用变化、组件内触发事件、或手动调用 `markForCheck()`。适用于展示型（"哑"）组件，即只接收 Input、不维护自身状态的组件。使用 OnPush 时必须遵守不可变数据原则，修改数组/对象时要创建新引用，不能直接 push/修改属性。
+OnPush 是一种性能优化策略，告诉 Angular 该组件只在以下显式信号出现时才标脏并检查：`@Input` 引用变化、组件或子组件触发模板事件、模板读取的 Signal 变化、`async` 管道收到新值，或手动调用 `ChangeDetectorRef.markForCheck()`。它既适用于展示型组件，也是大型应用和迁移 Zoneless 时的推荐默认实践。使用 OnPush 时应遵守不可变数据原则（修改数组/对象创建新引用），手动订阅异步数据赋值后务必配合 `async` 管道、Signal 或 `markForCheck()`。
 
 ### Q3: Angular 的 DI 是怎么工作的？
 

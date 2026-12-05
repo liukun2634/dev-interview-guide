@@ -312,23 +312,22 @@ tracestate: rojo=00f067aa0ba902b7,congo=t61rcWkgMzE
 
 :::
 
-### Baggage：跨服务传透的业务数据
+### Baggage：跨服务透传的非敏感诊断上下文
 
-Baggage 是和 TraceContext 平行的另一个 Header，用于把**业务上下文**（如 userId、tenantId、experimentId）一路透传到所有下游服务：
+Baggage 是和 TraceContext 平行的另一个 Header，用于把**非敏感的观测/染色上下文**（如实验分组 `experimentGroup`、流量染色标记 `canaryTag`）一路透传到下游服务：
 
 ```http
-baggage: userId=u12345,tenantId=acme,experimentGroup=B
+baggage: experimentGroup=B,canaryTag=gray-v2
 ```
 
 **典型用途**：
-- **A/B 测试**：用户落在哪个实验组，整条链路都能看到
-- **多租户**：把 tenantId 传到 DB 调用做行级隔离
-- **业务染色**：在日志/Trace 里按业务维度过滤
+- **A/B 测试与链路染色**：在日志与 Trace 属性中标记实验分组或压测流量，便于按维度筛选排障
+- **全链路业务诊断标签**：透传低基数观测标签（如入口场景、渠道标识），统一关联监控与日志
 
-::: warning ⚠️ Baggage 不是免费的
-
-Baggage 默认会**附加到所有出向 HTTP 请求**——一个 50 字段的 Baggage 会让每个请求多 1-2KB。生产中要明示**白名单**字段，避免无脑全传。
-
+::: danger 🔒 安全红线：绝不能把 Baggage 当作鉴权或租户隔离依据
+OpenTelemetry `Baggage` 只是明文可透传的 HTTP Header，**客户端或非可信上游可以任意伪造或篡改**（例如将 `baggage: tenantId=victim` 注入请求头）。因此**绝对禁止**直接读取 Baggage 中的 `tenantId` / `userId` 作为租户鉴权、权限判定或数据库行级隔离的依据！
+- 租户身份与授权必须来自经过验签的权威凭证（如服务端签发的 JWT、mTLS 证书或内部受信身份令牌）；
+- 入口网关应对外部请求剥离或按白名单清洗 `baggage` 头，防止恶意注入与大 Header 放大攻击（Baggage 会随所有出向请求传播，字段过多会增加网络与内存开销）。
 :::
 
 ### 采样策略（生产必懂）
@@ -338,10 +337,14 @@ Baggage 默认会**附加到所有出向 HTTP 请求**——一个 50 字段的 
 | 策略 | 时机 | 优势 | 局限 |
 |------|------|------|------|
 | **Head-based**（头部采样）| Trace 起点决定 | 简单、零开销 | 慢请求/异常无法保证采到 |
-| **Tail-based**（尾部采样）| Span 全收完后决定 | 能精准采"慢请求/错误请求"| Collector 需缓存全 Trace |
+| **Tail-based**（尾部采样）| Span 全收完后决定 | 能精准采"慢请求/错误请求"| Collector 需按 TraceID 汇聚并缓存全 Trace |
 | **Probabilistic**（概率采样）| 固定百分比 | 实现最简 | 关键 Trace 可能漏 |
 
-**生产推荐**：**头部低采样率（1-5%）+ 尾部规则补充（错误必采、慢请求必采、特定用户必采）**——Datadog / Honeycomb / Tempo 都这么做。
+::: warning ⚠️ 采样组合的常见逻辑误区
+**切忌误以为“入口先做 1% 头部采样，再靠尾部采样兜底捕获所有错误”**——一旦入口头部采样把 99% 的 Trace 丢弃了，对应的 Span 根本不会发往 Collector，后续尾部采样器**永远找不回已经被丢弃的错误或慢请求 Trace**！
+- **要保证错误/慢请求必采**：应用侧必须将目标链路 **100%（全量）上报**至 Collector，并通过 `loadbalancingexporter` 按 `TraceID` 哈希把同一条 Trace 的全部 Span 汇聚到同一个 Gateway Collector 实例，由**尾部采样器自身**同时执行多条策略（如：`100% 错误 + 100% 慢请求 + 1%–5% 正常请求概率基线`）；
+- **若因带宽成本必须在入口做头部采样**（如过滤健康检查或对超高 QPS 非核心接口做头部限采），必须明确尾采样**只能在头部放行的子集内**做二次筛选，不能宣称“错误 100% 必采”。
+:::
 
 ### Java Auto-Instrumentation 零代码接入
 

@@ -214,13 +214,15 @@ Spring 面试最爱问"XX 什么时候会失效"。理解失效原因就是理�
 | AOP 与拦截机制 | 中间件 / 过滤器 / 代理 / Source Generator | 🔥🔥 | [AOP 与拦截](./asp-net-core/aop-and-interception) |
 | 请求管道与鉴权 | Middleware、路由、Controller vs Minimal API、认证授权 | 🔥🔥 | [请求管道](./asp-net-core/request-pipeline) |
 
-### 前端：主流框架
+### 前端：基础与主流框架
 
 | 类别 | 核心内容 | 面试频率 | 详细页面 |
 |------|---------|---------|---------|
+| JavaScript 核心与异步机制 | 执行上下文、闭包、原型链、`this`、事件循环与并发调度器 | 🔥🔥🔥 | [JavaScript 核心与异步机制](./javascript-core) |
+| 浏览器渲染、缓存与安全性能 | 渲染流水线、HTTP 缓存、CORS/Cookie/XSS/CSRF、Core Web Vitals | 🔥🔥🔥 | [浏览器渲染、缓存与安全性能](./browser-and-performance) |
+| TypeScript | 类型系统、infer/satisfies、5.x 新特性、Branded Types | 🔥🔥🔥 | [TypeScript](./typescript) |
 | React | 组件化、Hooks、虚拟 DOM、状态管理、RSC、React 19、微前端 | 🔥🔥🔥 | [React](./react) |
 | Angular | 模块化、依赖注入、RxJS、变更检测、Signals、Zoneless | 🔥🔥 | [Angular](./angular) |
-| TypeScript | 类型系统、infer/satisfies、5.x 新特性、Branded Types | 🔥🔥🔥 | [TypeScript](./typescript) |
 
 ---
 
@@ -239,15 +241,14 @@ Spring 面试最爱问"XX 什么时候会失效"。理解失效原因就是理�
   Spring Security → Spring Boot 3 新特性 → Spring Cloud
 ```
 
-### 前端学习路线
+### 前端 / 全栈学习路线
 
 ```
-选择一个深入（根据目标岗位）：
-  React（更通用、生态更大）
-  Angular（企业级、全功能）
+第一阶段（浏览器与语言地基）：
+  JavaScript 核心与异步机制 → 浏览器渲染、缓存与安全性能 → TypeScript
 
-两者共通的基础：
-  组件化 → 状态管理 → 路由 → HTTP 通信 → 性能优化
+第二阶段（选择一个框架深入）：
+  React（生态通用）或 Angular（企业级全功能）
 ```
 
 ---

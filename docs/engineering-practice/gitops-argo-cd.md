@@ -134,12 +134,16 @@ spec:
 | **Automated + selfHeal** | Git 变更自动同步 + 手工修改自动还原 | **生产推荐**（强一致） |
 | **Automated + prune + selfHeal** | 完全 GitOps；Git 是唯一真相 | **生产黄金标准** |
 
-::: warning ⚠️ `prune: true` 的灾难时刻
-某团队在 GitOps 仓库**误删了 100+ 个 ConfigMap 的 directory**，Argo CD **自动 prune 全部删除**——所有应用瞬间失去配置。**防御措施**：
-- 启用 **`syncOptions: PruneLast=true`**（先 Apply 新的再 Prune 旧的，减少时间窗）
-- **`allowEmpty: false`** 防止整个空 manifest 触发"删除全部"
-- 关键 namespace 加 **`Annotations.argocd.argoproj.io/sync-options: Prune=false`** 禁止 prune
-- 启用 **ApplicationSet + Pre-Sync Hook 校验**
+::: warning ⚠️ `prune: true` 的高危边界与纵深防护
+假设某团队在 GitOps 仓库**误删了 90% 的资源文件**（例如误删了包含 100+ 个 ConfigMap 的子目录，而 Deployment/Service 仍保留），开启 `prune: true` 的 Argo CD 会自动剪枝删掉这些线上资源。
+
+**切忌误解 `allowEmpty: false`**：`allowEmpty: false` **仅拦截“渲染后整个清单集合完全为空（0 个资源）”的极端场景**；只要清单中还剩哪怕 1 个资源（例如删掉了 90% 资源但还留着 10%），`allowEmpty: false` **不会触发拦截**，误删依然会被同步到集群！
+
+**正确防御组合**：
+- **核心资源禁止剪枝**：在 PVC、Namespace、关键 ConfigMap 等资源的 `metadata.annotations` 上显式标注 **`argocd.argoproj.io/sync-options: Prune=false`**（注意正确注解键名不是 `Annotations.argocd...`）
+- **Git 流程与 CI 拦截**：启用受保护分支、CODEOWNERS **PR 强制评审**，并在 CI 渲染 `argocd app diff` / Kustomize 输出时，对大批量资源删除设置人工二次确认门禁
+- **变更窗口隔离（`SyncWindow`）**：在 Argo CD `AppProject` 中配置 `SyncWindow`，限制生产环境自动同步的时间窗口（如业务高峰/非值班时段禁止自动 Sync）
+- **降低中断窗口**：配合 **`syncOptions: PruneLast=true`**（先 Apply 新资源再 Prune 旧资源）与 `allowEmpty: false` 兜底全空事故
 :::
 
 ---
@@ -443,7 +447,7 @@ spec:
 
 ### Q3: `selfHeal` 和 `prune` 各起什么作用？
 
-**`automated.selfHeal: true`** —— 监测到**集群实际状态偏离 Git 期望**就自动同步还原。典型场景：有人手工 `kubectl edit deployment` 改了 replicas，**几秒后被自动还原成 Git 里的值**。**`automated.prune: true`** —— 监测到 **Git 里删了某资源**就在集群删除。**坑**：误删 manifest 目录 → 集群应用全删；要配 `PruneLast=true` + `allowEmpty: false` + 关键 namespace 用 `Prune=false` annotation。
+**`automated.selfHeal: true`** —— 监测到**集群实际状态偏离 Git 期望**就自动同步还原。典型场景：有人手工 `kubectl edit deployment` 改了 replicas，**几秒后被自动还原成 Git 里的值**。**`automated.prune: true`** —— 监测到 **Git 里删了某资源**就在集群删除。**高危边界**：`allowEmpty: false` 只拦截“渲染清单完全为空”的场景，挡不住“清单非空但误删 90% 资源”的事故；必须组合关键资源的 `argocd.argoproj.io/sync-options: Prune=false` 注解、Git PR 评审/删量门禁、`SyncWindow` 变更窗口以及 `PruneLast=true` 共同防护。
 
 ### Q4: 为什么需要 ApplicationSet？
 
@@ -467,7 +471,7 @@ spec:
 
 ::: warning ⚠️ GitOps 8 大新手坑
 
-1. **`prune: true` 删全部** —— 误删 manifest 目录瞬间销毁 N 个应用；必须配 `allowEmpty: false` + `PruneLast=true`
+1. **`prune: true` 误删大批量资源** —— `allowEmpty: false` 仅防全空清单，挡不住误删 90% 资源；必须组合关键资源注解 `argocd.argoproj.io/sync-options: Prune=false`、PR 评审/删量检查、`SyncWindow` 与 `PruneLast=true`
 2. **直接把 Secret YAML 推 Git** —— base64 等同明文；用 Sealed Secrets / ESO
 3. **CI 镜像构建后人工改 manifest** —— **应自动化**：CI 推新镜像 tag → 自动 PR 到 manifest 仓库（Argo Image Updater）
 4. **手工 kubectl 改集群** —— 配 `selfHeal: true` 自动还原；团队禁止操作 prod 集群

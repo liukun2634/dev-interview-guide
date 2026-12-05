@@ -215,9 +215,13 @@ client = CosmosClient(
 )
 ```
 
-::: tip 💡 真实案例：选错一致性的代价
+::: warning ⚠️ 常见误区：单靠 Strong 或 Bounded Staleness 读一致性并不能防超卖
 
-> 某电商**库存系统**用了 Eventual——双 11 超卖 5000 单。教训：**钱、库存、订单类必须 Strong 或 Bounded Staleness**，社交/统计才能 Eventual。
+> 某电商**库存系统**用 Eventual 读会导致严重脏读超卖；但**即使把读一致性调高到 Strong 或 Bounded Staleness，依然无法单独防止并发超卖**：
+> 1. 应用层“先读库存 → 判断 `stock >= qty` → 再写回扣减”是非原子的，两个并发请求即使都用 Strong 读，仍可能同时读到 `stock = 1` 并先后扣成负数；
+> 2. **Bounded Staleness** 本质上仍允许读落后 $K$ 个版本或 $T$ 秒，高并发抢购时依旧可能读到旧库存。
+>
+> **防超卖的必要机制**：必须把检查与扣减做成原子写入——例如条件更新（`IF stock >= qty`、DynamoDB `ConditionExpression`、Cosmos DB 基于 `_etag` 的乐观锁条件写）或单分区/分布式事务（如 Cosmos DB Transactional Batch / 存储过程）配合冲突重试；读一致性级别只界定可见性，不替代写并发控制。
 
 :::
 
@@ -300,14 +304,19 @@ Table: Orders
 # ❌ 危险：按月份分（写热点）
 PK = "2026-06"  # 当月所有写都打到一个分区
 
-# ✅ 散列：加随机后缀
-PK = f"orders#{user_id}#{random(1,10)}"
+# ✅ 写分片（Write Sharding）：使用固定有限后缀集合 [0..N-1]，避免写完不可查
+SHARD_COUNT = 10
+PK = f"orders#{date_str}#{random.randint(0, SHARD_COUNT - 1)}"
 
-# ✅ 业务键：用户ID
+# ✅ 业务键：本身高基数且分布均匀时直接用用户 ID
 PK = f"user#{user_id}"
 ```
 
-**单分区上限**：3000 RCU / 1000 WCU / 10GB——超过就报 ProvisionedThroughputExceededException。
+**写分片后怎么查？** 不能拼接无边界随机串，必须配套明确读路径：
+- **固定后缀集合并行 Scatter-Gather**：把后缀限定在 `[0..N-1]`（如 `0..9`），查询时并发对 $N$ 个分片发起 `Query`，再在应用层归并排序/汇总；
+- **汇总投影表（DynamoDB Streams + Lambda）**：若高频需要全局计数或最新汇总，通过 Streams 将各分片变更异步聚合到独立汇总表，读路径直接按单 Key `GetItem`。
+
+**单物理分区吞吐与容量边界**：单个物理分区最高提供 **3,000 RCU（按 4KB 强一致读/s 计）** 与 **1,000 WCU（按 1KB 写/s 计）**——注意 RCU/WCU 是容量单位，大对象请求会按大小折算消耗多个单位，超限才会触发限流（`ProvisionedThroughputExceededException`）。容量方面，仅当表定义了 **LSI（Local Secondary Index）** 时，单个 Partition Key 的 item collection 受 **10 GB** 上限约束；未定义 LSI 时，DynamoDB 可随数据增长自动跨物理分区分裂。
 
 #### 2. 单表设计（Single Table Design）
 
@@ -324,7 +333,7 @@ ORDER#o1        DETAIL                      {productId, qty}
   Query: PK = "USER#u1" AND begins_with(SK, "ORDER#")
 ```
 
-**为什么**：DynamoDB **JOIN 慢且贵**，但 partition 内 query 极快。设计目标是让**每个常用 query 命中单 partition**。
+**为什么**：DynamoDB **原生不支持关系型 JOIN**（跨实体关联只能由应用多次请求拼接，或写入时反规范化预聚合），而单 partition 内的 `Query` 极快且延迟稳定。单表设计的目标就是把高频一起访问的数据共置到同一 partition，让核心查询一次 `Query` 完成。
 
 #### 3. GSI（Global Secondary Index）
 
@@ -379,14 +388,19 @@ CREATE TABLE sensor_data (
 
 ### Cassandra 一致性级别
 
-```
-读：    Read CL + Write CL > Replication Factor → 强一致
-        例：RF=3, Write QUORUM (2), Read QUORUM (2)  → 2+2 > 3 ✅
+```text
+Quorum 交集条件：W + R > N（Replication Factor）
+例：RF=3, Write QUORUM (2), Read QUORUM (2) → 2 + 2 > 3，读集合与已成功写集合至少有 1 个交集副本
+
+⚠️ 边界：W + R > N 不能单独保证任意并发操作的线性一致性（Linearizability）！
+- 遇到并发写、部分副本写入成功但协调者超时返回失败（partial write），或在读修复完成前的连续读，仍可能出现读到旧值或非单调读；
+- 且 Cassandra 默认按时间戳 LWW 解决冲突，不提供原子“读-改-写”；
+- 需要严格线性一致的并发条件写入（如唯一性校验、条件扣减）必须使用 LWT（Paxos 共识）。
 
 常用组合：
-- QUORUM/QUORUM：均衡（强一致 + 容忍 1 节点挂）
+- QUORUM/QUORUM：尽量读到最新已确认写入，且容忍 1 节点故障（RF=3）
 - ONE/ONE：低延迟（最终一致）
-- LOCAL_QUORUM：跨 DC 时只看本 DC（避免跨 DC 网络延迟）
+- LOCAL_QUORUM：跨 DC 时只在本 DC 凑多数派（避免跨 DC 网络延迟）
 ```
 
 ### LWT（Lightweight Transaction）
@@ -487,7 +501,7 @@ CREATE TABLE users_by_email (email text PRIMARY KEY, id text, name text);
 > - **缓存 / Session** → **Redis**（不要别的）
 > - **文档场景** → **先考虑 PostgreSQL JSONB**，PG 不够再上 MongoDB
 > - **AWS 重度 + Key-Value** → **DynamoDB**（单表设计 + GSI + Partition Key 均匀）
-> - **Azure 重度 + 多 API + 全球分布** → **Cosmos DB**（默认 Session 一致性，钱/库存用 Bounded Staleness）
+> - **Azure 重度 + 多 API + 全球分布** → **Cosmos DB**（默认 Session 一致性；涉及钱/库存等并发扣减必须靠条件更新/ETag 乐观锁或单分区事务，不能只靠调高读一致性级别）
 > - **超大规模写**（IoT / 时序 / 日志）→ **Cassandra / ScyllaDB**（Query-First 设计 + 适当冗余）
 > - **关系密集**（社交 / 风控）→ **Neo4j**
 >

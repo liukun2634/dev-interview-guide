@@ -22,15 +22,17 @@ title: C# 并发与多线程
 | **async/await** | 语法糖，把 Task 编译成状态机 | I/O 密集（不占线程）|
 
 ```csharp
-// CPU 密集 → Task.Run 丢到线程池
+// CPU 密集 → Task.Run 丢到线程池（注意：服务端高并发场景需慎用，避免抢占请求线程）
 var result = await Task.Run(() => HeavyCompute());
 
-// I/O 密集 → 直接 await，不占线程（不要 Task.Run 包 IO！）
+// I/O 密集 → 直接 await 真正的异步 API（在 OS 完成 I/O 期间不占用托管线程池线程）
 var data = await httpClient.GetStringAsync(url);
 ```
 
-::: warning ⚠️ 别用 `Task.Run` 包 I/O
-`Task.Run(() => client.GetAsync(...))` 是反模式：白白占一个线程池线程去等 I/O。真异步 API 直接 await 即可，await 期间**不占任何线程**。
+::: warning ⚠️ 厘清 `Task.Run` 与异步 I/O 占线程的真实机制
+- **真正会占住线程池线程的反模式**，是用 `Task.Run` 包裹**同步阻塞 I/O**（如 `Task.Run(() => File.ReadAllText(path))` 或 `Task.Run(() => client.GetAsync(url).Result)`）：在 ASP.NET Core 服务端，这只是把阻塞从请求线程换到另一条线程池线程，I/O 等待期间依然白白占着一条线程。
+- 而对**本身就是异步的 API** 再套一层 `Task.Run(() => client.GetAsync(url))`，并不会在 I/O 等待期间一直占着线程池线程（`GetAsync` 发起异步 I/O 后立即返回 `Task` 并解包），但多了一次毫无意义的线程池排程与上下文切换。
+- 直接 `await httpClient.GetStringAsync(url)` 时，发起调用与恢复 continuation 仅短暂使用线程；在底层 OS（IOCP / epoll / kqueue）等待网络响应的整个 I/O 期间，**不会持续占用任何线程池线程**。
 :::
 
 ## Task vs ValueTask（高频）
@@ -135,22 +137,31 @@ await foreach (var x in ReadAsync())
 
 **适用**：分页拉取、流式读 DB / 文件 / gRPC stream，避免内存堆积。
 
-## CancellationToken — 协作式取消（必背）
+## CancellationToken — 协作式取消 {#cancellationtoken-—-协作式取消-必背}
 
 ```csharp
+// ✅ 真正的协作式取消：把 CancellationToken 透传到下游异步操作内部
 public async Task DoAsync(CancellationToken ct) {
     while (!ct.IsCancellationRequested) {
-        await Step().WaitAsync(ct);     // 传播取消
+        await StepAsync(ct);                // 下游响应 ct，及时中止网络/DB/计算并释放资源
         ct.ThrowIfCancellationRequested();
     }
 }
 
 // 超时取消
 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-await DoAsync(cts.Token);   // 5s 后自动取消
+await DoAsync(cts.Token);                   // 5s 后触发取消信号
+
+// ⚠️ 反例/边界：WaitAsync(ct) 只取消“调用者的等待”，不会停止不支持取消的底层 Step()
+// 底层 LegacyStepAsync() 仍会在后台继续运行直到完成（可能持续占用 CPU/连接或产生未观察异常）
+await LegacyStepAsync().WaitAsync(ct);
 ```
 
-> **约定**：异步方法把 `CancellationToken` 作为最后一个参数层层传下去；ASP.NET Core 会在请求中断时自动触发，避免做无用功。
+::: warning ⚠️ `WaitAsync(ct)` 不等于协作式取消
+`Step().WaitAsync(ct)` 只是在 `ct` 触发时让当前 `await` 提前抛出 `OperationCanceledException` 返回给调用方，**底层 `Step()` 本身并未收到取消通知，仍会在后台继续跑完**。只有在对接无法修改签名的旧异步 API 时才把 `WaitAsync(ct)` 当作等待超时兜底；凡是自己掌控或支持 `CancellationToken` 的下游调用（如 `HttpClient`、EF Core、DB 驱动、`Task.Delay`），都必须把 `ct` 一层层传进 `StepAsync(ct)` 内部。
+:::
+
+> **约定**：异步方法把 `CancellationToken` 作为最后一个参数层层传下去；ASP.NET Core 会在客户端断开连接时自动触发 `HttpContext.RequestAborted`，避免浪费后端计算与数据库资源。
 
 ## Parallel / PLINQ（CPU 密集并行）
 

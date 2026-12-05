@@ -460,43 +460,104 @@ def handle_send_message(req):
 
 **client_msg_id 生成规则：** 客户端可生成 UUID 并在同一发送请求的所有重试中复用；服务端对幂等键实施持久唯一约束，并校验重复键的请求内容一致。随机 ID 的低碰撞概率不等于绝对唯一，缓存 TTL 也不应限定整个去重保证。
 
-### 坑二：网络闪断导致消息乱序
+### 坑二：网络闪断导致消息乱序与序列空洞
 
 **问题描述：**
 
-用户网络出现 1 秒抖动，客户端断线重连后，ConnServer 可能将这 1 秒内积压的消息和新消息混合推送，导致客户端显示消息乱序。
+用户网络出现抖动或断线重连后，ConnServer 可能将积压消息与实时推送混合下发，导致客户端收包乱序。如果在客户端实现同步缓冲时犯两个常见错误：
+1. **用首条到达消息的 `seq` 初始化游标**：若本地已同步到 `seq=100`，重连后 `seq=102` 先于 `seq=101` 到达，将游标直接初始化为 `102` 会永久漏掉 `101`；
+2. **逐整数死等 `nextExpectedSeq++`**：如前文“决策二”所述，序列号分配后若消息写入失败会留下**永久序列空洞**（例如 `seq=103` 已废弃），逐整数死等会导致 `104, 105...` 永远卡在缓冲区里无法渲染。
 
 **解决方案：**
 
-客户端维护本地消息 `seq` 顺序队列，所有收到的消息先放入 pending buffer，等待按 seq 排序后再渲染：
+客户端必须以**本地持久化的 `lastSyncedSeq`** 作为同步起点，在连接/重连后主动拉取 `(lastSyncedSeq, committedWatermark]` 区间，并按服务端**提交水位（`committedWatermark`）**推进游标；遇到空洞超时后主动向服务端核实/补拉，**仅跳过服务端明确确认已废弃的空洞**，绝不自行盲猜跳过：
 
 ```javascript
-class MessageBuffer {
-    constructor() {
-        this.buffer = new Map(); // seq -> message
-        this.nextExpectedSeq = null;
+class ConversationSyncBuffer {
+    constructor(convId, persistedLastSyncedSeq, syncApi) {
+        this.convId = convId;
+        // 1. 从本地持久化存储恢复游标（如 SQLite/IndexedDB），绝不用首条到达消息初始化
+        this.lastSyncedSeq = persistedLastSyncedSeq;
+        this.syncApi = syncApi;
+        this.pending = new Map();       // seq -> message（乱序暂存）
+        this.abortedSeqs = new Set();   // 服务端明确确认已废弃/不存在的永久空洞
+        this.gapTimer = null;
     }
 
-    onMessageReceived(msg) {
-        if (!this.nextExpectedSeq) {
-            this.nextExpectedSeq = msg.seq;
-        }
-        this.buffer.set(msg.seq, msg);
-        this.flushOrdered();
+    async onReconnect() {
+        // 重连后先基于 lastSyncedSeq 主动拉取区间，补齐断网期间遗漏消息
+        const resp = await this.syncApi.getRange(this.convId, this.lastSyncedSeq + 1);
+        this.applyAuthoritativeBatch(resp);
     }
 
-    flushOrdered() {
-        while (this.buffer.has(this.nextExpectedSeq)) {
-            const msg = this.buffer.get(this.nextExpectedSeq);
-            this.buffer.delete(this.nextExpectedSeq);
-            this.renderMessage(msg); // 按序渲染
-            this.nextExpectedSeq++;
+    onPushMessage(msg) {
+        if (msg.seq <= this.lastSyncedSeq) {
+            return; // 幂等忽略已同步的重复消息
         }
+        this.pending.set(msg.seq, msg);
+        this.flushContiguous();
+        this.scheduleGapRepairIfNeeded();
+    }
+
+    flushContiguous() {
+        while (true) {
+            const nextSeq = this.lastSyncedSeq + 1;
+            if (this.pending.has(nextSeq)) {
+                const msg = this.pending.get(nextSeq);
+                this.pending.delete(nextSeq);
+                this.renderAndPersist(msg, nextSeq);
+                this.lastSyncedSeq = nextSeq;
+            } else if (this.abortedSeqs.has(nextSeq)) {
+                // 仅跳过服务端核实确认的废弃空洞
+                this.abortedSeqs.delete(nextSeq);
+                this.persistWatermark(nextSeq);
+                this.lastSyncedSeq = nextSeq;
+            } else {
+                break;
+            }
+        }
+        if (this.pending.size === 0 && this.gapTimer) {
+            clearTimeout(this.gapTimer);
+            this.gapTimer = null;
+        }
+    }
+
+    scheduleGapRepairIfNeeded() {
+        if (this.pending.size === 0 || this.gapTimer) return;
+        // 若出现空洞（如 pending 中最小 seq > lastSyncedSeq + 1），短暂等待乱序包后主动向服务端核实/补拉
+        this.gapTimer = setTimeout(async () => {
+            this.gapTimer = null;
+            const maxBufferedSeq = Math.max(...this.pending.keys());
+            const resp = await this.syncApi.verifyAndPullRange(
+                this.convId,
+                this.lastSyncedSeq + 1,
+                maxBufferedSeq
+            );
+            this.applyAuthoritativeBatch(resp);
+        }, 2000);
+    }
+
+    applyAuthoritativeBatch({ messages, abortedSeqs, committedWatermark }) {
+        for (const msg of messages) {
+            if (msg.seq > this.lastSyncedSeq) {
+                this.pending.set(msg.seq, msg);
+            }
+        }
+        for (const seq of abortedSeqs) {
+            if (seq > this.lastSyncedSeq) {
+                this.abortedSeqs.add(seq);
+            }
+        }
+        this.flushContiguous();
+        // 若区间内全部已提交消息都已交付且无未确认缺口，可对齐服务端提交水位
+        if (committedWatermark > this.lastSyncedSeq && this.pending.size === 0) {
+            this.persistWatermark(committedWatermark);
+            this.lastSyncedSeq = committedWatermark;
+        }
+        this.scheduleGapRepairIfNeeded();
     }
 }
 ```
-
-若 5 秒内 pending buffer 中出现 seq 空洞（某条消息迟迟未到），则主动向服务端拉取该 seq 的消息（防止永久卡住）。
 
 ### 坑三：群聊消息写扩散的数据库热点
 

@@ -50,9 +50,8 @@ public class Application {
          ↓
 4. 准备 Environment
    ├─ 创建 StandardServletEnvironment
-   ├─ 加载 application.yml / application.properties
-   ├─ 加载命令行参数
-   ├─ 加载 @PropertySource
+   ├─ 绑定命令行参数与系统环境变量
+   ├─ 通过 EnvironmentPostProcessor 加载 application.yml / application.properties
    └─ 触发: ApplicationEnvironmentPreparedEvent
          ↓
 5. 创建 ApplicationContext (容器)
@@ -65,18 +64,22 @@ public class Application {
    ├─ 加载主配置类（@SpringBootApplication）作为 BeanDefinition
    └─ 触发: ApplicationPreparedEvent
          ↓
-7. refresh() —— Spring 标准启动流程
-   ├─ 加载 BeanDefinition (扫描 + 自动配置)
+7. refresh() 与就绪回调
+   ├─ ConfigurationClassPostProcessor 解析 @Configuration、自动配置类与 @PropertySource
    ├─ 调用 BeanFactoryPostProcessor (修改 BeanDefinition)
    ├─ 注册 BeanPostProcessor
    ├─ 国际化、事件多播器
    ├─ ★ onRefresh() —— Web 场景下启动嵌入式 Tomcat
-   ├─ 实例化所有非懒加载 singleton (走 Bean 生命周期 13 步)
-   └─ finishRefresh: 启动 lifecycle，发布 ContextRefreshedEvent
-         ↓
-8. 调用 ApplicationRunner / CommandLineRunner
-   └─ 触发: ApplicationStartedEvent → ApplicationReadyEvent
+   ├─ 实例化所有非懒加载 singleton (走 Bean 生命周期)
+   ├─ finishRefresh: 启动 Lifecycle，发布 ContextRefreshedEvent
+   ├─ 触发: ApplicationStartedEvent（容器已刷新，Runner 尚未执行）
+   ├─ 调用 ApplicationRunner / CommandLineRunner
+   └─ 触发: ApplicationReadyEvent（所有 Runner 执行完毕，可对外提供服务）
 ```
+
+::: warning ⚠️ `@PropertySource` 加载时机容易答错
+`@PropertySource` 声明在 `@Configuration` 类上，因此它**不是**在步骤 4 `prepareEnvironment` 阶段加载的，而是在步骤 7 `refresh()` 内部由 `ConfigurationClassPostProcessor` 解析配置类时才加入 `Environment`。这意味着 `@PropertySource` 中的属性无法在 `ApplicationEnvironmentPreparedEvent` 阶段生效，也不参与日志系统早期初始化或 `spring.profiles.active` 早期激活。
+:::
 
 ### 7 大事件（监听 Spring 启动节点必备）
 
@@ -111,7 +114,7 @@ spring:
 ```yaml
 spring:
   main:
-    lazy-initialization: true   # 全局懒加载（启动快 30-50%，首次请求慢）
+    lazy-initialization: true   # 全局懒加载（可缩短冷启动耗时，但会把初始化成本推迟到首次请求）
 ```
 
 ::: warning ⚠️ 懒加载的副作用
@@ -126,29 +129,46 @@ spring:
 # Spring Boot 3 内置 Native 支持
 ./mvnw -Pnative native:compile
 ./target/myapp
-# 启动时间从 5 秒 → 100 ms，内存从 500 MB → 80 MB
+# 提前编译为本地可执行文件，通常显著降低冷启动时间与常驻内存，
+# 但构建耗时更长、反射/动态代理需 AOT 提示，且长期运行峰值吞吐未必高于 JIT
 ```
 
 #### 4. 监控启动耗时
 
 ```yaml
-# Spring Boot 3.2+
+# 开启条件评估报告，排查哪些自动配置生效/跳过
 debug: true
 logging:
   level:
     org.springframework.boot.autoconfigure.logging.ConditionEvaluationReportLogger: DEBUG
+
+# 暴露 Actuator startup 端点（生产环境需配鉴权，勿对公网裸露）
+management:
+  endpoints:
+    web:
+      exposure:
+        include: startup,conditions
+```
+
+要使 `/actuator/startup` 生效，除引入 `spring-boot-starter-actuator` 并暴露 `startup` 端点外，还必须在启动入口为 `SpringApplication` 配置 **`BufferingApplicationStartup`**（默认不缓冲启动事件）：
+
+```java
+public static void main(String[] args) {
+    SpringApplication app = new SpringApplication(Application.class);
+    app.setApplicationStartup(new BufferingApplicationStartup(2048));
+    app.run(args);
+}
 ```
 
 ```bash
-# 启动后看每个 Bean 创建耗时
+# GET 返回快照（保留缓冲）；POST 返回并清空缓冲，可查看各阶段与 Bean 创建耗时
 curl http://localhost:8080/actuator/startup
 ```
 
-### 面试黄金回答模板
+### 面试梳理要点
 
-> **"SpringApplication.run 大致 7 大阶段：① 推断应用类型并加载 Initializer/Listener；② starting 事件；③ 准备 Environment（加载 yml + 命令行参数）；④ 创建 ApplicationContext；⑤ 准备容器（执行 Initializer + 加载主配置类）；⑥ refresh()（这一步内部又有 12 个子步骤，其中 onRefresh 启动 Tomcat，finishBeanFactoryInitialization 实例化所有 singleton Bean）；⑦ 调用 Runner + 发布 ReadyEvent。**
->
-> **生产想监听就绪用 ApplicationReadyEvent；启动慢就排除自动配置 + 懒加载；要极致快就上 Spring Native / GraalVM AOT 编译。"**
+- **启动主线**：① 构造 `SpringApplication`（推断应用类型、加载 Initializer/Listener）→ ② 触发 `ApplicationStartingEvent` → ③ 准备 `Environment`（加载外部配置与命令行参数，触发 `ApplicationEnvironmentPreparedEvent`）→ ④ 创建 `ApplicationContext` → ⑤ 准备容器（执行 Initializer、加载主配置类）→ ⑥ `refresh()`（解析 `@Configuration` / `@PropertySource` / 自动配置、`onRefresh` 启动嵌入式容器、实例化非懒加载单例 Bean、发布 `ContextRefreshedEvent`）→ ⑦ 先发布 `ApplicationStartedEvent`，再执行 `ApplicationRunner`/`CommandLineRunner`，全部完成后发布 `ApplicationReadyEvent`。
+- **生产排障与优化**：监听业务完全就绪优先选 `ApplicationReadyEvent`；分析启动慢优先用 `BufferingApplicationStartup` + `/actuator/startup` 找到耗时 Bean，再针对性排除无用自动配置或评估 CDS / CRaC / GraalVM Native，而非盲目开启全局懒加载。
 
 ## 自动配置加载机制
 
@@ -239,9 +259,9 @@ public class DataSourceAutoConfiguration {
 3. 创建 starter 模块：只包含 pom，依赖 autoconfigure 模块和所需的第三方库
 4. 用户引入 starter 依赖即可自动生效
 
-### 自定义 Starter 完整示例（必背模板）
+### 自定义 Starter 完整示例
 
-**面试经常追问"你写过 starter 吗？怎么写的？"**——能完整答出三步骤+条件注解+ConfigurationProperties，立刻显出 Spring Boot 工程经验。
+**面试经常追问"你写过 starter 吗？怎么写的？"**——能完整答出三步骤 + 条件注解 + `@ConfigurationProperties`，就能清楚展现 Spring Boot 工程实践能力。
 
 #### 步骤 1：定义配置属性类
 
@@ -307,13 +327,13 @@ Boot 2 启动流程（慢）:
   → 一次性把所有 EnableAutoConfiguration 类加载到内存
   → 应用 @Conditional 过滤
 
-Boot 3 启动流程（快）:
+Boot 3 启动流程（更清晰、AOT 友好）:
   ImportCandidates 只扫描 META-INF/spring/*.imports
   → 每行一个类，无需解析复杂键值
-  → 更快加载 + Native Image 提前编译时可静态分析
+  → 避免加载无关 SPI 键值，且 AOT / Native Image 构建阶段更易静态分析
 ```
 
-实测：**中型项目启动时间减少 5-10%**，Native Image 编译时间显著缩短。
+相比 `spring.factories`，专用 `.imports` 文件减少了无关 SPI 的解析开销，也让 AOT / Native Image 更容易在构建期确定候选配置类；具体启动耗时改善取决于项目引入的 Starter 数量与条件评估复杂度，应以实测为准。
 
 ## 调试自动配置
 

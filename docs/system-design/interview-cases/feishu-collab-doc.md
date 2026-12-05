@@ -23,25 +23,25 @@ title: 飞书协同编辑系统设计
 - 支持离线编辑：断网后本地编辑，重连后同步
 - 支持历史版本：任意时刻的文档快照
 
-**规模量级：**
+**规模量级（教学假设）：**
 
 - MAU：100,000,000+
-- 日活文档：10,000,000+（每天有编辑操作的文档）
-- 同时编辑人数最多的文档：1,000+ 人并发编辑（公司全员文档）
-- 操作频率：活跃用户约 5 个 op/s（打字速度）
-- 峰值 op 写入：10M文档 × 平均 2 人编辑 × 5 op/s = **100M ops/s**（量级估算）
-- P99 同步延迟 < 500ms（从用户A提交op，到用户B看到变化）
+- 日活文档：10,000,000+（每天有编辑操作的文档，假设日均每文档产生 1,000 次 op，总计约 **100 亿 ops/天**）
+- 同时编辑人数最多的单文档：1,000+ 人并发编辑（公司全员文档）
+- 单活跃编辑者操作频率：约 5 op/s（持续打字窗口）
+- 全局 op 写入速率：日均 `100 亿 ÷ 86,400s ≈ 11.6 万 ops/s`，按工作日高峰系数 3× 估算峰值约 **35 万 ops/s**
+- P99 同步延迟 < 500ms（从用户 A 提交 op 到用户 B 看到变化）
 
 ## 关键指标估算
 
 | 指标 | 估算过程 | 结果 |
 |------|----------|------|
-| 峰值 op QPS（单文档） | 1000人并发 × 5 op/s | 5,000 ops/s（单文档） |
-| 全局 op QPS | 10M日活文档 × 2人 × 5 op/s ÷ 3600s（峰值2小时） | ~28,000 ops/s |
-| WebSocket 连接数 | 100M DAU × 平均20%在线（白天工作时间） | 20M 长连接 |
-| 文档 Snapshot 大小 | 平均文档 1,000 Block × 每Block 200B | ~200 KB/文档 |
-| Op 存储量 | 10M文档 × 平均1000 ops/文档 × 平均 50B/op | ~500 GB op历史 |
-| Snapshot 存储量 | 10M文档 × 每N次op一个快照 × 200KB | ~2 TB（100M快照） |
+| 峰值 op QPS（单超大文档） | 1,000 人同时打字 × 5 op/s | **5,000 ops/s**（单文档瓶颈） |
+| 全局 op QPS（日均 / 峰值） | 日均：10M 文档 × 1,000 ops/天 ÷ 86,400s ≈ 11.6 万 ops/s；峰值（×3） | 日均 **~11.6 万 ops/s**，峰值 **~35 万 ops/s** |
+| WebSocket 连接数 | 100M DAU × 平均 20% 同时在线（工作时段） | **20M 长连接** |
+| 文档 Snapshot 大小 | 平均文档 1,000 Block × 每 Block 200B | **~200 KB/文档** |
+| Op 每日新增存储 | 10M 文档 × 1,000 ops/文档 × 平均 50B/op | **~500 GB/天**（未压缩） |
+| Snapshot 存储量（1 亿份快照） | 10M 文档 × 每 100 次 op 一次快照（10 份/文档 → 1 亿份）× 200 KB | **~20 TB**（未压缩；gzip 后可降至数 TB） |
 
 ## 高层架构
 
@@ -97,25 +97,25 @@ graph TB
 | **离线支持** | 可以（重连后提交本地 op，服务端 OT 处理）| 原生支持（本地CRDT状态直接合并） |
 | **代表产品** | **飞书、Google Docs、腾讯文档** | Notion（部分功能）、Linear |
 
-**飞书选择 OT + 中央服务器的理由：**
+**本例选择 OT + 中央服务器的理由：**
 
-1. 飞书有自己的服务器，不需要 P2P 场景
-2. OT 在服务端处理冲突，客户端实现相对简单
-3. 富文本 CRDT 的实现（如 Yjs、Automerge）对复杂格式操作仍有大量边界问题
-4. 中央服务器便于权限控制（服务端可以拒绝无权限的写操作）
+1. 典型企业云文档本身依赖中央服务器做持久化与权限校验，不需要纯 P2P 场景
+2. 中央服务器定序可显著降低 OT 的拓扑复杂度（无需去中心化 OT 的 TP2 性质）
+3. 复杂富文本格式（合并单元格、嵌套列表、跨块样式）在早中期 CRDT 生态中边界问题较多
+4. 中央服务器便于统一执行文档/块级权限校验（服务端可直接拒绝无权限写操作）
 
-**为什么飞书选择 OT 而不是 CRDT？**
+**OT vs CRDT 的条件取舍：**
 
 | 维度 | OT（本例候选方案） | CRDT |
 |------|-------------------|------|
 | 架构要求 | 需要中央服务器建立操作全序 | 支持真正 P2P，无需中心节点 |
-| 实现复杂度 | transform 函数实现复杂，但已有成熟框架（ShareDB/ShareJS） | 每种数据类型需独立实现 merge 语义（富文本 CRDT 极复杂） |
-| 富文本支持 | 成熟，Google Docs 2006年即用 OT 处理富文本 | 富文本 CRDT（如 Yjs/Peritext）2020年后才成熟 |
-| 离线编辑 | 需要将离线 op 与服务端 op 做多步 transform，冲突概率高 | 天然支持离线后合并，convergence 保证更强 |
-| 内存开销 | 低（只需记录操作，不需全量状态） | 高（CRDT 需要记录全量 tombstone） |
-| **飞书选择 OT 的核心原因** | 飞书是企业 SaaS 产品，有稳定的中央服务器；2018年飞书启动时，富文本 CRDT 方案尚不成熟；OT 配合 Block-based 文档模型可以将冲突范围限制在 Block 级别，降低 transform 实现难度 | |
+| 实现复杂度 | transform 函数与双向状态同步需严格实现 | 每种数据类型需独立实现 merge 语义（富文本 CRDT 复杂） |
+| 富文本支持 | 工程验证周期长（Google Docs 等长期采用） | 富文本 CRDT（如 Yjs/Peritext）近年已趋成熟 |
+| 离线编辑 | 离线堆积大量 op 后与服务端并发 op 多步变换成本高 | 天然支持长时间离线合并，收敛语义更强 |
+| 内存开销 | 较低（服务端维护版本与操作日志） | 较高（需保存逻辑时钟与墓碑/元信息） |
+| **选型取舍要点** | 有稳定中心服务、强权限校验、块级文档缩小冲突域时，OT 工程可控；若强调长时间离线协作或去中心化同步，优先评估 CRDT | |
 
-> **补充**：Google Wave 曾尝试 OT，后来 Google Docs 内部有过迁移到 CRDT 的讨论（Project Realtimecollab）。Notion 和新一代协同编辑产品（如 Linear）倾向 CRDT。飞书面试中被问到这个问题时，回答"OT 在有中央服务器的场景下足够，且当时富文本 CRDT 方案未成熟"是标准答案。
+> **延伸讨论**：新一代离线优先协作产品（如 Linear、部分笔记工具）更多采用 CRDT。面试中如果被追问“如果改为支持长时间离线多端编辑，OT 会遇到什么瓶颈？”，可以顺着“离线 op 堆积导致重连变换爆炸与冲突率上升 → 需评估快照覆盖、分支合并或迁移 CRDT”展开分析。
 
 ### 决策2：OT 核心原理与实现
 
@@ -137,64 +137,79 @@ interface Operation {
 }
 ```
 
-**OT 变换（Transform）原理：**
+**OT 双向变换（Transform）原理：**
+
+OT 的核心契约不是单向函数，而是**双向变换 `(op1', op2') = transform(op1, op2)`**：
+- 假设 `op1` 与 `op2` 基于**同一个文档状态 `S`** 并发产生；
+- 返回值 `(op1', op2')` 满足收敛性（TP1）：
+  $$\text{apply}(\text{apply}(S, op_1), op_2') = \text{apply}(\text{apply}(S, op_2), op_1')$$
+- 语义分工清晰：
+  - `op1'` 是**在 `op2` 已经执行之后**，再应用 `op1` 所需的变换结果；
+  - `op2'` 是**在 `op1` 已经执行之后**，再应用 `op2` 所需的变换结果。
 
 假设文档初始状态为 `"Hello"`：
 
-- 客户端 A 在位置 5 插入 `" World"`（op_A：insert at 5）
-- 客户端 B 在位置 0 插入 `"Say: "`（op_B：insert at 0）
+- 客户端 A 在位置 5 插入 `" World"`（`op_A`：insert at 5）
+- 客户端 B 在位置 0 插入 `"Say: "`（`op_B`：insert at 0）
 
-两个操作基于同一版本并发提交，服务器先收到 op_A，op_B 后到。服务器需要将 op_B 变换为 op_B'（考虑 op_A 已经执行后的新位置）：
+服务器先收到 `op_A` 并执行（文档变为 `"Hello World"`），随后收到并发的 `op_B`：
 
 ```
-服务器执行顺序：
-1. 执行 op_A：文档 = "Hello World"
-2. op_B（原始）：在位置 0 插入 "Say: "
-   但 op_B 是在 "Hello" 基础上写的，现在文档已经是 "Hello World"
-   Transform(op_B, op_A) = op_B'
-   op_B'：仍然在位置 0 插入 "Say: "（因为在头部插入，位置不受 op_A 影响）
-3. 执行 op_B'：文档 = "Say: Hello World"
+双向变换：(op_B', op_A') = transform(op_B, op_A)
+  - op_B'（在 op_A 已执行后应用）：仍在位置 0 插入 "Say: "
+  - op_A'（在 op_B 已执行后应用）：位置偏移 +len("Say: ")=5，变为在位置 10 插入 " World"
 
-客户端 A 需要执行 Transform(op_B, op_A)（将 op_B 变换到 op_A 已执行的基础上）
-客户端 A 执行变换后的 op_B：最终结果 = "Say: Hello World" ✓
+1. 服务端（已执行 op_A → "Hello World"）：
+   应用 op_B'（pos=0 插入 "Say: "）→ "Say: Hello World"
+2. 客户端 B（本地已执行 op_B → "Say: Hello"，收到服务端广播的 op_A）：
+   计算 (op_B', op_A') = transform(op_B, op_A)
+   应用 op_A'（pos=10 插入 " World"）→ "Say: Hello World"
+   同时将本地在途操作更新为 op_B'（供后续冲突变换使用）
 ```
 
-**OT 变换函数实现（简化版）：**
+**OT 双向变换函数实现（简化版，含同位置插入 tie-breaker）：**
 
 ```python
 def transform(op1, op2):
     """
-    将 op2 变换为 op2'，使得 apply(apply(doc, op1), op2') = apply(apply(doc, op2), op1')
-    即：两种顺序执行后，文档结果相同
+    双向变换：输入基于同一文档状态的并发操作 (op1, op2)，
+    返回 (op1_prime, op2_prime)，满足：
+      apply(apply(doc, op1), op2_prime) == apply(apply(doc, op2), op1_prime)
+    其中：
+      - op1_prime：op2 已应用后，应执行的 op1 变换版本
+      - op2_prime：op1 已应用后，应执行的 op2 变换版本
     """
     if op1.type == "insert" and op2.type == "insert":
-        if op2.position <= op1.position:
-            # op2 在 op1 前面插入，不受 op1 影响
-            return op2
+        # 同位置插入必须使用确定性 tie-breaker（按 client_id 字典序排在前的保持原位，后者向后偏移）
+        op1_comes_first = (
+            op1.position < op2.position
+            or (op1.position == op2.position and op1.client_id < op2.client_id)
+        )
+        if op1_comes_first:
+            op1_prime = op1
+            op2_prime = op2.with_position(op2.position + len(op1.content))
         else:
-            # op2 在 op1 后面插入，位置需要偏移 op1 插入的长度
-            return Operation(
-                type="insert",
-                position=op2.position + len(op1.content),
-                content=op2.content
-            )
-    
+            op1_prime = op1.with_position(op1.position + len(op2.content))
+            op2_prime = op2
+        return op1_prime, op2_prime
+
     elif op1.type == "insert" and op2.type == "delete":
-        if op2.position >= op1.position:
-            # 删除位置在插入位置后面，删除位置偏移
-            return Operation(
-                type="delete",
-                position=op2.position + len(op1.content),
-                length=op2.length
-            )
-        elif op2.position + op2.length <= op1.position:
-            # 删除范围完全在插入位置前面，不受影响
-            return op2
+        if op1.position <= op2.position:
+            # op1 在删除区间起点之前（或恰好在起点）插入
+            return op1, op2.with_position(op2.position + len(op1.content))
+        elif op1.position >= op2.position + op2.length:
+            # op1 在删除区间之后插入
+            return op1.with_position(op1.position - op2.length), op2
         else:
-            # 删除范围跨越插入位置，需要拆分（复杂情况）
-            return split_and_transform(op1, op2)
-    
-    # ... 其他情况（delete + insert, delete + delete 等）
+            # op1 落在删除区间内部：op1' 落在删除起点，op2' 拆分为避开新插入文本的两段删除
+            return op1.with_position(op2.position), split_delete_around_insert(op2, op1)
+
+    elif op1.type == "delete" and op2.type == "insert":
+        # 对称复用 (insert, delete) 逻辑
+        op2_prime, op1_prime = transform(op2, op1)
+        return op1_prime, op2_prime
+
+    # ... 其他情况（delete + delete, format 等）
 ```
 
 **服务端 OT 处理流程：**
@@ -203,34 +218,36 @@ def transform(op1, op2):
 class OTServer:
     def __init__(self):
         self.doc_locks = {}  # 文档级别锁
-    
+
     def process_op(self, incoming_op):
         doc_id = incoming_op.doc_id
-        
+
         with self.doc_locks[doc_id]:
             # 1. 获取服务端当前文档版本
             server_version = self.get_current_version(doc_id)
             client_base_version = incoming_op.base_version
-            
-            # 2. 获取从 client_base_version 到 server_version 之间的所有 op
+
+            # 2. 获取从 client_base_version 到 server_version 之间已落盘的并发 op
             concurrent_ops = self.get_ops_since(doc_id, client_base_version)
-            
-            # 3. 将 incoming_op 与所有并发 op 进行变换
-            transformed_op = incoming_op
+
+            # 3. 按时间序将 incoming_op 针对每个已执行的 server_op 做变换
+            #    注意变换方向：transform(client_op, server_op) 的第一个返回值才是
+            #    “在 server_op 已应用之后应执行的 client_op'”
+            transformed_client_op = incoming_op
             for server_op in concurrent_ops:
-                transformed_op = transform(transformed_op, server_op)
-            
-            # 4. 应用变换后的 op 到文档
+                transformed_client_op, _ = transform(transformed_client_op, server_op)
+
+            # 4. 应用变换后的 client_op' 到权威文档
             new_version = server_version + 1
-            self.apply_op(doc_id, transformed_op, new_version)
-            
-            # 5. 持久化 op（带最终版本号）
-            transformed_op.server_version = new_version
-            self.save_op(transformed_op)
-            
+            self.apply_op(doc_id, transformed_client_op, new_version)
+
+            # 5. 持久化变换后的 op（带最终服务端版本号）
+            transformed_client_op.server_version = new_version
+            self.save_op(transformed_client_op)
+
             # 6. 广播给该文档的所有其他协作者
-            self.broadcast(doc_id, transformed_op, exclude=incoming_op.client_id)
-            
+            self.broadcast(doc_id, transformed_client_op, exclude=incoming_op.client_id)
+
             # 7. 返回确认给提交者（含最终版本号）
             return {"status": "ok", "server_version": new_version}
 ```
@@ -326,50 +343,62 @@ sequenceDiagram
     Note over C: 客户端重放服务端并发ops，文档一致
 ```
 
-**客户端本地 OT 处理：**
+**客户端本地 OT 状态机（必须双向保留并更新 `pending_op'` 与 `buffer_op'`）：**
+
+经典的 Jupiter / Google Docs 客户端 OT 状态机维护两个本地槽位：`pending_op`（已发往服务端、等待 ACK 的单个在途操作）和 `buffer_ops`（在途期间或离线时继续产生、尚未发送的本地操作缓冲，工程上可合并为单个复合 `buffer_op`）。收到远端广播 `remote_op` 时，**绝不能只取 `remote_op'` 而丢弃另一半变换结果**——必须同时把 `pending_op` 更新为 `pending_op'`、把 `buffer_ops` 中的每个操作更新为 `buffer_op'`，否则后续远端操作到达或发往服务端的缓冲操作都会基于过期坐标产生偏移错乱。
 
 ```python
 class ClientOTEngine:
-    def __init__(self):
-        self.inflight_ops = []   # 已发送给服务器、等待确认的 ops
-        self.pending_ops = []    # 本地执行但未发送的 ops（离线队列）
+    def __init__(self, initial_version=0):
+        self.server_version = initial_version
+        self.pending_op = None    # 已发送给服务端、等待 ACK 的在途 op（同一时刻最多 1 个）
+        self.buffer_ops = []      # 本地已执行、尚未发送的缓冲 op 队列（离线或等待 ACK 时积累）
         self.local_doc = Document()
-    
+
     def apply_local_op(self, op):
-        # 立即在本地执行
+        # 立即在本地执行，保证打字零延迟体验
         self.local_doc.apply(op)
-        
-        if network.is_connected():
-            if not self.inflight_ops:
-                # 没有在途 op，直接发送
-                self.inflight_ops.append(op)
-                network.send(op)
-            else:
-                # 有在途 op，加入待发送队列
-                self.pending_ops.append(op)
+
+        if network.is_connected() and self.pending_op is None:
+            op.base_version = self.server_version
+            self.pending_op = op
+            network.send(op)
         else:
-            # 离线，加入本地队列
-            self.pending_ops.append(op)
-    
-    def on_server_ack(self, server_version, server_op_id):
-        # 服务器确认了 inflight_ops[0]
-        confirmed_op = self.inflight_ops.pop(0)
-        
-        # 发送下一个待发送 op（如果有）
-        if self.pending_ops:
-            next_op = self.pending_ops.pop(0)
-            self.inflight_ops.append(next_op)
+            # 有在途 op 或当前离线，先缓存在本地队列（可在发送前 compose 合并）
+            self.buffer_ops.append(op)
+
+    def on_server_ack(self, server_version):
+        # 服务端确认了当前的 pending_op，推进基准版本号
+        self.server_version = server_version
+        self.pending_op = None
+
+        # 发送下一个缓冲 op（此时它已针对之前所有远端 op 完成变换，且携带最新 base_version）
+        if self.buffer_ops and network.is_connected():
+            next_op = self.buffer_ops.pop(0)
+            next_op.base_version = self.server_version
+            self.pending_op = next_op
             network.send(next_op)
-    
+
     def on_server_broadcast(self, remote_op):
-        # 收到其他用户的操作广播
-        # 1. 将 remote_op 变换到跳过所有在途 + 待发送 op
-        transformed = remote_op
-        for local_op in self.inflight_ops + self.pending_ops:
-            transformed, _ = transform_pair(transformed, local_op)
-        
-        # 2. 应用变换后的远程 op 到本地文档
-        self.local_doc.apply(transformed)
+        # 推进客户端已知的服务端版本
+        self.server_version = remote_op.server_version
+        transformed_remote = remote_op
+
+        # 1. 与在途 pending_op 做双向变换，必须保留更新后的 pending_op'
+        if self.pending_op is not None:
+            transformed_remote, self.pending_op = transform(
+                transformed_remote, self.pending_op
+            )
+
+        # 2. 依次与缓冲队列中的 buffer_op 做双向变换，并原地更新为 buffer_op'
+        new_buffer = []
+        for buf_op in self.buffer_ops:
+            transformed_remote, transformed_buf = transform(transformed_remote, buf_op)
+            new_buffer.append(transformed_buf)
+        self.buffer_ops = new_buffer
+
+        # 3. 将经过所有本地未确认操作变换后的远端 op 应用到本地文档
+        self.local_doc.apply(transformed_remote)
 ```
 
 ### 决策5：历史版本与 Snapshot
@@ -507,8 +536,8 @@ sequenceDiagram
 
     Note over SRV: 服务器收到 op_B (base_version=10)
     SRV->>SRV: concurrent_ops = [op_A] (v10→v11)
-    SRV->>SRV: op_B' = Transform(op_B, op_A)
-    Note over SRV: op_B':在pos=0插入"Say: "，位置不变
+    SRV->>SRV: (op_B', _) = transform(op_B, op_A)
+    Note over SRV: op_B': 在 pos=0 插入 "Say: "，位置不变
     SRV->>SRV: 应用 op_B'，文档 = "Say: Hello World", version=12
     SRV-->>CB: ACK (server_version=12)
     SRV->>CA: 广播 op_B' (server_version=12)
@@ -518,11 +547,11 @@ sequenceDiagram
     CA->>CA: 应用 op_B'：insert "Say: " at pos=0
     CA->>CA: 文档 = "Say: Hello World" ✓
 
-    Note over CB: 客户端B收到 op_A
+    Note over CB: 客户端B收到 op_A（此时 pending_op = op_B）
     CB->>CB: 本地已应用 op_B（文档 = "Say: Hello"）
-    CB->>CB: Transform(op_A, op_B) → op_A''
-    Note over CB: op_A'': insert " World" at pos=9（偏移5个字符）
-    CB->>CB: 应用 op_A''：文档 = "Say: Hello World" ✓
+    CB->>CB: (op_A', op_B') = transform(op_A, op_B)
+    Note over CB: op_A': insert " World" at pos=10（偏移 5 个字符）；pending_op 更新为 op_B'
+    CB->>CB: 应用 op_A'：文档 = "Say: Hello World" ✓
 
     Note over CA,CB: 最终状态一致 ✓
 ```
@@ -609,61 +638,60 @@ Response: 恢复到指定版本的文档内容
 
 ## 踩过的坑 / 生产经验
 
-### 坑1：OT Transform 函数实现错误导致"丢失更新"
+### 坑1：OT Transform 函数缺少同位置 Tie-Breaker 导致双向分叉
 
-**现象：** 两个用户同时在同一段落末尾打字，偶尔出现一方的字消失的情况（"丢失更新"）。
+**现象：** 两个用户同时在同一位置打字，两端最终看到的字符顺序相反甚至出现内容错位。
 
-**根因：** Transform 函数实现中，处理"两个 insert 在相同位置"时选择了错误的策略：
+**根因：** 当两个 `insert` 落在完全相同的 `position` 时，如果两边都保持原位置不变，就会出现 `apply(apply(doc, A), B') != apply(apply(doc, B), A')` 的收敛破坏：
 
 ```python
-# 错误实现：两个 insert 在同一位置，后者直接覆盖
+# 错误实现：同位置插入没有 tie-breaker，两端结果互相颠倒（"AB" vs "BA"）
 def transform_insert_insert_WRONG(op1, op2):
-    if op2.position == op1.position:
-        return op2  # ← 错误！应该有确定性的规则决定谁在前
+    if op1.position == op2.position:
+        return op1, op2  # ← 错误！两端都插在原位，最终顺序不一致
 ```
 
 ```python
-# 正确实现：使用 client_id 的字典序做确定性排序
+# 正确实现：双向变换 + 按 client_id 字典序做确定性 tie-breaker
 def transform_insert_insert_CORRECT(op1, op2):
-    if op2.position < op1.position:
-        return op2
-    elif op2.position > op1.position:
-        return Operation(position=op2.position + len(op1.content), ...)
-    else:  # 相同位置
-        # 确定性规则：client_id 较小的排在前面
-        if op2.client_id < op1.client_id:
-            return op2  # op2 保持在原位置（在 op1 之前）
-        else:
-            return Operation(position=op2.position + len(op1.content), ...)  # op2 排在 op1 之后
+    if op1.position < op2.position or (
+        op1.position == op2.position and op1.client_id < op2.client_id
+    ):
+        # op1 排在前，op2 排在后（向后偏移 len(op1.content)）
+        return op1, op2.with_position(op2.position + len(op1.content))
+    else:
+        # op2 排在前，op1 排在后（向后偏移 len(op2.content)）
+        return op1.with_position(op1.position + len(op2.content)), op2
 ```
 
-**怎么发现的？** 用 **Property-Based Testing（基于属性的测试）** 随机生成大量并发 op 序列，验证 OT 收敛性（交换律）：
+**推荐验证方式：** 用 **Property-Based Testing（基于属性的测试）** 随机生成大量并发 op 对，自动校验 OT 收敛性（TP1）：
 
 ```python
 from hypothesis import given, strategies as st
 
 @given(
     doc=st.text(min_size=5, max_size=100),
-    ops_ab=st.lists(random_op_strategy, min_size=2, max_size=5)
+    ops_ab=st.lists(random_op_strategy, min_size=2, max_size=2)
 )
 def test_ot_convergence(doc, ops_ab):
     """
-    OT 收敛性测试：
-    apply(apply(doc, op_A), transform(op_B, op_A)) 
-    == apply(apply(doc, op_B), transform(op_A, op_B))
+    OT 收敛性（TP1）测试：
+    (op_a', op_b') = transform(op_a, op_b)
+    必须满足 apply(apply(doc, op_a), op_b') == apply(apply(doc, op_b), op_a')
     """
     op_a, op_b = ops_ab[0], ops_ab[1]
-    
-    # Path 1: 先应用 A，再应用 transform(B, A)
-    doc_1 = apply(apply(doc, op_a), transform(op_b, op_a))
-    
-    # Path 2: 先应用 B，再应用 transform(A, B)
-    doc_2 = apply(apply(doc, op_b), transform(op_a, op_b))
-    
+    op_a_prime, op_b_prime = transform(op_a, op_b)
+
+    # Path 1: 先应用 A，再应用 op_b'
+    doc_1 = apply(apply(doc, op_a), op_b_prime)
+
+    # Path 2: 先应用 B，再应用 op_a'
+    doc_2 = apply(apply(doc, op_b), op_a_prime)
+
     assert doc_1 == doc_2, f"OT convergence violation! op_a={op_a}, op_b={op_b}"
 ```
 
-Hypothesis 跑了 10,000 个随机测试用例后发现了该 bug。
+在协同编辑引擎研发中，通常会对上万组随机生成的并发编辑序列持续执行这类性质测试，以暴露手工单测难以覆盖的边界收敛漏洞。
 
 ### 坑2：大文档历史 Op 回放极慢
 

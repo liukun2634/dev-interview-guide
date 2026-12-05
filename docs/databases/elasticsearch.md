@@ -33,15 +33,16 @@ title: Elasticsearch 全文搜索
 | **数据模型** | 行 / 列 / 关系 | **JSON 文档 + 倒排索引** |
 | **查询语言** | SQL | **DSL（JSON）**、SQL 兼容（ES 6+）|
 | **强项** | 事务 / 关系 / 一致性 | **全文搜索 / 模糊匹配 / 聚合** |
-| **写延迟** | < 1ms | **1-2 秒**（刷盘 + 刷新）|
+| **写入 ACK 延迟** | 亚毫秒 ~ 数毫秒 | **毫秒级**（写内存 buffer + translog 即返回 ACK） |
+| **搜索可见性延迟** | 事务提交即可见 | **近实时（默认 ~1s refresh）**，ACK 后需经 refresh 才可搜 |
 | **读延迟** | 取决于索引 | < 100ms 海量 |
 | **横向扩展** | 难 | **原生分布式** |
-| **强一致** | 强 | **最终一致**（refresh 间隔）|
+| **一致性与事务** | 完整 ACID 事务 | **文档级原子写、无跨文档事务**，搜索视图受 refresh 间隔约束 |
 | **典型用法** | 业务数据持久化 | **辅助搜索 + 分析** |
 
 ::: warning ⚠️ ES 不是数据库
 
-> ES **不要做唯一数据源**——它没强事务、写延迟 1-2 秒。**主库 MySQL/PG + CDC 同步到 ES 做搜索**，是 99% 场景的正确架构。
+> ES **不要做唯一数据源**——它不支持跨文档 ACID 事务，且写入 ACK 与搜索可见之间存在默认 ~1s 的 refresh 延迟（近实时）。**主库 MySQL/PG + CDC 同步到 ES 做搜索**，是 99% 场景的正确架构。
 
 :::
 
@@ -70,8 +71,8 @@ title: Elasticsearch 全文搜索
    "价格"   → [doc1, doc2]
    "售价"   → [doc3]
 
-查询 "苹果手机" → 取 "苹果" 列表 ∩ "手机" 列表 = [doc1]
-极快: O(K)，K 是 term 数
+查询 "苹果手机" → 取 "苹果" posting list ∩ "手机" posting list = [doc1]
+交集代价取决于各词项 posting list 长度与求交策略（Lucene 通常以最短 posting list 驱动，结合 Skip List 跳跃或 Roaring Bitmap/Bitset 加速），并非简单的 O(K)（K 为词项数）
 ```
 
 ### 倒排索引完整结构
@@ -180,42 +181,43 @@ Index（逻辑表）
     ↓
 ② 按 routing 计算到 Primary Shard
     ↓
-③ Primary Shard:
-    ① 写入 in-memory buffer（内存缓冲区）
-    ② 写入 translog（事务日志，类似 WAL，落盘保证持久化）
+③ Primary Shard（并同步复制到 Replica Shard）:
+    ① 写入 in-memory indexing buffer（内存缓冲区）
+    ② 追加写入 translog（类似 WAL；默认 durability=request 时每次写请求 fsync translog 保证耐久）
     ↓
-    返回 ACK 给客户端 ← 注意此时还不可搜！
+    返回写入 ACK 给客户端 ← 毫秒级返回！数据已受 translog 保护，但**此时还不可被搜索**
     ↓
-④ Refresh（默认 1s）:
-    ① in-memory buffer → 新建 in-memory Segment
-    ② 数据**变得可搜**
-    ③ buffer 清空
+④ Refresh（默认每 1s，且仅在索引存在活跃搜索请求或显式触发时周期运行）:
+    ① in-memory buffer → 写入新的 Lucene Segment（进入 OS Page Cache，不做全量 segment fsync）
+    ② 打开新 Segment Reader，数据**变得可搜索**（近实时 NRT 的来源）
+    ③ indexing buffer 清空
     ↓
-⑤ Flush（默认 30 分钟或 translog 满）:
-    ① in-memory Segments → 持久化到磁盘
-    ② translog 清空
+⑤ Flush（按 translog 大小阈值如默认 512MB 及后台启发式策略触发，而非固定每 30 分钟必做）:
+    ① 先触发 Refresh，再执行 Lucene Commit + `fsync`，将缓存中的 Segments 真正落盘
+    ② 写入新 commit point，回收不再需要的旧 translog generation（受 `retention` 配置约束）
     ↓
 ⑥ Merge（后台）:
-    多个小 Segment 合并为大 Segment
+    多个小 Segment 合并为大 Segment，并物理回收已标记删除的文档
 ```
 
-### 关键参数（必背）
+### 关键参数
 
 | 参数 | 默认 | 说明 | 调优 |
 |------|------|------|------|
-| `refresh_interval` | 1s | 数据可搜的延迟 | 大批写入临时调 30s 提速 |
-| `index.translog.durability` | request | 每写请求 fsync | 高吞吐场景可改 async |
+| `refresh_interval` | 1s | 活跃搜索索引的数据可搜间隔 | 大批写入临时调大（如 30s）提速 |
+| `index.translog.durability` | request | 每写请求 fsync | 高吞吐可容忍少量丢失场景改 async |
 | `index.translog.sync_interval` | 5s | async 模式下的 fsync 间隔 | 折衷耐久和性能 |
-| `index.number_of_shards` | 1 | Primary shard 数 | 单 shard < 50GB（最佳实践）|
+| `index.number_of_shards` | 1 | Primary shard 数 | 常见经验单 shard 控制在数十 GB（约 10–50GB） |
 | `index.number_of_replicas` | 1 | 副本数 | 读多 = 加副本 |
 
-::: warning ⚠️ 为什么 ES 写入不是实时可搜
+::: warning ⚠️ 区分写入 ACK、Refresh 与 Flush，别把搜索可见性延迟当写入延迟
 
-> ES 写入"接受"和"可搜"是**两步**：
-> ① 写入 → 返回 ACK（已存 buffer + translog）
-> ② Refresh → 1 秒后可搜
+> ES 写入分为三个独立阶段：
+> 1. **写入 ACK（毫秒级）**：写内存 buffer + translog（并复制到副本）后即返回客户端，决定写入吞吐与持久性；
+> 2. **Refresh（默认 1s，受活跃搜索条件控制）**：将 buffer 生成新 Segment 写入 OS Page Cache，决定**搜索可见性延迟**；
+> 3. **Flush（按 translog 阈值与启发式触发）**：`fsync` 落盘所有 Segment 并清理不再需要的旧 translog generation，控制崩溃恢复的重放日志大小。
 >
-> 业务必须确认即查必须 `?refresh=true`（**慎用**，频繁 refresh 会让 segment 爆炸）。
+> 业务确需“即写即搜”时，优先评估 `?refresh=wait_for`（阻塞等待下一次周期性 refresh 完成再返回，不额外制造大量小 Segment），**避免无条件使用 `?refresh=true`**（高并发下每次写都强刷小段，极易引发 Segment 爆炸与剧烈 Merge 抖动）。
 
 :::
 
@@ -527,7 +529,7 @@ PUT /_ilm/policy/logs_policy
 | 维度 | **Elasticsearch** | **ClickHouse** |
 |------|------|------|
 | **强项** | 全文搜索 / 聚合 / 日志 | **极致 OLAP 单表聚合**（亿级秒级）|
-| **写入** | 1-2s 可搜 | 即时 |
+| **写入与可见性** | 毫秒级写入 ACK；默认 ~1s refresh 后可搜 | 批量写入后立即可查（但不适合高频单行写） |
 | **JOIN** | 弱 | 中（不如 PG）|
 | **存储成本** | 高（倒排索引 + 副本）| **低 3-10×**（列存压缩极致）|
 | **典型用法** | 日志搜索 / 全文 / 复杂条件聚合 | 实时大屏 / 监控指标 / 用户行为分析 |
@@ -571,11 +573,11 @@ Elasticsearch（搜索 + 聚合）
 
 > **面试官：你怎么用 Elasticsearch？2026 有什么新东西？**
 >
-> **答**：ES 在我项目中是 **MySQL/PG + CDC → ES** 架构的搜索层——不做主库（写延迟 1-2s + 弱事务）。
+> **答**：ES 在我项目中是 **MySQL/PG + CDC → ES** 架构的搜索层——不做主库（无跨文档 ACID 事务，且写入 ACK 后存在默认 ~1s 的 refresh 搜索可见性延迟）。
 >
 > **核心原理**：
-> ① **倒排索引**：term → docId 列表，O(K) 找文档（vs MySQL 主键 O(log N) 全扫）；
-> ② **底层 Lucene Segment**：不可变 + Append + Merge，配合 translog（WAL）保证耐久；
+> ① **倒排索引**：term → posting list，多词查询由最短 posting list 驱动，配合 Skip List / Roaring Bitmap 求交（代价取决于 posting list 长度与求交策略，而非简单 O(K)）；
+> ② **底层 Lucene Segment**：不可变 + Append + Merge；清晰区分写入 ACK（buffer + translog）、refresh（默认 1s 生成可搜 Segment，即写即搜优先评估 `refresh=wait_for`）和 flush（`fsync` 落盘清空 translog）；
 > ③ **集群分布式**：Index → Shard（Primary + Replica）→ Segment，Shard 一旦建好不可改。
 >
 > **2026 重大变化**：

@@ -125,32 +125,36 @@ graph TB
 - Session 服务端有状态，水平扩展需要做 Session 共享（增加复杂度）
 - JWT 无状态，适合分布式系统，但无法主动踢下线（是 JWT 的最大缺陷）
 
-**微信实际方案：JWT Access Token + Opaque Refresh Token，双 Token 存 Redis**
+**本例推荐方案：双 Token 机制（短 TTL Access Token + Redis Refresh Token + 可选撤销检查）**
+
+在 JWT 鉴权中，**“完全无状态（不查 Redis）”与“立即撤销（秒级踢下线）”本质互斥**，架构上必须明确二选一或分层取舍：
+
+1. **方案 A（接受最长等于 Access Token TTL 的撤销延迟）**：把 Access Token 有效期缩到很短（如 15～30 分钟，而非 7 天），普通读接口纯无状态验签、不查 Redis；Refresh Token（30 天）存 Redis，踢下线时删除 Refresh Token，已签发 Access Token 最长在 15～30 分钟后自然失效。
+2. **方案 B（要求立即撤销 / 强制踢下线）**：在网关或鉴权中间件路径查询**短 TTL 撤销列表**（`at:blacklist:{jti}`）或**设备会话版本号**（`session:ver:{uid}:{device_id}`，与 JWT 中的 `ver` 比对），可配合网关本地短缓存 + Pub/Sub 失效广播降低 Redis 压力；但这本质上属于**有状态鉴权路径**，不能再宣称“完全不查 Redis”。
 
 ```
-Access Token（短期，7天）：
+Access Token（短期，如 15~30 分钟；若采用较长周期则必须配撤销校验）：
   - JWT 格式：Header.Payload.Signature
-  - Payload 包含：uid, device_id, issued_at, expires_at
+  - Payload 包含：uid, device_id, jti, ver, issued_at, expires_at
   - 用于所有 API 请求鉴权
 
-Refresh Token（长期，30天）：
-  - 非 JWT，是一个随机字符串（Opaque Token）
+Refresh Token（长期，30 天）：
+  - 非 JWT，是一个高熵随机字符串（Opaque Token）
   - 存储在 Redis：Key = "rt:{refresh_token_value}" → Value = "{uid}:{device_id}"
-  - 用于在 Access Token 过期后，换取新的 Access Token
-
-双 Token 设计的原因：
-  - Access Token 有效期短（7天）：泄露风险低，且允许无状态验证（不查 Redis）
-  - Refresh Token 存 Redis：可以随时主动撤销（踢下线 = 删 Redis key）
-  - 组合使用：既保留了 JWT 的无状态性能优势，又获得了可撤销能力
+  - 用于在 Access Token 过期后，换取新的 Access Token，支持随时吊销
 ```
 
-**Token 存储结构（Redis）：**
+**撤销与会话状态结构（Redis）：**
 
 ```
-# Access Token（用于主动踢下线时使主动失效）
-Key: "at:blacklist:{jti}"    # jti = JWT 唯一 ID
+# 方式 1：Access Token 黑名单（仅存被主动撤销且未过期的 jti）
+Key: "at:blacklist:{jti}"
 Value: "1"
 TTL: Access Token 剩余有效期
+
+# 方式 2：设备会话版本号（每次踢下线/改密递增，网关校验 jwt.ver == current_ver）
+Key: "session:ver:{uid}:{device_id}"
+Value: "{version}"
 
 # Refresh Token
 Key: "rt:{token_value}"
@@ -167,126 +171,116 @@ def force_logout(uid, device_id=None):
     device_id 指定时只踢出该设备
     """
     if device_id:
-        # 踢出指定设备
-        sessions = db.query("SELECT * FROM sessions WHERE uid=? AND device_id=?", [uid, device_id])
+        sessions = db.query("SELECT * FROM sessions WHERE uid=? AND device_id=? AND status=1", [uid, device_id])
     else:
-        # 踢出所有设备
-        sessions = db.query("SELECT * FROM sessions WHERE uid=?", [uid])
-    
+        sessions = db.query("SELECT * FROM sessions WHERE uid=? AND status=1", [uid])
+
     for session in sessions:
-        # 1. 删除 Refresh Token（下次续期失败，强制重新登录）
+        # 1. 删除 Refresh Token（下次续期立即失败）
         redis.delete(f"rt:{session.refresh_token}")
-        
-        # 2. 将 Access Token 的 jti 加入黑名单（让当前 Token 立即失效）
+
+        # 2. 立即撤销路径：写入短 TTL jti 黑名单（或递增 session:ver:{uid}:{device_id}）
         remaining_ttl = session.access_token_expire - now()
         if remaining_ttl > 0:
             redis.setex(f"at:blacklist:{session.jti}", remaining_ttl, "1")
-        
-        # 3. 向对应 ConnServer 发送踢下线信令（通过 MQ 或 RPC）
-        connserver_addr = redis.get(f"conn:route:{uid}:{device_id}")
-        if connserver_addr:
-            connserver_rpc.kick(uid, device_id, reason="FORCE_LOGOUT")
-        
-        # 4. 更新 Session 状态
+
+        # 3. 按 (uid, device_id) 路由到对应 ConnServer 发送踢下线信令
+        route_val = redis.hget(f"conn:routes:{uid}", session.device_id)
+        if route_val:
+            server_id, conn_id, _ = parse_route(route_val)
+            connserver_rpc.kick(server_id, uid, session.device_id, conn_id, reason="FORCE_LOGOUT")
+
+        # 4. CAS 更新 Session 状态
         db.update("sessions", id=session.id, status="REVOKED")
 ```
 
 ### 决策二：在线状态存储架构
 
-**朴素方案（错误）：**
+**朴素方案的矛盾与陷阱：**
 
-所有 ConnServer 都将用户在线状态写入全局 Redis（Key: `online:{uid}` → Value: ConnServer 地址），每次心跳刷新 TTL。
+1. **直接心跳写全局 Redis**：10 亿连接 / 300 秒 = **333 万 QPS**，成本极高。
+2. **短 TTL 与只上报变化量（Delta）互相冲突**：如果只向 Status Service 上报“上下线变化量（Delta）”，却又给每个用户的路由 Key 设置 **30 秒 TTL**，那么稳定在线的用户在 30 秒后没有新事件产生，其路由 Key 会全部自动过期，被误判为离线！
+3. **单 `uid` 维度覆盖与断线误删**：如果只存 `conn:route:{uid}`，手机与 PC 同时在线会互相覆盖；且用户从 Wi-Fi 切到 5G 时，新连接已连上新 ConnServer，旧连接的超时断开事件稍后到达，若直接 `DEL` 会把新连接路由误删。
 
-问题：10 亿连接 / 300 秒 = **333 万 QPS** 写 Redis，即使是 Redis Cluster 也难以承受。
+**正确方案：分离“连接租约心跳续期”与“状态变更事件推送” + `(uid, device_id)` 多端存储 + CAS 防误删**
 
-**正确方案：ConnServer 内存 + 批量上报**
-
-**第一层（ConnServer 内存）：**
-
-每台 ConnServer 在本机内存中维护它所负责的在线用户 Map：
+**第一层（ConnServer 本地连接表，按 `(uid, device_id)` 维护）：**
 
 ```python
 class ConnServer:
-    def __init__(self):
-        # 本机维护的在线用户 Map（内存，非 Redis）
-        self.online_users: Dict[int, ConnInfo] = {}  # uid → ConnInfo
-    
-    def on_connect(self, uid, device_id, conn):
-        self.online_users[uid] = ConnInfo(uid, device_id, conn, last_heartbeat=now())
-    
-    def on_disconnect(self, uid):
-        if uid in self.online_users:
-            del self.online_users[uid]
-    
-    def on_heartbeat(self, uid):
-        if uid in self.online_users:
-            self.online_users[uid].last_heartbeat = now()
-```
+    def __init__(self, server_id):
+        self.server_id = server_id
+        # 本机按 (uid, device_id) 维护连接，每次建连分配唯一 conn_id 与单调递增 version
+        self.active_conns: Dict[Tuple[int, str], ConnInfo] = {}
+        self.delta_events: List[StatusEvent] = []  # 待批量推送的上下线变化量
 
-**第二层（Status Service + Redis，批量上报）：**
-
-每台 ConnServer 每 5 秒向 Status Service 上报一次本机在线用户的快照：
-
-```python
-class ConnServer:
-    def report_online_status(self):
-        """每5秒调用一次"""
-        online_uids = list(self.online_users.keys())
-        
-        # 批量上报（1000台ConnServer × 每5秒 = 200 QPS，Status Service 轻松承受）
-        status_service.batch_update(
-            server_id=self.server_id,
-            online_uids=online_uids,
-            timestamp=now()
+    def on_connect(self, uid, device_id, conn, conn_id, version):
+        self.active_conns[(uid, device_id)] = ConnInfo(
+            uid, device_id, conn, conn_id, version, last_heartbeat=now()
         )
-    
-    def get_route(self, uid):
-        """查询 uid 在哪台 ConnServer 上（用于消息路由）"""
-        # 路由表存在 Redis：Key = "conn:route:{uid}" → Value = "connserver_ip:port"
-        return redis.get(f"conn:route:{uid}")
+        self.delta_events.append(StatusEvent("ONLINE", uid, device_id, self.server_id, conn_id, version))
+
+    def on_disconnect(self, uid, device_id, conn_id, version):
+        info = self.active_conns.get((uid, device_id))
+        if info and info.conn_id == conn_id:
+            del self.active_conns[(uid, device_id)]
+        # 离线事件必须携带 conn_id/version，供 Redis 端 CAS 校验防误删新连接
+        self.delta_events.append(StatusEvent("OFFLINE", uid, device_id, self.server_id, conn_id, version))
+
+    def on_heartbeat(self, uid, device_id):
+        info = self.active_conns.get((uid, device_id))
+        if info:
+            info.last_heartbeat = now()
 ```
 
-**Status Service 处理上报：**
+**第二层（两条独立链路：节点租约续期 vs 状态变更推送）：**
 
-```python
-class StatusService:
-    def batch_update(self, server_id, online_uids, timestamp):
-        # 为该 ConnServer 的所有在线用户写入路由表（批量 MSET）
-        route_updates = {}
-        for uid in online_uids:
-            route_updates[f"conn:route:{uid}"] = server_id
-        
-        # 批量写入 Redis，TTL = 30秒（两个上报周期后自动过期，容忍一次上报失败）
-        pipeline = redis.pipeline()
-        for key, value in route_updates.items():
-            pipeline.setex(key, 30, value)
-        pipeline.execute()
+1. **连接租约心跳续期（节点级 Lease，仅 200 QPS）**：每台 ConnServer 每 5 秒刷新一次**节点级租约 Key** `connserver:lease:{server_id}`（TTL 30 秒，1000 台 ÷ 5s = **200 QPS**），而不是每 5 秒给 10 亿个用户 Key 续 30 秒 TTL！一旦某台 ConnServer 宕机，30 秒后其租约失效，路由查询发现目标 `server_id` 租约不存在即视该节点上的连接已离线，同时后台异步清理其残留路由。
+2. **状态变更事件推送（Delta 上报，仅在上下线/切网时写 Redis）**：ConnServer 每 1～5 秒将 `delta_events` 批量推送给 Status Service，按 **`(uid, device_id)`** 写入 Redis Hash `conn:routes:{uid}`（field = `{device_id}`, value = `"{server_id}:{conn_id}:{version}"`；该 Hash 不设 30 秒短 TTL，只保留较长兜底 TTL 如 24 小时并配合低频分片对账）。
+3. **CAS 防乱序覆盖与误删（Lua 原子校验 `conn_id / version`）**：
+
+```lua
+-- KEYS[1]: conn:routes:{uid}
+-- ARGV[1]: device_id
+-- ARGV[2]: action ("ONLINE" | "OFFLINE")
+-- ARGV[3]: server_id
+-- ARGV[4]: conn_id
+-- ARGV[5]: version (单调递增整数，如登录/建连生成的微秒时间戳或雪花序)
+
+local current = redis.call("HGET", KEYS[1], ARGV[1])
+local incoming_ver = tonumber(ARGV[5])
+
+if ARGV[2] == "ONLINE" then
+    if current then
+        local _, _, cur_ver = string.match(current, "([^:]+):([^:]+):(%d+)")
+        if cur_ver and tonumber(cur_ver) > incoming_ver then
+            return 0  -- 忽略乱序到达的旧上线事件，不覆盖新连接
+        end
+    end
+    redis.call("HSET", KEYS[1], ARGV[1], ARGV[3] .. ":" .. ARGV[4] .. ":" .. ARGV[5])
+    redis.call("EXPIRE", KEYS[1], 86400)  -- 仅作长周期防泄漏兜底，实际存活依赖节点租约与事件
+    return 1
+else
+    -- OFFLINE：必须校验 conn_id 与 version 匹配才允许删除，防止旧连接断开误删新连接
+    if not current then return 0 end
+    local _, cur_conn_id, cur_ver = string.match(current, "([^:]+):([^:]+):(%d+)")
+    if cur_conn_id == ARGV[4] and tonumber(cur_ver) == incoming_ver then
+        redis.call("HDEL", KEYS[1], ARGV[1])
+        return 1
+    end
+    return 0
+end
 ```
 
-**这个方案的核心优势：**
+**上报量与性能权衡（教学估算）：**
 
-| 维度 | 值 |
-|------|-----|
-| 连接状态存储 | ConnServer 本机内存（0 Redis QPS） |
-| 路由表更新 QPS | 1000台 × 200次/秒 = 20万 QPS（批量 MSET，每批约1000个 uid） |
-| 实际 Redis 命令数 | 20万 QPS / 1000 = **200个 pipeline/秒** |
-| 状态精度 | 最大延迟 = 上报周期（5s）+ TTL 缓冲（30s）≈ 1~2分钟 |
-| 内存占用（Redis） | 10亿 × 64字节 = 64GB（Redis Cluster 分片承受） |
+| 链路 | 频率与规模 | 写入 QPS | 职责 |
+|------|-----------|---------|------|
+| **节点租约续期** | 1,000 台 ConnServer × 每 5s 一次 | **200 QPS** | 判定 ConnServer 节点存活，兜底宕机无通知场景 |
+| **状态变更 Delta 推送** | 10 亿在线 × 每 5s 约 0.01% 上下线/切网（10 万条变更 ÷ 5s） | **~2 万条事件/s**（批量 Pipeline 仅数百次网络往返/s） | 实时维护 `(uid, device_id)` 多端路由 |
+| **低频全量对账** | 每节点后台慢速分片校验（如每 10～30 分钟一轮） | 极低且平滑限速 | 修复极端网络丢包导致的偶发脏数据 |
 
-**在线状态上报量推导（Delta 更新）：**
-
-ConnServer 向 Status Service 上报的是**状态变化量（delta）**，而非全量在线用户列表：
-
-| 参数 | 计算 | 结果 |
-|------|------|------|
-| 全量在线用户 | 峰值 | 10 亿 |
-| 每 5s 窗口内状态变化用户比例 | 上下线 + 网络切换 | ~0.01%（经验值） |
-| 每 5s delta 上报量 | 10亿 × 0.01% | **约 10 万条 delta** |
-| Status Service 处理 QPS | 10万 ÷ 5s | **约 2 万 QPS** |
-
-若上报全量：10亿 ÷ 5s = 2 亿 QPS → Status Service 不可能承受。**Delta 上报将写入压力降低了约 10,000 倍**。
-
-ConnServer 本地维护 `prev_online_set`，每 5s 对比当前连接集合，只上报新增（上线）和消失（下线）的 uid。
+这样就彻底消除了“30 秒短 TTL 与只报变化量”的自相矛盾，同时天然支持多端在线，并用 `conn_id / version` CAS 避免了闪断重连时的误删。
 
 ### 决策三：好友在线状态查询（防广播风暴）
 
@@ -306,16 +300,20 @@ class FriendStatusService:
         if not friend_uids:
             friend_uids = db.query_friends(viewer_uid)
             redis.setex(cache_key, 300, json.dumps(friend_uids))
-        
-        # 2. 批量查询在线状态（MGET，一次 Redis 命令）
-        keys = [f"conn:route:{uid}" for uid in friend_uids]
-        results = redis.mget(keys)
-        
-        # 3. 构建结果（有值=在线，None=离线）
+
+        # 2. 批量查询多端路由 Hash，并结合本地缓存的存活 ConnServer 集合判定在线
+        alive_servers = self.get_alive_connservers_cached()  # 本地缓存 5s，来自节点租约集合
+        pipe = redis.pipeline()
+        for uid in friend_uids:
+            pipe.hvals(f"conn:routes:{uid}")
+        route_lists = pipe.execute()
+
+        # 3. 任意一个设备落在存活 ConnServer 上即视为在线
         status = {}
-        for uid, result in zip(friend_uids, results):
-            status[uid] = "online" if result else "offline"
-        
+        for uid, routes in zip(friend_uids, route_lists):
+            is_online = any(parse_server_id(r) in alive_servers for r in routes)
+            status[uid] = "online" if is_online else "offline"
+
         return status
 ```
 
@@ -331,11 +329,11 @@ class FriendStatusService:
 
 ### 决策四：多端登录策略
 
-**微信的多端登录规则（2024年）：**
+**典型多端登录策略（教学假设）：**
 
 | 设备类型 | 同时在线规则 |
 |----------|-------------|
-| 手机（iOS / Android） | 同一平台只能有 1 个在线设备；iOS 和 Android 可以同时在线（少见） |
+| 手机（iOS / Android） | 同一平台只能有 1 个在线设备；跨设备类型可独立管理 |
 | PC / Mac | 可以与手机同时在线 |
 | Web 版 | 可以与手机同时在线，需扫码授权 |
 
@@ -389,22 +387,22 @@ def login(uid, platform, device_id, password):
 
 **设备级 Refresh Token 管理：**
 
-Refresh Token 与设备绑定，支持单设备登出（不影响其他设备）：
+Refresh Token 与 `(uid, device_id)` 绑定，并用独立 Hash `user:sessions:{user_id}` 索引该用户的所有设备（生产禁止使用 `KEYS *` 阻塞主线程）：
 
 ```
-Redis Key: session:{user_id}:{device_id}
+Redis Hash Key: user:sessions:{user_id}
+Field: {device_id}
 Value: {
   "refresh_token_hash": "sha256(token)",
   "device_type": "iOS",
   "created_at": 1704067200,
   "last_active_at": 1704067200
 }
-TTL: 30天（每次刷新 Access Token 时续期）
 ```
 
-- **本设备登出**：DELETE `session:{user_id}:{device_id}`，该设备 Refresh Token 立即失效
-- **全部设备登出**：SCAN `session:{user_id}:*` 批量删除所有设备 session
-- **查看登录设备**：KEYS `session:{user_id}:*` 返回所有在线设备列表（安全中心功能）
+- **本设备登出**：`HDEL user:sessions:{user_id} {device_id}` + 删除对应 `rt:{token}`，该设备立即失效
+- **全部设备登出**：`HGETALL user:sessions:{user_id}` 取出该用户全部设备并批量清理 `rt:{token}` 与黑名单/会话版本号，再 `DEL user:sessions:{user_id}`
+- **查看登录设备**：`HGETALL user:sessions:{user_id}` $O(M)$ 返回在线设备列表（$M$ 为单用户设备数，通常 ≤ 5）
 
 ### 决策五：OAuth 2.0 微信扫码登录（第三方应用）
 
@@ -477,14 +475,14 @@ sequenceDiagram
     alt 密码错误
         AuthSvc-->>C: 登录失败（错误次数+1，超5次锁定账号）
     else 密码正确
-        AuthSvc->>AuthSvc: 生成 Access Token（JWT，含 uid/device_id/jti，7天有效）
+        AuthSvc->>AuthSvc: 生成 Access Token（JWT，含 uid/device_id/jti/ver）
         AuthSvc->>AuthSvc: 生成 Refresh Token（随机字符串，30天有效）
         AuthSvc->>Redis: SETEX rt:{refresh_token} 2592000 "{uid}:{device_id}"
         AuthSvc->>MySQL: INSERT/UPDATE sessions（记录设备 Session）
-        AuthSvc->>Redis: SETEX conn:route:{uid} 30 "{connserver_id}"（建立路由）
         AuthSvc-->>CS: 登录成功（access_token, refresh_token）
+        CS->>CS: 分配 conn_id/version，将 (uid, device_id) 加入本机连接表
+        CS->>Redis: CAS 写入 conn:routes:{uid}[device_id] = "{server_id}:{conn_id}:{version}"
         CS-->>C: 登录成功，下发 Token
-        CS->>CS: 将 uid 加入本机在线 Map
     end
 ```
 
@@ -492,28 +490,27 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant C as 客户端
+    participant C as 客户端 (uid, device_id)
     participant CS as ConnServer
     participant StatusSvc as Status Service
     participant Redis as Route DB (Redis)
 
-    loop 每 4.5 分钟（客户端）
-        C->>CS: 心跳包（uid, token）
-        CS->>CS: 更新本机 online_users[uid].last_heartbeat
+    loop 每 4.5 分钟（客户端连接保活）
+        C->>CS: 心跳包（uid, device_id, token）
+        CS->>CS: 更新本机 active_conns[(uid, device_id)].last_heartbeat
         CS-->>C: 心跳 ACK
     end
 
-    loop 每 5 秒（ConnServer，批量上报）
-        CS->>StatusSvc: 上报在线用户列表（server_id, online_uids[]）
-        StatusSvc->>Redis: MSET + EXPIRE（批量刷新路由表 TTL）
-        StatusSvc-->>CS: 上报成功
+    loop 每 5 秒（ConnServer 节点级租约续期）
+        CS->>Redis: SETEX connserver:lease:{server_id} 30 "alive"
     end
 
-    Note over C,CS: 客户端长时间无心跳（10分钟）
-    CS->>CS: 检测到连接超时，标记 uid 为离线
-    CS->>CS: 从本机 online_users Map 删除该 uid
-    Note over CS,Redis: 下次批量上报时，该 uid 不再出现
-    Note over Redis: 30秒后 conn:route:{uid} Key 自动过期 → 视为离线
+    Note over C,CS: 状态变更事件推送（仅上下线/切网触发 Delta）
+    C->>CS: 断线或心跳超时（10 分钟）
+    CS->>CS: 从本机 active_conns 移除 (uid, device_id)
+    CS->>StatusSvc: 批量上报 Delta [OFFLINE(uid, device_id, conn_id, version)]
+    StatusSvc->>Redis: Lua CAS 校验 conn_id/version 一致后 HDEL conn:routes:{uid} device_id
+    Note over Redis: 若新连接已先建立（version 更大），旧断开事件被安全忽略
 ```
 
 ### 数据模型
@@ -701,35 +698,37 @@ class ReconnectManager {
 
 **效果：** 100万客户端重连时间从"30秒内全部涌入"分散到"3~5分钟内陆续完成"，峰值 QPS 下降 90%。
 
-### 坑三：JWT 在主动踢下线场景下的失效问题
+### 坑三：JWT 无状态验签与主动踢下线的取舍冲突
 
 **问题描述：**
 
-用户密码被盗，在管理后台将其账号强制踢下线。但 Access Token 是 JWT（无状态），只要 Token 未过期，任何服务都会认为它有效——即使已经踢下线，攻击者持有的 JWT 仍可以继续访问 API 长达 7 天。
+如果业务既把 JWT Access Token 有效期设得很长（例如 7 天），又在网关只做本地无状态验签（不查 Redis），那么账号被盗后即使在后台强制踢下线，攻击者持有的 JWT 仍可继续访问 API 长达 7 天。
 
-**解决方案：**
+**解决方案（二选一，不可混淆）：**
 
-维护 JWT 黑名单（jti → 过期时间），所有 API 鉴权时检查黑名单：
+- **需要立即撤销**：在网关/鉴权中间件查询短 TTL 撤销列表（`at:blacklist:{jti}`）或设备会话版本号（`session:ver:{uid}:{device_id}`），这引入了一次轻量状态查询，换取秒级吊销能力：
 
 ```python
 class JWTAuthMiddleware:
     def verify_token(self, access_token):
         # 1. 验证签名 + 过期时间（JWT 标准验证）
         payload = jwt.decode(access_token, SECRET_KEY)
-        
-        # 2. 检查 jti 黑名单（Redis O(1) 查询）
+
+        # 2. 检查 jti 黑名单（或校验 session:ver:{uid}:{device_id}）
         jti = payload["jti"]
         if redis.exists(f"at:blacklist:{jti}"):
             raise TokenRevokedException("Token 已被撤销")
-        
+
         return payload
 ```
+
+- **追求极简无状态**：将 Access Token TTL 压缩至 15～30 分钟，并明确接受最长等于 Access Token TTL 的撤销延迟（同时对改密、支付等高危操作强制回查实时会话状态）。
 
 **黑名单的存储成本：**
 
 - 正常情况下黑名单几乎为空（只有主动踢下线才加入）
 - 每条记录 TTL = Access Token 剩余有效期，自动清理
-- 实际存储量：黑名单条目数 × 100字节，通常 < 1MB，完全可接受
+- 实际存储量通常很小，并可在网关侧配合布隆过滤器/短时本地缓存 + Pub/Sub 失效广播进一步降压
 
 ### 坑四：短信验证码被暴力破解（撞库）
 

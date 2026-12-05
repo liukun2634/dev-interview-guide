@@ -7,7 +7,7 @@ title: IoC 与依赖注入
 <span class="dig-tag dig-tag--category">Web 与框架</span> <span class="dig-tag dig-tag--medium">⭐⭐ 中级</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
 ::: tip 💡 核心要点
-Spring 最核心的概念：**对象不再 `new`，而由容器创建并注入依赖**。面试 Top 3：**三种注入方式选择**、**循环依赖三级缓存**、**@Primary / @Qualifier / @Resource 4 步消歧义**。2026 进阶：**ObjectProvider 全家桶** 与 **函数式 Bean 注册（BeanRegistrar 6.2+）**。
+Spring 最核心的概念：**对象不再 `new`，而由容器创建并注入依赖**。面试 Top 3：**三种注入方式选择**、**循环依赖三级缓存**、**@Primary / @Qualifier / @Resource 4 步消歧义**。2026 进阶：**ObjectProvider 全家桶** 与 **函数式 Bean 注册（含 Spring Framework 7.0 的 `BeanRegistrar`）**。
 :::
 
 ---
@@ -132,54 +132,68 @@ public class OrderService {
 
 ## 延迟与可选依赖：ObjectProvider 全家桶
 
-`ObjectProvider<T>` 是 Spring 4.3 引入、6.x 全面增强的**懒查找接口**，解决三类问题：① singleton 注入 prototype；② 可选依赖；③ 多实现按条件挑选。
+`ObjectProvider<T>` 是 Spring 4.3 引入、6.x 全面增强的**懒查找接口**，按**类型（可叠加 `@Qualifier` 限定）**解析目标 Bean，解决三类问题：① singleton 注入 prototype；② 可选依赖；③ 多实现按顺序或条件挑选。
 
 ```java
 @Service
 class OrderService {
-    private final ObjectProvider<PaymentChannel> channels;
+    private final ObjectProvider<PaymentChannel> channels;       // 多实现：按类型获取全部候选项
+    private final ObjectProvider<PaymentChannel> defaultChannel; // 单实现：配合 @Qualifier 精确限定
+    private final ObjectProvider<InvoiceTask> invoiceTask;       // prototype Bean：按需创建新实例
 
-    OrderService(ObjectProvider<PaymentChannel> channels) {
-        this.channels = channels;  // 注入"工厂"，不立即查找
+    OrderService(
+            ObjectProvider<PaymentChannel> channels,
+            @Qualifier("alipayChannel") ObjectProvider<PaymentChannel> defaultChannel,
+            ObjectProvider<InvoiceTask> invoiceTask) {
+        this.channels = channels;
+        this.defaultChannel = defaultChannel;
+        this.invoiceTask = invoiceTask;
     }
 
     void pay(String type) {
-        // ① 按名称懒取，找不到不抛异常
-        PaymentChannel c = channels.getIfAvailable(() -> defaultChannel);
-        // ② 流式处理所有实现
-        channels.orderedStream().filter(p -> p.supports(type)).findFirst();
-        // ③ 每次取新实例（配合 prototype）
-        PaymentChannel fresh = channels.getObject();
+        // ① 按类型（或配合 @Qualifier）懒取单个可选 Bean；不存在时退回本地构造的兜底实现
+        PaymentChannel fallback = defaultChannel.getIfAvailable(NoOpPaymentChannel::new);
+
+        // ② 存在多个同类型实现时，按 @Order 排序流式筛选，避免直接调用 getObject() 触发 NoUniqueBeanDefinitionException
+        PaymentChannel selected = channels.orderedStream()
+                .filter(p -> p.supports(type))
+                .findFirst()
+                .orElse(fallback);
+        selected.charge();
+
+        // ③ 每次获取新的 prototype 实例（前提：容器内仅有一个匹配的 InvoiceTask Bean）
+        InvoiceTask freshTask = invoiceTask.getObject();
+        freshTask.run();
     }
 }
 ```
 
-| API | 作用 | 替代方案 |
-|-----|------|---------|
-| `getObject()` | 必须存在；不存在抛 `NoSuchBeanDefinitionException` | 直接 `@Autowired` |
-| `getIfAvailable()` / `(Supplier)` | 可选依赖，缺失返回 null 或默认 | `@Autowired(required = false)` |
-| `getIfUnique()` | 唯一才返回 | — |
-| `orderedStream()` | 按 `@Order` 排序流式遍历 | `List<T>` 注入 |
-| `stream()` | 流式遍历（无序） | — |
+| API | 作用 | 边界与替代方案 |
+|-----|------|---------------|
+| `getObject()` | 必须存在且唯一；缺失抛 `NoSuchBeanDefinitionException`，多个无 `@Primary` 抛 `NoUniqueBeanDefinitionException` | 适合 prototype 或强制依赖 |
+| `getIfAvailable()` / `(Supplier)` | 可选单实现，缺失返回 `null` 或执行兜底 `Supplier`（多实现无 `@Primary` 仍抛不唯一异常） | 替代 `@Autowired(required = false)` |
+| `getIfUnique()` | 仅当容器中存在唯一匹配（或唯一 `@Primary`）时返回，否则返回 `null` | 防多实现歧义 |
+| `orderedStream()` | 按 `@Order` / `Ordered` 排序流式遍历全部匹配实现 | 替代 `List<T>` 注入 |
+| `stream()` | 流式遍历全部匹配实现（无序） | — |
 
 ::: tip 💡 `ObjectProvider` vs `Provider` vs `Supplier` vs `Lazy`
 
 | 方案 | 来源 | 能力 |
 |------|------|------|
-| **`ObjectProvider<T>`** | Spring | **最强**：懒、可选、流式、有序、prototype |
+| **`ObjectProvider<T>`** | Spring | **最强**：懒查找、可选、流式、有序、支持 prototype |
 | `Provider<T>` | Jakarta CDI | 仅懒查找，无 stream/optional API |
 | `Supplier<T>` | Java | 通用函数式，需自己实现"从容器查" |
 | `@Lazy` | Spring | 注入**代理**，调用时才查；适合循环依赖兜底 |
 
-**口诀**：「**Spring 原生项目首选 `ObjectProvider`，跨框架要标准就用 `Provider`**」。
+Spring 原生项目优先选 `ObjectProvider`；需要跨框架兼容标准注解时选 Jakarta `Provider`。
 :::
 
-## 函数式 Bean 注册（Spring 5+ / 6.x 增强）
+## 函数式 Bean 注册（Spring 5+ / 7.0 演进） {#函数式-bean-注册-spring-5-6-x-增强}
 
-注解 + 扫描不是 Bean 注册的唯一方式。Spring 5 起支持**函数式注册**，启动更快、AOT 友好、不依赖类路径扫描。
+注解 + 扫描不是 Bean 注册的唯一方式。Spring 5 起支持**函数式注册**，启动更快、AOT 友好、不依赖类路径扫描；**Spring Framework 7.0** 进一步引入了更简洁的 `BeanRegistrar` SPI。
 
 ```java
-// 方式 1：GenericApplicationContext.registerBean
+// 方式 1：GenericApplicationContext.registerBean（Spring 5+）
 var ctx = new GenericApplicationContext();
 ctx.registerBean(UserRepo.class);
 ctx.registerBean(UserService.class, () -> new UserService(ctx.getBean(UserRepo.class)));
@@ -192,15 +206,26 @@ new SpringApplicationBuilder(App.class)
     })
     .run(args);
 
-// 方式 3：Spring 6.2+ BeanRegistrar（替代 ImportBeanDefinitionRegistrar）
-class MyRegistrar implements BeanRegistrar {
+// 方式 3：Spring Framework 7.0+ BeanRegistrar（替代繁琐的 ImportBeanDefinitionRegistrar）
+class MyBeanRegistrar implements BeanRegistrar {
+    @Override
     public void register(BeanRegistry registry, Environment env) {
         registry.registerBean("featureToggle", FeatureToggle.class);
+        if (env.matchesProfiles("prod")) {
+            registry.registerBean(PaymentGateway.class, spec -> spec
+                .supplier(ctx -> new ProdPaymentGateway(ctx.bean(HttpClient.class))));
+        }
     }
+}
+
+// 触发注册：在配置类上使用 @Import（或在编程式容器上下文中调用 ctx.register(new MyBeanRegistrar())）
+@Configuration
+@Import(MyBeanRegistrar.class)
+class FeatureConfig {
 }
 ```
 
-**何时用函数式**：① 编写 Starter / 框架；② Spring Native（AOT 阶段无法反射扫描）；③ 高启动性能要求；④ 动态条件创建 Bean。
+**何时用函数式**：① 编写 Starter / 框架；② Spring Native（AOT 阶段无法反射扫描）；③ 高启动性能要求；④ 按 `Environment` 动态条件注册 Bean。
 
 ## 循环依赖与三级缓存
 
@@ -237,7 +262,7 @@ Spring 用三级缓存解决 **setter/字段注入** 的 singleton 循环依赖�
 
 - **构造器注入的循环依赖**：A 的构造器需要 B，B 的构造器需要 A，此时 A 还没实例化，无法放入缓存 → 报错
 - **prototype 作用域的循环依赖**：Spring 不缓存 prototype Bean → 无法解决
-- **Spring Boot 3 默认禁止循环依赖**：需要 `spring.main.allow-circular-references=true` 显式开启
+- **Spring Boot 2.6+（含 3.x）默认禁止循环依赖**：需要 `spring.main.allow-circular-references=true` 显式开启（更建议重构拆分依赖）
 
 ## 面试常问 & 怎么答
 

@@ -119,7 +119,37 @@ let zoo: Vec<Box<dyn Animal>> = vec![
 animals(zoo);
 ```
 
-### 关键 Trait（必背）
+#### 反例：为什么不是所有 Trait 都能写成 `dyn Trait`（对象安全 / `dyn` 兼容性）
+
+Trait Object 底层是一对胖指针 `(data_ptr, vtable_ptr)`，vtable 的函数槽位必须在编译期固定，因此不满足对象安全（Rust 新版术语称 **dyn compatibility**）的 Trait 无法转为 `dyn Trait`：
+
+```rust
+// ❌ 反例：包含泛型方法或按值返回 Self，不是 dyn-compatible
+trait BadStore {
+    fn save<T: std::fmt::Debug>(&self, item: T); // 泛型方法：每个 T 都要单态化，无法放进固定 vtable
+    fn duplicate(&self) -> Self;                 // 返回 Self：擦除类型后调用方不知道返回值大小
+}
+
+// fn use_store(s: &dyn BadStore) {} // ❌ 编译报错：the trait `BadStore` cannot be made into an object
+
+// ✅ 改法 1：用具体类型/Trait Object 参数替代方法泛型，用 Box<dyn Trait> 替代返回 Self
+trait DynStore {
+    fn save_debug(&self, item: &dyn std::fmt::Debug);
+    fn clone_box(&self) -> Box<dyn DynStore>;
+
+    // ✅ 改法 2：把仅限具体类型调用的泛型辅助方法标上 `where Self: Sized`，将其排除在 vtable 之外
+    fn save_typed<T: std::fmt::Debug>(&self, item: T)
+    where
+        Self: Sized,
+    {
+        self.save_debug(&item);
+    }
+}
+```
+
+> **选型边界**：如果实现类型集合是封闭且已知的（例如解析器 AST 或几种固定消息体），用 `enum` + `match` 比 `Box<dyn Trait>` 更快（静态分发、无堆分配且不受对象安全限制）；只有在插件/扩展点等开放集合场景才用 `dyn Trait`。
+
+### 关键 Trait
 
 | Trait | 作用 |
 |-------|------|
@@ -196,6 +226,59 @@ select! {
 }
 ```
 
+#### 反例：`tokio::select!` 的取消安全（Cancellation Safety）陷阱
+
+Rust 的 `Future` 是惰性状态机——**当 `select!` 中任意分支率先就绪时，其余未完成的分支会被直接 `drop`**，执行流永久停在上一次 `.await` 挂起点。如果被丢弃的 Future 已经消费了一部分外部 I/O 状态，就会出现半完成状态损坏：
+
+```rust
+use bytes::BytesMut;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+// ❌ 反例：在循环的 select! 内直接调用非取消安全的 read_exact
+async fn broken_loop(mut stream: TcpStream, mut rx: mpsc::Receiver<Vec<u8>>) -> std::io::Result<()> {
+    loop {
+        let mut header = [0u8; 4]; // 局部缓冲每次重开
+        tokio::select! {
+            // 若底层已读出 2 字节、等待后 2 字节时，rx.recv() 先触发：
+            // read_exact 的 Future 被 drop，已读出的 2 字节随之永久丢失 → 后续 TCP 帧边界全部错位！
+            res = stream.read_exact(&mut header) => {
+                res?;
+                // 处理 4 字节帧头...
+            }
+            Some(msg) = rx.recv() => {
+                stream.write_all(&msg).await?;
+            }
+        }
+    }
+}
+
+// ✅ 修复：使用取消安全的 read_buf，并把累积缓冲 buf 放在循环外持久保存
+async fn cancel_safe_loop(mut stream: TcpStream, mut rx: mpsc::Receiver<Vec<u8>>) -> std::io::Result<()> {
+    let mut buf = BytesMut::with_capacity(4096);
+    loop {
+        tokio::select! {
+            // read_buf 是 cancel-safe：若本次未就绪就被取消，不会丢失已读入 buf 的历史字节
+            n = stream.read_buf(&mut buf) => {
+                if n? == 0 { break; }
+                while buf.len() >= 4 {
+                    let header = buf.split_to(4);
+                    // 按完整 4 字节帧头安全解析...
+                    let _ = header;
+                }
+            }
+            Some(msg) = rx.recv() => {
+                stream.write_all(&msg).await?;
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+> **排查清单**：凡是写进 `loop { tokio::select! { ... } }` 的分支，都先核对文档中的 **Cancel safety** 说明。`mpsc::Receiver::recv`、`AsyncReadExt::read_buf`（配合外部缓冲）和 `Framed::next` 是取消安全的；而 `read_exact`、`read_line`、多步 `.await` 自定义 `async fn` 默认不是——若必须复用后者，应在循环外用 `tokio::pin!` 固定 Future，跨轮次继续 poll 而非每次重建丢弃。
+
 ### Tokio runtime 类型
 
 | Runtime | 用途 |
@@ -204,13 +287,12 @@ select! {
 | `#[tokio::main(flavor = "current_thread")]` | 单线程 runtime |
 | `tokio::spawn(async {})` | spawn task（必须在 runtime 内）|
 
-::: warning ⚠️ Rust async 痛点（vs Go）
+::: warning ⚠️ Rust async 的真实痛点与边界（vs Go）
 
-> ① **runtime 不是标准库**——必须选 Tokio（事实标准）/ async-std / smol
-> ② **着色问题**（function coloring）——async 函数不能直接调同步函数（block_in_place 解决）
-> ③ **async fn in trait** 1.75 才稳定，老代码大量 #[async_trait] 宏
-> ④ **生命周期 + async + 借用** 错误最难调
-> ⑤ **生态早期碎片化**（async-std 一度有声音，现在 Tokio 一统）
+> ① **runtime 不是标准库**——必须选 Tokio（事实标准）/ smol 等异步运行时，且生态高度绑定 Tokio。
+> ② **同步阻塞会饿死执行器线程（并非语法不能调同步函数）**——Rust `async fn` 语法上**完全可以直接调用同步函数**（如内存计算、JSON 解析）；真正的问题是在 `async fn` 中调用**同步阻塞操作**（如 `std::thread::sleep`、`std::fs::read`、跨 `.await` 持 `std::sync::Mutex` 或长耗时 CPU 计算）会卡住 Tokio worker 线程，饿死同线程上的其他任务。解决方式是改用异步原语（`tokio::time::sleep` / `tokio::fs`）或把阻塞/重计算卸载到 **`tokio::task::spawn_blocking`**（`block_in_place` 仅在多线程 runtime 且数据无法满足 `'static` 约束时谨慎使用，单线程 runtime 下调用会 panic）。反向的“函数着色”则是：同步函数不能直接 `.await`，必须经由 runtime 的 `block_on` 桥接。
+> ③ **async fn in trait** 1.75 稳定了静态分发用法，但 `dyn Trait` 异步动态分发仍常需 `#[async_trait]` 或显式 `Pin<Box<dyn Future>>`。
+> ④ **生命周期 + `Send` 边界 + 取消安全** 调试门槛明显高于 Go 的有栈协程。
 
 :::
 

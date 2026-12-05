@@ -202,15 +202,18 @@ graph TB
 1. **价格优先（Price Priority）**：买单中**最高价**优先，卖单中**最低价**优先
 2. **时间优先（Time Priority）**：同价档内**先挂的单先成交**
 
-**数据结构选择**：
+**数据结构选择：**
 
-| 方案 | 取最优价 | 同档 FIFO | 撤单 | 适用 |
+| 方案 | 取最优价 | 同档 FIFO | 任意撤单 | 适用 |
 |------|------|------|------|------|
-| `TreeMap<Price, Deque<Order>>` | O(log n) | ✅ Deque | O(log n) | **生产标准** |
+| `TreeMap<Price, CustomDoublyLinkedList<OrderNode>>` + `HashMap<OrderId, OrderNode>` | O(log P)（缓存最优指针可 O(1)） | ✅ 双向链表 | **O(1)**（空档摘除 O(log P)） | **生产推荐** |
+| `TreeMap<Price, Deque<Order>>` | O(log P) | ✅ Deque | **O(k) 线性扫描**（k 为同价档订单数） | 仅适合教学演示或小规模订单簿 |
 | `PriorityQueue<Order>` | O(1) | ❌ **堆不保证 FIFO** | O(n) | ❌ 违反时间优先 |
-| `SkipList<Price>` | O(log n) | ✅ | O(log n) | 同 TreeMap |
+| `SkipList<Price>` + 双向链表 + `HashMap` | O(log P) | ✅ | **O(1)**（空档摘除 O(log P)） | 同 TreeMap + 双向链表 |
 
-**为什么不能用堆**：堆只保证父子关系，同优先级元素顺序不确定，**违反时间优先原则**。这是面试爆点 —— 90% 的候选人第一反应是 PriorityQueue，是错的。
+**为什么不能用堆，且单靠 `TreeMap + Deque` 撤单不是 O(1)**：
+- 堆只保证父子偏序关系，同价元素的弹出顺序不确定，**直接违反时间优先原则**（若额外拼时间戳作为次级键，任意撤单仍是 $O(n)$）。
+- Java 标准库的 `ArrayDeque` / `LinkedList` 不暴露节点指针，调用 `deque.remove(order)` 必须从头线性扫描同价档，复杂度是 **$O(k)$**；当热门价档挂着上万笔限价单时，频繁撤单会直接拖慢单线程撮合。要实现 **$O(1)$ 任意撤单**，必须维护 `HashMap<orderId, Node>` 配合**自建双向链表节点**（直接修改 `prev`/`next` 指针摘除节点，仅在该价档变空时从 `TreeMap` 删除价档）。
 
 ### 撮合规则的变种（深度追问）
 
@@ -271,52 +274,56 @@ flowchart LR
 
 ---
 
-### 决策四：怎么保证不丢单——WAL + 主备同步
+### 决策四：怎么保证不丢单——同步复制 WAL + 提交水位 + Fencing
 
-**问题**：撮合引擎全内存运行，机器宕机内存全没；订单簿丢失意味着挂单全部失效，违反监管。
+**问题**：撮合引擎全内存运行，机器宕机内存全没；订单簿丢失意味着挂单全部失效，违反合规要求。
 
-**双重保护：WAL + 热备**
+**关键前提：异步复制 WAL 无法实现零丢单**。如果主撮合节点仅写本地 WAL 后就向网关返回 ACK 或向下游发出成交回报，同时以**异步流式**复制 WAL 给热备，那么一旦主节点在 ACK 后、异步日志尚未送达备机前宕机，**已确认的订单和成交就会永久丢失**；若旧主重启或网络分区恢复后继续撮合，还会引发脑裂与重复成交。
+
+要实现主节点单点故障下的**零丢单（RPO = 0）**，必须同时具备四项机制：
+1. **同步多数派复制 / 同步备机落盘 ACK**：WAL 日志通过 Raft/Paxos 多数派或同城同步备机落盘确认后，才推进提交水位并向网关 ACK；
+2. **提交水位（Commit Watermark）**：撮合引擎只对 `seq <= commit_index` 的已提交订单执行确定性撮合并对外发布成交，未达水位的输入不对外生效；
+3. **主节点 Fencing 隔离**：每次选主递增 `epoch/term`，所有网关入队、WAL 写入与下游成交发布均校验最新 `epoch`，彻底阻断旧主（僵尸主节点）继续撮合或写下游；
+4. **明确的重放边界（Replay Boundary）**：基于“最近一致快照 `snapshot_seq` + `(snapshot_seq, commit_index]` 区间 WAL”做确定性重放，下游按 `(epoch, match_seq)` 幂等去重，防止切换恢复时重复发回报。
 
 ```mermaid
 sequenceDiagram
     participant G as 网关
-    participant M as 主撮合
-    participant W as WAL（顺序追加）
-    participant H as 热备撮合
+    participant M as 主撮合（epoch=N）
+    participant W as 本地 WAL
+    participant H as 同步备机 / Raft 多数派
     participant T as 成交分发
 
-    G->>M: 订单 O1
-    M->>W: 写 WAL（同步刷盘）
-    Note over W: ★ 必须先持久化才撮合
-    W-->>M: 落盘成功
-    M->>M: 内存撮合 → 产生成交 T1
-    M->>T: 推送成交
-    
-    par 主备同步
-        M->>H: 复制 WAL（异步流式）
-        H->>H: 重放，状态与主一致
+    G->>M: 订单 O1（分配 seq）
+    par 同步复制并落盘
+        M->>W: 顺序追加 WAL + fsync
+        M->>H: 同步复制 WAL（携带 epoch=N, seq）
     end
-    
-    Note over M: 主宕机
-    H->>H: 升主（已重放到最新 WAL）
-    G->>H: 后续订单
+    H-->>M: 多数派 / 同步备机落盘 ACK
+    Note over M: ★ 推进 commit_index（提交水位）后才撮合与对外确认
+    M->>M: 内存确定性撮合 → 产生成交 T1（带 epoch, match_seq）
+    M-->>G: 返回接单 ACK
+    M->>T: 推送成交（下游按 match_seq 幂等）
+
+    Note over M: 主节点宕机，触发选主（epoch 递增为 N+1）
+    H->>H: 拒绝旧 epoch=N（fencing 隔离），重放到 commit_index 后升主
+    G->>H: 路由切换到新主（epoch=N+1）
 ```
 
 **WAL 设计要点**：
 
 | 维度 | 实现 |
 |------|------|
-| **写入策略** | 顺序 append（O_DIRECT 绕过 page cache）+ fsync 后才确认 |
-| **格式** | 二进制定长记录 + CRC32 校验 |
-| **吞吐** | NVMe SSD 顺序写 **2-5GB/s**，可支撑百万 TPS |
-| **延迟** | fsync ~100μs（**这是瓶颈**），可批量 fsync（group commit）|
-| **崩溃恢复** | 启动时按序重放 WAL，**< 5 分钟恢复 500w 单**|
-| **快照** | 定期 dump 内存订单簿 + 截断老 WAL（控制重放时间）|
+| **同步策略** | 同城主备**同步复制 + 多数派/备机落盘 ACK**（RPO = 0）；异地灾备可异步复制，但必须明确存在 RPO > 0 的风险边界 |
+| **写入方式** | 顺序 append + group commit（批量 fsync 分摊落盘延迟），带 `epoch`、`seq` 与 CRC32 校验 |
+| **吞吐与延迟** | NVMe SSD 顺序写吞吐高，单次 `fsync` + 同城 RTT 约数百微秒，常通过批量提交（group commit）和 RDMA/高速专线压缩尾延迟 |
+| **重放边界与快照** | 定期异步导出订单簿快照并记录 `snapshot_seq`，仅截断 `<= snapshot_seq` 且已提交的旧 WAL；故障恢复按 `(snapshot_seq, commit_index]` 确定性重放 |
+| **Fencing 隔离** | 选主切换必须提升 `epoch` 并阻断旧主写入与成交投递，避免分区恢复后脑裂 |
 
-**异地多活（监管要求）**：
-- 同城双活：主备数据中心同步复制（< 1ms 距离）
-- 异地灾备：异步复制到 200km 外（< 10ms），切换时可能丢秒级数据但合规接受
-- 三机房：上海 + 深圳 + 北京（金融云通常这么搭）
+**异地多活（合规要求）**：
+- 同城双活/三中心：主备同步多数派复制（同城 RTT < 1ms），支撑 RPO = 0
+- 异地灾备：异步复制到百公里外机房（RTT 5–10ms 级），极端整城灾害切换时存在秒级 RPO，需要配套监管应急预案与人工/自动对账流程
+- 常见部署形态：两地三中心（同城双中心同步 + 异地单中心异步）
 
 ---
 
@@ -400,12 +407,12 @@ CCP 通过保证金 + 风险准备金扛极端风险
 
 ### T+0 / T+1 / T+2 区别
 
-| 模式 | 含义 | 适用 |
+| 模式 | 含义 | 典型市场 |
 |------|------|------|
-| **T+0 撮合，T+0 结算** | 当天买当天能卖、当天到账 | 加密货币 / 港股部分品种 |
-| **T+0 撮合，T+1 结算** | 当天买次日能卖 / 资金次日 | **A 股**（防过度投机）|
-| **T+0 撮合，T+2 结算** | 当天买次日能卖、资金 T+2 | 美股 / 大部分欧洲市场 |
-| **T+0 全程** | 实时结算 | 加密、央行数字货币（DCEP）目标 |
+| **T+0 撮合，T+0 结算** | 当天买当天能卖、实时/当日完成交收 | 加密货币 / 部分衍生品 |
+| **T+0 撮合，T+1 结算** | 交易日后 1 个工作日完成资金与证券交收（注：A 股股票同时实行 T+1 回转交易限制；**美股常规结算自 2024-05-28 起已由 T+2 缩短为 T+1**，仍允许日内回转） | **A 股、美股（2024-05-28 起）、加拿大、印度等** |
+| **T+0 撮合，T+2 结算** | 交易日后 2 个工作日完成资金与证券交收 | 港股、部分欧洲市场（正推进向 T+1 过渡） |
+| **全链路实时结算** | 撮合与交收原子或准实时完成 | 加密市场、部分央行数字货币探索方向 |
 
 ---
 
@@ -461,11 +468,14 @@ CCP 通过保证金 + 风险准备金扛极端风险
 
 ### 订单与成交存储
 
+> **MySQL 分区表强约束**：MySQL 规定分区表的**所有主键（`PRIMARY KEY`）与唯一索引（`UNIQUE KEY`）都必须包含分区键**，否则建表直接报错（`ERROR 1503`）；且 `PARTITION BY HASH()` 只接受整型表达式（字符串列如 `symbol` 需用 `KEY` 或改为按 `trade_date` 做 `RANGE COLUMNS` 分区）。因此按交易日分区时，主键必须写成 `(order_id, trade_date)`，幂等唯一键也需包含 `trade_date`（跨日全局唯一则需额外路由表或按用户分库分表保障）。
+
 ```sql
--- 订单表（每天分区）
-CREATE TABLE orders_20260615 (
-    order_id        BIGINT PRIMARY KEY,         -- 雪花算法
-    client_order_id VARCHAR(40) NOT NULL,        -- 客户端自带的幂等 ID
+-- 订单表（按 trade_date 范围分区；所有主键/唯一键均包含分区键 trade_date）
+CREATE TABLE orders (
+    order_id        BIGINT NOT NULL,             -- 雪花算法
+    trade_date      DATE NOT NULL,               -- 分区键（交易日）
+    client_order_id VARCHAR(40) NOT NULL,        -- 客户端自带的幂等 ID（当日内唯一）
     user_id         BIGINT NOT NULL,
     symbol          VARCHAR(16) NOT NULL,
     side            TINYINT NOT NULL,            -- 1 买 2 卖
@@ -475,23 +485,34 @@ CREATE TABLE orders_20260615 (
     filled_qty      BIGINT DEFAULT 0,
     status          TINYINT NOT NULL,            -- 0 待撮合 1 部分成交 2 完全成交 3 已撤
     submit_time     BIGINT NOT NULL,             -- 纳秒时间戳
-    UNIQUE KEY uk_client_order (user_id, client_order_id),
+    PRIMARY KEY (order_id, trade_date),
+    UNIQUE KEY uk_client_order (user_id, client_order_id, trade_date),
     KEY idx_user_symbol (user_id, symbol, submit_time)
 ) ENGINE=InnoDB
-PARTITION BY HASH(user_id) PARTITIONS 1024;
+PARTITION BY RANGE COLUMNS(trade_date) (
+    PARTITION p20260615 VALUES LESS THAN ('2026-06-16'),
+    PARTITION p20260616 VALUES LESS THAN ('2026-06-17'),
+    PARTITION pmax      VALUES LESS THAN (MAXVALUE)
+);
 
--- 成交表
-CREATE TABLE trades_20260615 (
-    trade_id        BIGINT PRIMARY KEY,
+-- 成交表（同理，主键必须包含分区键 trade_date；若需水平打散则按 symbol/user_id 分库分表）
+CREATE TABLE trades (
+    trade_id        BIGINT NOT NULL,
+    trade_date      DATE NOT NULL,
     symbol          VARCHAR(16) NOT NULL,
     buy_order_id    BIGINT NOT NULL,
     sell_order_id   BIGINT NOT NULL,
     price           BIGINT NOT NULL,
     qty             BIGINT NOT NULL,
     trade_time      BIGINT NOT NULL,             -- 纳秒
+    PRIMARY KEY (trade_id, trade_date),
     KEY idx_symbol_time (symbol, trade_time)
 ) ENGINE=InnoDB
-PARTITION BY HASH(symbol) PARTITIONS 64;
+PARTITION BY RANGE COLUMNS(trade_date) (
+    PARTITION p20260615 VALUES LESS THAN ('2026-06-16'),
+    PARTITION p20260616 VALUES LESS THAN ('2026-06-17'),
+    PARTITION pmax      VALUES LESS THAN (MAXVALUE)
+);
 ```
 
 **为什么价格用整数 ticks 不用 DECIMAL/double**：
@@ -515,70 +536,68 @@ PARTITION BY HASH(symbol) PARTITIONS 64;
 
 ## 踩过的坑 / 生产经验
 
-### 坑一：撮合用了 PriorityQueue，时间优先失效被监管处罚
+### 坑一：撮合误用 PriorityQueue 或裸 Deque，引发时间优先违规与撤单退化
 
-**事故经过**：早期某交易所用 Java `PriorityQueue<Order>`（按价格排序），堆中同价订单顺序不固定。结果：高频做市商发现同时下 100 单时**后挂的反而先成交**——违反"时间优先"铁律。监管检测到 → 罚款 + 系统停牌整改。
+**典型故障场景**：若在订单簿中直接用 Java `PriorityQueue<Order>` 按价格排序，堆中同价订单的弹出顺序不固定，后挂的单可能先成交，直接违反“时间优先”铁律；而如果仅用 `TreeMap<Price, ArrayDeque<Order>>`，虽然同价档满足 FIFO，但撤单调用 `deque.remove(order)` 需要 $O(k)$ 线性扫描，在热门价档高频撤单下会导致单线程撮合延迟飙升。
 
-**解决方案**：改用 `TreeMap<Price, ArrayDeque<Order>>` 双层结构——价格用 TreeMap 有序，同价档用 ArrayDeque 严格 FIFO。
-
-**面试金句**：**所有正规交易所撮合都不能用堆——这是面试官最爱的细节考点**。
+**解决方案**：采用 `TreeMap<Price, PriceLevel>`（价格有序）+ **自建双向链表节点**（同价档严格 FIFO）+ `HashMap<OrderId, OrderNode>`（按订单 ID 直接定位节点）的三层组合，实现同档 FIFO 与 **$O(1)$ 任意撤单**（仅当该价档订单清空时执行一次 $O(\log P)$ 摘除价档）。
 
 ---
 
 ### 坑二：单线程撮合的 GC 暂停 = 全市场冻结
 
-**事故经过**：早期撮合引擎跑在 JDK 8 + CMS GC，单次 Full GC 暂停 500ms。9:30 开盘高峰恰好触发，全市场撮合冻结 500ms，期间数十万订单堆积，恢复后大量"延迟成交"导致价格瞬间剧烈波动。
+**典型故障场景**：单线程撮合若运行在长 STW 的垃圾回收器上（如早期 CMS Full GC 暂停数百毫秒），开盘高峰触发一次 STW 就会导致整条撮合线程冻结、订单积压，恢复后大量延迟成交放大价格波动。
 
 **解决方案**：
 1. **撮合机用 ZGC / Shenandoah**：单次 STW < 1ms（详见 [java-modern-features.md GC 演进章节](../../programming-languages/java-modern-features)）
 2. **预分配对象池**：撮合热路径**零分配**（订单/成交对象复用）
-3. **关闭 JIT 优化中的去优化**：JIT 编译完成后**禁止 deoptimize**
-4. **更激进**：用 C++ 重写撮合核心（LMAX、Binance 都这么做）
+3. **预热与减少去优化**：开盘前用历史回放充分预热 JIT，避免热路径频繁去优化
+4. **原生语言重写**：对微秒级延迟要求极高的撮合核心，常采用 C++ / Rust 实现
 
 ---
 
 ### 坑三：行情推送丢包导致客户端订单簿不一致
 
-**事故经过**：UDP 组播丢包 → 客户端漏掉一个成交 → 本地维护的订单簿与交易所不一致 → 量化策略基于错误数据交易亏损上百万。
+**典型故障场景**：UDP 组播丢包 → 客户端漏掉一个成交 → 本地维护的订单簿与交易所不一致 → 量化策略基于错误行情做出误判。
 
 **解决方案**：
 1. **每条消息带 SeqNum**：客户端检测到不连续立即请求重传
-2. **快照 + 增量 dual**：每 10s 推送一次全量快照，客户端可重建
-3. **TCP 兜底通道**：组播丢失时回退到 TCP 拉取
+2. **快照 + 增量 dual**：定期推送全量快照，客户端可对齐重建
+3. **TCP 兜底通道**：组播丢失时回退到 TCP 补拉区间
 4. **客户端 SDK 内置 Gap Detection**：自动处理重传，业务无感
 
 ---
 
-### 坑四：跨日订单状态错乱
+### 坑四：跨阶段订单状态错乱
 
-**事故经过**：9:00 - 9:25 集合竞价时段挂的限价单，9:25 集合竞价完成后状态未及时同步到下游持仓系统。9:30 连续竞价开始后，持仓系统仍认为该订单"待成交"，导致用户看到的可用资金错误。
+**典型故障场景**：集合竞价时段挂的限价单，在集合竞价结束后若状态事件未与连续竞价形成严格版本顺序同步到下游持仓系统，持仓服务可能仍将其视为“待成交”，导致用户可用资金与实际不符。
 
 **解决方案**：
-1. **状态变更全链路事件化**：成交 → Kafka → 所有下游订阅（持仓 / 风控 / 客户端推送）
-2. **状态机严格定义**：限定 `Pending → PartialFilled → Filled → Closed` 的合法转换
-3. **对账**：每天收盘后对比撮合系统 vs 持仓系统的订单状态，差异告警
+1. **状态变更全链路事件化**：成交 → 持久事件总线 → 所有下游按序消费并幂等更新（持仓 / 风控 / 客户端推送）
+2. **状态机严格定义**：限定 `Pending → PartialFilled → Filled → Closed` 的合法转换与版本校验
+3. **日内与日终对账**：持续对比撮合系统与持仓/账务系统的订单状态，差异立即告警
 
 ---
 
 ### 坑五：清算时账户不平衡（资金 ≠ 持仓 × 成交价）
 
-**事故经过**：T+1 清算时发现 12 万用户中有 87 个账户出现 0.01-0.5 元的金额差。根因：撮合用整数 ticks，但下游某服务转 `double` 处理后又转回 `BigDecimal`，精度丢失。
+**典型故障场景**：日终清算时出现分厘级金额差，常见根因是撮合层使用整数 ticks，但下游某服务转成 `double` 做浮点运算后再转回 `BigDecimal`，造成二进制浮点精度丢失。
 
 **解决方案**：
 1. **全链路统一用整数**（"分"或"厘"为基本单位，到展示层才除）
 2. **借贷平衡校验**：每笔成交两边账（买方借资金贷股、卖方借股贷资金）必须**和为 0**，不为 0 立即告警
-3. **T+0 对账**：实时检测当日账务平衡，不等到 T+1
+3. **T+0 对账**：实时检测当日账务平衡，不等到日终才发现
 
 ---
 
-### 坑六：FIX 协议解析慢导致接单时延爆涨
+### 坑六：FIX 协议解析慢导致接单时延暴涨
 
-**事故经过**：用开源 QuickFIX/J 接 FIX 4.4 协议，单消息解析 50μs，市场开盘时单台网关 QPS 几千就 CPU 打满。
+**典型故障场景**：传统文本型 FIX 协议解析开销显著高于定长二进制协议，开盘瞬时高并发下容易使网关 CPU 先成为瓶颈。
 
 **解决方案**：
-1. **自研二进制协议**（OUCH 类似）：消息定长、按 byte offset 解析，**< 1μs**
-2. **量化客户必须用二进制**，FIX 通道只给传统券商
-3. **网关旁路**：风控前置到网关内，省一次 RPC
+1. **自研二进制协议**（类 OUCH）：消息定长、按 byte offset 解析，显著降低解析开销
+2. **双通道分级接入**：低延迟量化客户走二进制协议，传统券商保留标准 FIX 网关
+3. **前置风控贴近网关**：减少不必要的跨机 RPC 跳数
 
 ---
 
@@ -667,19 +686,22 @@ Phase 6：T+0 实时结算 + 链上清算
     → 加密 / 未来 CBDC 方向
 ```
 
-### 答题模板（10 分钟标准答法）
+### 条件变化与深度追问
 
-> 1. **澄清需求**：股票 / 期货 / 加密？需要 HFT 级延迟还是普通券商？日订单量？
-> 2. **算 9 层架构图**：网关 → 风控 → 订单总线 → 撮合 → 成交分发 → 行情 / 持仓 / 清算 → 存储
-> 3. **撮合核心 3 句话**：**单线程 + Disruptor**（消除锁/cache miss）+ **TreeMap 双层结构**（保证价格优先 + 时间优先，**不能用 PQ**）+ **WAL 持久化**（崩溃恢复）
-> 4. **扩展性**：**按 symbol 分片**，单 symbol 单线程，热点 symbol 独占机器
-> 5. **可靠性**：**主备热同步** + 异地多活 + UDP 组播 + Gap Detection
-> 6. **正确性**：**价格用整数 ticks**（绝不用 double）+ **借贷平衡校验** + **T+1 对账**
-> 7. **风控分层**：前置（资金/乌龙指）+ 实时（亏损/异常）+ 事后（监管报送）
+设计复盘时，面试官常通过改变约束条件来检验架构是否真的站得住：
+
+1. **如果业务要求“主撮合宕机绝对零丢单（RPO = 0）”，但又要求单笔撮合延迟压到 100μs 以内，怎么取舍？**
+   - 同步多数派复制（同城专线/RDMA）会带来不可消除的网络 RTT 与落盘延迟；若放弃同步改异步，则必须明确承认存在 RPO > 0 的风险边界。工程上只能通过同城低延迟网络 + Group Commit + 硬件加速在“零丢单”与“尾延迟”间找平衡点，不能同时宣称“纯异步复制”且“零丢单”。
+2. **如果某个热门标的撤单占比达到 90% 且同价档挂单过万，原有 `TreeMap + Deque` 会发生什么？**
+   - `Deque.remove(order)` 退化为 $O(k)$ 线性扫描，单线程撮合吞吐骤降；必须换成 `HashMap<OrderId, OrderNode>` + 侵入式双向链表，把任意撤单压回 $O(1)$。
+3. **如果将订单表按交易日做 MySQL 分区，同时还要保证 `client_order_id` 跨日全局幂等，Schema 怎么改？**
+   - MySQL 分区表要求主键和唯一键都包含分区键 `trade_date`，因此表内 `UNIQUE KEY (user_id, client_order_id, trade_date)` 只能保证当日唯一；跨日全局幂等需要额外的不分区幂等索引表（按 `user_id` 分库分表）或在 `client_order_id` 中强制编码交易日。
+4. **如果从股票 T+1 市场切换到 7×24 加密现货/合约市场，哪两层变化最大？**
+   - 一是**运维与升级**：没有闭市停机窗口，快照、升级与分片迁移必须全部在线完成；二是**清算与风控**：从日终 T+1 净额轧差转为实时逐笔保证金/强平计算，且需应对链上充提最终性与多币种隔离。
 
 ## 相关章节
 
-- 算法层：[撮合引擎手撕代码](../../data-structures-and-algorithms/tree/matching-engine) — TreeMap + Deque 双层结构、买卖盘对撮、撤单实现
+- 算法层：[撮合引擎手撕代码](../../data-structures-and-algorithms/tree/matching-engine) — 订单簿数据结构、买卖盘对撮、撤单实现
 - 支付侧：[支付宝支付系统](./alipay-payment) — TCC 分布式事务、幂等设计、对账系统
 - 设计模式：[消息队列 Kafka 事务消息](../message-queue) — 成交分发的 Exactly-Once 保证
 - 性能：[Java 并发 Disruptor](../../programming-languages/java-concurrency) — LMAX Disruptor 内部原理

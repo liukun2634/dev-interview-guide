@@ -478,41 +478,129 @@ public class Order {
 }
 ```
 
-##### 状态模式重构
+##### 状态模式重构（Spring 无状态 Bean + 每次请求的实体状态 + 数据库 CAS）
+
+> **Spring 中写状态模式的两个高危雷区**：
+> 1. **不要在字段初始化器或构造器里读取 `@Autowired` 字段**：字段初始化发生在构造期间，此时 Spring 尚未完成字段注入，访问 `stateMap` 会直接抛出 `NullPointerException`——应改用**构造器注入**；
+> 2. **绝不能在默认单例（`@Component` / `@Service`）上保存 `OrderState current` 实例字段**：多线程并发处理不同订单时会互相覆盖状态！状态必须属于每次请求加载的 **`Order` 实体**，并且状态跃迁时要配合**数据库条件更新（CAS）**防止并发重复跃迁。
 
 ```java
-// 状态接口
-public interface OrderState {
-    void pay(OrderContext ctx);
-    void ship(OrderContext ctx);
-    void cancel(OrderContext ctx);
+// 1. 状态属于每次请求的 Order 实体（绝不放在单例 Service 里）
+public class Order {
+    private Long id;
+    private OrderStatus status;
+    private int version;
+    // getters / setters ...
 }
 
-// 具体状态：每个 class 只负责自己状态下能做什么
-@Component("pendingState")
-public class PendingState implements OrderState {
-    public void pay(OrderContext ctx)    { ctx.setState("paidState"); /* 扣库存 */ }
-    public void ship(OrderContext ctx)   { throw new IllegalStateException("待支付不能发货"); }
-    public void cancel(OrderContext ctx) { ctx.setState("cancelledState"); }
+// 2. 状态处理器接口（实现类均为无状态单例 Bean）
+public interface OrderStateHandler {
+    OrderStatus supportedStatus();
+    void pay(Order order);
+    void ship(Order order);
+    void cancel(Order order);
 }
 
-@Component("paidState")
-public class PaidState implements OrderState {
-    public void pay(OrderContext ctx)    { throw new IllegalStateException("已支付"); }
-    public void ship(OrderContext ctx)   { ctx.setState("shippedState"); /* 通知物流 */ }
-    public void cancel(OrderContext ctx) { ctx.setState("refundingState"); /* 触发退款 */ }
-}
-
-// 上下文：持有当前状态，对外暴露固定 API
 @Component
-public class OrderContext {
-    @Autowired private Map<String, OrderState> stateMap;
-    private OrderState current = stateMap.get("pendingState");
+public class PendingStateHandler implements OrderStateHandler {
+    private final OrderRepository orderRepo;
 
-    public void pay()    { current.pay(this); }
-    public void ship()   { current.ship(this); }
-    public void cancel() { current.cancel(this); }
-    public void setState(String name) { this.current = stateMap.get(name); }
+    public PendingStateHandler(OrderRepository orderRepo) {
+        this.orderRepo = orderRepo;
+    }
+
+    @Override
+    public OrderStatus supportedStatus() { return OrderStatus.PENDING; }
+
+    @Override
+    public void pay(Order order) {
+        // 数据库条件更新（CAS）：同时校验当前状态与版本号，防止并发重复支付或与取消冲突
+        int updated = orderRepo.transitionStatus(
+            order.getId(), OrderStatus.PENDING, OrderStatus.PAID, order.getVersion()
+        );
+        if (updated == 0) {
+            throw new IllegalStateException("订单状态已变更，支付失败");
+        }
+        order.setStatus(OrderStatus.PAID);
+        order.setVersion(order.getVersion() + 1);
+    }
+
+    @Override
+    public void ship(Order order) { throw new IllegalStateException("待支付不能发货"); }
+
+    @Override
+    public void cancel(Order order) {
+        int updated = orderRepo.transitionStatus(
+            order.getId(), OrderStatus.PENDING, OrderStatus.CANCELLED, order.getVersion()
+        );
+        if (updated == 0) {
+            throw new IllegalStateException("订单状态已变更，取消失败");
+        }
+        order.setStatus(OrderStatus.CANCELLED);
+        order.setVersion(order.getVersion() + 1);
+    }
+}
+
+@Component
+public class PaidStateHandler implements OrderStateHandler {
+    private final OrderRepository orderRepo;
+
+    public PaidStateHandler(OrderRepository orderRepo) {
+        this.orderRepo = orderRepo;
+    }
+
+    @Override
+    public OrderStatus supportedStatus() { return OrderStatus.PAID; }
+
+    @Override
+    public void pay(Order order) { throw new IllegalStateException("订单已支付"); }
+
+    @Override
+    public void ship(Order order) {
+        int updated = orderRepo.transitionStatus(
+            order.getId(), OrderStatus.PAID, OrderStatus.SHIPPED, order.getVersion()
+        );
+        if (updated == 0) {
+            throw new IllegalStateException("订单状态已变更，发货失败");
+        }
+        order.setStatus(OrderStatus.SHIPPED);
+        order.setVersion(order.getVersion() + 1);
+    }
+
+    @Override
+    public void cancel(Order order) {
+        int updated = orderRepo.transitionStatus(
+            order.getId(), OrderStatus.PAID, OrderStatus.REFUNDING, order.getVersion()
+        );
+        if (updated == 0) {
+            throw new IllegalStateException("订单状态已变更，退款申请失败");
+        }
+        order.setStatus(OrderStatus.REFUNDING);
+        order.setVersion(order.getVersion() + 1);
+    }
+}
+
+// 3. 无状态调度器：使用构造器注入所有状态处理器，按本次请求 Order 的状态动态路由
+@Service
+public class OrderStateService {
+    private final Map<OrderStatus, OrderStateHandler> handlerMap;
+
+    public OrderStateService(List<OrderStateHandler> handlers) {
+        this.handlerMap = handlers.stream()
+            .collect(Collectors.toUnmodifiableMap(OrderStateHandler::supportedStatus, Function.identity()));
+    }
+
+    public void pay(Order order)    { handlerOf(order).pay(order); }
+    public void ship(Order order)   { handlerOf(order).ship(order); }
+    public void cancel(Order order) { handlerOf(order).cancel(order); }
+
+    private OrderStateHandler handlerOf(Order order) {
+        OrderStateHandler handler = handlerMap.get(order.getStatus());
+        if (handler == null) {
+            throw new IllegalStateException("不支持的订单状态: " + order.getStatus());
+        }
+        return handler;
+    }
 }
 ```
 
@@ -550,7 +638,7 @@ public class OrderStateMachineConfig extends StateMachineConfigurerAdapter<State
 
 ::: tip 💡 何时手撸状态模式，何时上引擎
 
-> **手撸足够**：3-5 个状态、流转简单（单向为主）；**上引擎**：10+ 状态、有分支/合并/并行、需要可视化、要持久化状态机实例。**滴滴/美团/京东**的订单核心都是上**Spring StateMachine 或自研引擎**。
+> **手撸足够**：3-5 个状态、流转简单（单向为主）；**上引擎**：10+ 状态、有分支/合并/并行、需要可视化、要持久化状态机实例。大型电商与出行订单核心通常会引入 **Spring StateMachine、Squirrel 或自研轻量状态机引擎** 配合数据库 CAS 持久化。
 
 :::
 
@@ -580,7 +668,7 @@ SOLID 五原则 + 迪米特法则（最少知道原则：一个对象应当对�
 
 ---
 
-## 过度设计反例 5 大典型 — 必背警示
+## 过度设计反例 5 大典型 {#过度设计反例-5-大典型-—-必背警示}
 
 **面试高频追问**："你见过什么设计模式滥用的反例？"——能讲出真实反例，比背 23 种模式更**有说服力**。简洁直接的代码 > 学院派的"教科书完美设计"。
 
@@ -709,15 +797,18 @@ InputStream in = new BufferedInputStream(
 | 代理 | 手写 JDK / CGLIB | `@Transactional` / `@Async` / `@Cacheable`（AOP）|
 | 责任链 | 自定义链表 | `OncePerRequestFilter` + Filter 链 |
 
-### 黄金答题模板（必背）
+### 条件变化时的设计模式取舍追问
 
-> **面试官：你怎么看设计模式？**
->
-> **答**：设计模式是**沟通工具和经验沉淀**，不是 KPI。我会遵循 3 个原则：
-> ① **YAGNI**：等真有 2 种以上场景再抽象，不要为"以后可能需要"提前设计；
-> ② **优先用框架提供的简化版**：Spring 的 `@EventListener`、`@Bean`、`@Transactional` 已经把 GoF 模式封装好了，业务代码不要自己造轮子；
-> ③ **3 层以内能解决就别套娃**：装饰器、工厂超过 3 层别人就看不懂了。
-> 我见过最严重的反例是：本地事件通知硬上 Kafka，5ms 的操作变 50ms，还增加运维成本；以及为"以后可能支持"建的策略模式接口，半年后那个"可能"也没出现，反而让代码多了一层无意义的间接。**最好的设计模式是没有模式，但读代码的人会自然说"这就是 XX 模式"**。
+面试官通常不会满足于复述模式定义，而会改变业务条件继续追问：
+
+1. **原本只有 1 种支付渠道，现在半年内确定要接入 4 种渠道且各有签名与对账逻辑，怎么重构？**
+   - 满足“已有明确多变体”条件后，引入策略模式 + 构造器注入 `Map<Channel, PaymentStrategy>`，配合工厂/路由分发；在此之前只有 1 种实现时遵循 YAGNI，不提前造空壳接口。
+2. **原本单机应用用 Spring `@EventListener` 做异步通知，现在拆成了独立微服务并要求“订单提交后下游通知绝不丢失”，还适合用本地观察者模式吗？**
+   - 不再适合。跨进程且要求可靠投递时，需将本地 `ApplicationEvent` 升级为 **同事务 Outbox + 消息队列（Kafka/RocketMQ）**，用持久化事件与消费幂等替代内存事件。
+3. **订单状态从 4 个扩展到 15 个，且支持多端并发操作（用户取消与支付回调同时到达），纯内存状态模式会出什么问题？**
+   - 内存对象状态无法跨实例同步，且高并发下会出现状态覆盖。必须保证状态处理器本身无状态，状态存储在数据库/实体上，所有跃迁用 `WHERE id = ? AND status = ? AND version = ?` CAS 落库并记录审计日志；复杂状态图再考虑引入状态机引擎。
+4. **如果某个调用链需要叠加日志、熔断、鉴权、参数脱敏 5 层横切逻辑，装饰器嵌套和责任链怎么选？**
+   - 手写 5 层构造器嵌套的装饰器可读性与排障体验极差；改为顺序可配的责任链 / 拦截器链（如 `FilterChain`、`HandlerInterceptor` 或 AOP 切面排序），每层独立注册与测试。
 
 ---
 

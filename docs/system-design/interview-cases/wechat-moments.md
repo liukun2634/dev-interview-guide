@@ -136,35 +136,33 @@ graph TB
 - 用户打开朋友圈时，聚合所有好友的帖子列表
 - 优点：写入简单；缺点：读放大（200个好友 = 200次读），延迟高
 
-**推拉结合（微信实际方案）：**
+**推拉结合（本例推荐方案）：**
 
 | 用户类型 | 策略 | 原因 |
 |----------|------|------|
-| 活跃用户（好友 ≤ 150人，近7天有登录） | 写扩散（Push） | 好友数少，写放大可控；用户常读，预计算收益高 |
-| 超高好友数用户（>150人，或大V账号） | 只推送给活跃好友 | 好友数多，写扩散代价高；仍保证高频用户体验 |
-| 非活跃用户（超过7天未登录） | 不写入 Feed 表 | 避免写入大量永远不被读的数据 |
-| 用户上线时 | Pull 补偿：拉取离线期间的增量帖子 | 保证离线后重新上线的用户能看到完整时间线 |
+| 普通活跃账号（好友数适中） | 写扩散（Push）至活跃好友 | 写放大可控；活跃好友常刷新，预计算可显著降低读延迟 |
+| 高好友数账号 / 高频发帖大 V | 仅推核心活跃好友，或切为读扩散（Pull） | 好友数大时写扩散成本急剧上升，改为拉模式可避免写热点 |
+| 非活跃好友（如超过 7 天未登录） | 不预写 Feed 表 | 避免为大量长期不打开客户端的账号产生无效写放大 |
+| 离线重登用户 | Pull 补偿：拉取离线期间增量帖子 | 保证重新上线后时间线完整，不丢动态 |
 
-**阈值设计（150人）的依据：**
+**推拉分界并非固定常数（读写放大与好友活跃度权衡）：**
 
-- 微信官方好友上限 5000 人
-- 实测中位数好友数约 150 人
-- 超出 150 人后写扩散的边际收益（减少读延迟）低于写放大成本
+很多资料会把“150 人”或“500 人”写成固定阈值，但工程上它**不是绝对定律**，而是根据**写放大成本、读放大成本、好友活跃比例与发帖频率**动态调优的权衡点：
+- **写放大成本** $\propto$ 发帖频率 $\times$ 活跃好友数（每次发帖都要写入活跃好友收件箱）；
+- **读放大成本** $\propto$ 刷 Feed 频率 $\times$ 关注的拉模式大 V 数量（每次刷 Feed 需聚合这些大 V 的发件箱）。
 
-**150 人阈值的数学依据：**
+沿用前文统一口径（**日发帖 1 亿条/天**、平均 200 好友、峰值发帖约 12,000 QPS）做一致性校验：
 
-| 指标 | 计算过程 | 结果 |
-|------|---------|------|
-| DAU | 微信 | 9 亿 |
-| 人均日发帖 | 约 | 2 条/天 |
-| 平均好友数 | 约 | 150 人 |
-| 写扩散 inbox 写入量 | 9亿 × 2 × 150 | **2,700 亿次/天** |
-| 平均 inbox 写入 QPS | 2,700亿 ÷ 86,400 | **约 312 万次/s** |
-| 峰值系数 | 6× | **约 1,872 万次/s** |
-| 单 MySQL 分片写入上限 | | ~5 万次/s |
-| 所需分片数 | 1,872 万 ÷ 5 万 | **约 374 个分片** |
+| 指标 | 计算过程（与前文 1 亿条/天口径一致） | 结果 |
+|------|-----------------------------------|------|
+| 每日发帖量 | 题设教学假设（9 亿 DAU 下均值约 0.11 条/人/天） | **1 亿条/天** |
+| 全量写扩散日写入量 | 1 亿条 × 平均 200 好友 | **200 亿次/天** |
+| 全量写扩散 QPS（均值 / 峰值） | 均值：200 亿 ÷ 86,400 ≈ 23.1 万/s；峰值（12,000 × 200） | 均值 **~23.1 万/s**，峰值 **~240 万/s** |
+| 过滤 40% 非活跃好友后峰值 | 240 万/s × 60% | **~144 万/s** |
+| 单存储分片写入上限（假设） | 攒批写入单分片承载能力 | ~5 万次/s |
+| 推算所需写入分片数 | 144 万 ÷ 5 万（叠加 2× 容灾冗余） | **约 30～60 个分片**（大促仍需弹性扩容） |
 
-这解释了为什么微信朋友圈的 Feed 存储需要数百个分片，也是超过 5000 好友的账号（大 V）**必须切换为读扩散**的根本原因——若按写扩散，单条帖子就产生 5,000 次 inbox 写入，瞬时形成热点写入压力。
+可以看出：真正决定是否切为读扩散的，不是某个拍脑袋的固定好友数，而是**某账号的“活跃好友数 × 发帖频率”是否足以在写入端制造单点热点**——例如拥有接近 5,000 好友上限且高频发帖的账号，单条动态就会瞬时触发数千次 inbox 写入，因此适合切换为读扩散或异步限速推；而好友数虽超过 200 但极少发帖、活跃好友不多的普通用户，继续走异步写扩散反而不增加读路径合并成本。
 
 ```python
 # Fan-out Worker 核心逻辑（伪代码）
@@ -207,33 +205,64 @@ CREATE TABLE post_visibility (
 );
 ```
 
-**服务端过滤策略（不在客户端过滤！）：**
+**服务端过滤策略（先校验关系与黑白名单，再处理陌生人开关；禁止客户端过滤！）：**
 
 ```python
-# Feed 读取时的可见性过滤（在服务端执行）
+# Feed / 主页读取时的可见性过滤（在服务端严格按权限层次判定）
 def filter_visible_posts(viewer_uid, posts):
     result = []
+    # 按作者统计已放行的陌生人可见条数（配合“允许陌生人查看近 10 条”限制）
+    stranger_shown_count = defaultdict(int)
+
     for post in posts:
-        vis = get_visibility(post.post_id)
-        if vis.type == VISIBILITY_ALL:
+        if post.is_deleted:
+            continue
+
+        # 1. 作者本人始终可见
+        if viewer_uid == post.author_uid:
             result.append(post)
-        elif vis.type == VISIBILITY_WHITELIST:
-            if viewer_uid in vis.uid_list:
+            continue
+
+        author_privacy = get_author_privacy_setting(post.author_uid)
+        vis = get_visibility(post.post_id)
+
+        # 2. 先校验双向好友关系及分组白名单/黑名单
+        if is_friend(viewer_uid, post.author_uid):
+            # 2a. 作者级隐私：是否将该好友加入“不让他看”列表，或超出作者设置的可见时间范围（如近3天/半年）
+            if viewer_uid in author_privacy.blocked_friend_uids:
+                continue
+            if author_privacy.friend_visible_days and (
+                post.created_at < now() - author_privacy.friend_visible_days * DAY
+            ):
+                continue
+
+            # 2b. 帖子级可见性校验（白名单/黑名单使用 Set 实现 O(1) 查找）
+            if vis.type == VISIBILITY_ALL:
                 result.append(post)
-        elif vis.type == VISIBILITY_BLACKLIST:
-            if viewer_uid not in vis.uid_list:
+            elif vis.type == VISIBILITY_WHITELIST and viewer_uid in vis.uid_set:
                 result.append(post)
-        elif vis.type == VISIBILITY_SELF:
-            if viewer_uid == post.author_uid:
+            elif vis.type == VISIBILITY_BLACKLIST and viewer_uid not in vis.uid_set:
                 result.append(post)
-        # 3天可见：非好友且帖子超过3天则过滤
-        if not is_friend(viewer_uid, post.author_uid):
-            if post.created_at < now() - 3 * DAY:
-                result.remove(post)
+            # VISIBILITY_SELF 仅作者可见，此处直接跳过
+            continue
+
+        # 3. 非好友（陌生人）：仅当作者开启“允许陌生人查看”开关，且帖子为公开给好友可见、
+        #    未超过陌生人时间/条数窗口（如近 3 天且最多 10 条）时才允许放行
+        if (
+            author_privacy.allow_stranger_view
+            and vis.type == VISIBILITY_ALL
+            and post.created_at >= now() - author_privacy.stranger_visible_days * DAY
+            and stranger_shown_count[post.author_uid] < author_privacy.stranger_max_posts
+        ):
+            result.append(post)
+            stranger_shown_count[post.author_uid] += 1
+
     return result
 ```
 
-**重要原则：** 可见性过滤**必须在服务端完成**，不能把帖子数据先发给客户端再由客户端过滤，否则存在隐私泄露风险。
+**重要原则：**
+1. 可见性过滤**必须在服务端完成**，绝不能把帖子数据先发给客户端再由客户端过滤；
+2. 必须遵循 **“本人 → 好友关系与黑白名单 → 陌生人开关”** 的判定顺序，绝不能先放进结果集再尝试 `remove`（否则不仅可能对未加入列表的帖子抛异常，还会漏放未开启陌生人开关或受黑白名单限制的非好友帖子）。
 
 ### 决策三：评论与点赞设计
 
@@ -596,7 +625,7 @@ Phase 4（当前）：
 
 | 维度 | 基础分（60分） | 加分项（80+分） | 满分项（100分） |
 |------|----------------|-----------------|-----------------|
-| **Fan-out 策略** | 能说出写扩散和读扩散的概念 | 对比分析两者优劣，提出推拉结合方案 | 详细说明活跃用户阈值（150人）、非活跃用户 Pull 补偿的完整逻辑 |
+| **Fan-out 策略** | 能说出写扩散和读扩散的概念 | 对比分析两者优劣，提出推拉结合方案 | 详细说明读写放大与好友活跃度的权衡、非活跃用户 Pull 补偿的完整逻辑 |
 | **隐私过滤** | 知道需要权限控制 | 提出服务端过滤而非客户端过滤，说明原因 | 详细设计 visibility_type + uid_list 存储方案，并提到过滤性能优化（HashSet、缓存） |
 | **分页设计** | 能实现基本的分页查询 | 知道 offset 分页的问题，提出游标分页 | 完整的游标方案设计（含 cursor = created_at:post_id 组合游标，处理相同时间戳的情况） |
 | **图片存储** | 知道用对象存储 + CDN | 提出多分辨率版本（原图/960px/200px） | 说明上传预签名 URL、CDN 预热策略、图片懒加载 + 渐进式加载的用户体验设计 |

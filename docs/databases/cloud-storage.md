@@ -60,7 +60,7 @@ title: 对象存储与云存储
 
 ```python
 # Azure SDK Python 示例
-from azure.storage.blob import BlobServiceClient, BlobType
+from azure.storage.blob import BlobServiceClient, BlobType, ContentSettings
 
 client = BlobServiceClient.from_connection_string(conn_str)
 container = client.get_container_client("uploads")
@@ -158,18 +158,19 @@ az storage account update --name myaccount \
 # 给前端一个 1 小时过期的写入 token
 from azure.storage.blob import generate_blob_sas, BlobSasPermissions
 
+blob_name = f"user-{user_id}/{uuid4()}.jpg"
 sas = generate_blob_sas(
     account_name="myaccount",
     container_name="uploads",
-    blob_name=f"user-{user_id}/{uuid4()}.jpg",
+    blob_name=blob_name,
     user_delegation_key=user_key,           # ★ 用 Entra ID 委托，不用 account key
     permission=BlobSasPermissions(write=True, create=True),
     expiry=datetime.utcnow() + timedelta(hours=1),
     ip="1.2.3.4"                             # ★ 可绑定 IP
 )
 
-upload_url = f"https://myaccount.blob.core.windows.net/uploads/...?{sas}"
-return upload_url  # 前端直接 PUT，不走后端中转
+upload_url = f"https://myaccount.blob.core.windows.net/uploads/{blob_name}?{sas}"
+return upload_url  # 前端直接 PUT（附带 x-ms-blob-type: BlockBlob），不走后端中转
 ```
 
 **SAS 最佳实践**：
@@ -208,13 +209,18 @@ az storage container immutability-policy create \
 
 ### Azure Storage 冗余级别（必背）
 
-| 冗余 | 副本 | 跨地域 | SLA | 适用 |
-|------|------|--------|-----|------|
-| **LRS**（Local Redundant）| 同机房 3 副本 | ❌ | 11 个 9 | 开发 / 非关键 |
+| 冗余 | 副本 | 跨地域 | 年度持久性设计目标（Durability） | 适用 |
+|------|------|--------|----------------------------------|------|
+| **LRS**（Local Redundant）| 同机房 3 副本 | ❌ | 11 个 9（99.999999999%） | 开发 / 非关键 |
 | **ZRS**（Zone Redundant）| 跨 3 个可用区 | ❌ | 12 个 9 | 单地域高可用 |
 | **GRS**（Geo Redundant）| LRS + 异地异步复制 | ✅ | 16 个 9 | 灾难恢复 |
-| **GZRS**（Geo + Zone）| ZRS + 异地异步 | ✅ | **16 个 9** | **生产首选** |
-| **RA-GRS / RA-GZRS** | + 异地只读访问 | ✅ | 同上 | 异地读分担 |
+| **GZRS**（Geo + Zone）| ZRS + 异地异步复制 | ✅ | **16 个 9** | **生产首选** |
+| **RA-GRS / RA-GZRS** | + 异地只读访问 | ✅ | 16 个 9 | 异地读分担 |
+
+::: warning ⚠️ “11 个 9”是持久性设计目标，不是可用性 SLA，且异地复制存在 RPO 窗口
+1. **持久性（Durability）≠ 可用性 SLA（Availability）**：“11 个 9 / 12 个 9 / 16 个 9”指的是对象存储在给定年度内**不丢失数据的设计目标**（同样适用于 AWS S3 的 11 个 9）；而服务随时可响应请求的**可用性 SLA** 通常是 99.9% 或 99.99%（读/写与访问层不同而异）。
+2. **异地异步复制 ≠ 零数据丢失**：GRS / GZRS 向配对地域采用**异步复制**，主地域突发不可逆灾难时存在 **RPO 窗口**（通常分钟级，取决于最后同步点 `LastSyncTime`），窗口内尚未复制到备地域的最新写入仍可能丢失。
+:::
 
 ---
 
@@ -287,8 +293,8 @@ client.complete_multipart_upload(
 
 **优势**：
 - ✅ **断点续传**：失败可重传单块
-- ✅ **并行加速**：多个块并行上传
-- ✅ **超大文件**：S3 单 Part 上限 5GB，最多 10000 Parts → 单对象 5TB
+- ✅ **并行加速**：多个块并行上传（AWS 官方建议对象大于 **100 MB** 时考虑使用 Multipart Upload，单次 `PutObject` 硬上限为 5 GB）
+- ✅ **超大文件**：单 Part 上限 5 GiB，最多 10,000 Parts，现行 S3 单对象最大可达 **48.8 TiB**（具体限额以各云厂商最新配额文档为准）
 
 ::: warning ⚠️ 大坑：未完成的分块上传会一直收费
 
@@ -308,19 +314,28 @@ client.complete_multipart_upload(
 
 ```python
 # 前端要传 100MB 视频，不要先传到后端再转 S3（带宽浪费 + 慢）
+content_type = "video/mp4"
 url = s3.generate_presigned_url(
     'put_object',
     Params={
         'Bucket': 'uploads',
         'Key': f'video/{user_id}/{uuid4()}.mp4',
-        'ContentType': 'video/mp4'
+        'ContentType': content_type,   # ★ 纳入签名后，前端请求头必须完全一致
     },
     ExpiresIn=3600   # 1 小时过期
 )
-return {"uploadUrl": url}
+return {"uploadUrl": url, "contentType": content_type}
 
-# 前端: fetch(url, { method: 'PUT', body: file })
+# 前端直传：若后端把 ContentType 编入了预签名，fetch 必须发送完全一致的 Content-Type 头，
+# 否则 S3 会返回 403 SignatureDoesNotMatch
+# fetch(uploadUrl, {
+#   method: 'PUT',
+#   headers: { 'Content-Type': contentType },
+#   body: file,
+# })
 ```
+
+> **签名头踩坑提示**：S3 SigV4 会把 `Params` 里指定的 `ContentType` 写入 `SignedHeaders`。如果前端 `fetch` 漏传 `Content-Type`，或者传了浏览器推断出的不同 MIME 值（如 `application/octet-stream`），S3 验签会直接报 `403 SignatureDoesNotMatch`。
 
 **完整流程**：
 

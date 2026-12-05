@@ -146,7 +146,7 @@ List<User> users = userMapper.selectList(
 
 ### HikariCP（Spring Boot 默认）
 
-Spring Boot 2.x+ 默认使用 HikariCP，号称最快的连接池。
+Spring Boot 2.x+ 默认使用 HikariCP，是一款低开销、并发友好的 JDBC 连接池。
 
 ```yaml
 spring:
@@ -163,98 +163,59 @@ spring:
       connection-timeout: 30000      # 获取连接超时（30 秒）
 ```
 
-**连接池大小经验公式：** `connections = ((core_count * 2) + effective_spindle_count)`。大多数场景 10-20 足够，过大反而因为上下文切换降低性能。
+**连接池大小起点参考：** Oracle 经验公式 `connections = ((core_count * 2) + effective_spindle_count)` 针对的是**数据库服务端能够高效并行服务的总活跃连接数**（多实例部署时要按所有应用实例之和统筹，而不是每个 Pod 无脑乘倍），最终大小需通过压测与监控拐点确定。
 
-### 连接池排队论数学（高级面试必备）
+### 连接池容量估算与排队论边界
 
-::: tip 💡 「Hikari maxPoolSize 怎么定？」标准答案
-**不是拍脑袋**——用 **Little 定律**算。**面试金句**：「连接池本质是 M/M/c 队列，给定 QPS 和单次 SQL 平均耗时，根据 Little 定律就能算出最优池大小」。
+::: tip 💡 「Hikari `maximum-pool-size` 怎么定？」的工程思路
+连接池容量既不能拍脑袋，也**不能仅靠一条公式直接算出“最优值”**。合理做法是：先用 Little 定律估算稳态平均在途占用基线，再约束所有应用实例叠加后的数据库总连接上限，最后结合压测和等待耗时监控找吞吐/延迟拐点。
 :::
 
-#### Little 定律：连接池的"圣经"
+#### Little 定律能算什么，不能算什么
 
-```
-L = λ × W
-```
+$$L = \lambda \times W$$
 
-- **L** = 平均**在系统中的请求数**（= 同时占用的连接数）
-- **λ** = 请求到达率（QPS / 秒）
-- **W** = 平均请求服务时间（SQL 平均执行时间，秒）
+- **$L$**：系统稳态下的**平均在途连接占用数**（单位：连接数）
+- **$\lambda$**：请求到达率（单位：事务或借用次数 / 秒）
+- **$W$**：**单次借用持有连接的平均总时长（hold time，秒）**
 
-**直接推导连接池大小**：
-```
-最小连接数 = QPS × 平均 SQL 时间
-```
+这里有三个高频边界必须说清：
+1. **估算的是稳态平均在途数，而非“最优连接池大小”**：$L$ 只给出稳态平均并发占用的粗略下界，不能直接推导最优池大小，也无法直接推算固定的 P99 倍数。
+2. **$W$ 不是单纯的“单次 SQL 耗时”**：在开启 `@Transactional` 时，连接从事务开始（或首次取连接）一直持有到提交/回滚为止——期间包含多条 SQL 往返、行锁等待、Java 业务计算，甚至若误把远程 RPC/HTTP 放进事务，也会把网络等待全部算进 $W$。缩短事务边界往往比盲目调大连接池更有效。
+3. **多实例叠加与数据库上限**：应用通常有 $N$ 个副本共享同一个数据库，单副本池大小还受 `N × maximum-pool-size` 不超过数据库承载能力的约束。
 
-#### 实战推算示例
+**基线估算示例**：某单实例每秒开启 500 个短事务，平均连接持有时长（含事务内全部 SQL 与业务处理）为 20 ms（0.02 s），则稳态平均同时占用连接数约 $L = 500 \times 0.02 = 10$。考虑突发流量、慢查询长尾与 GC 抖动，可将压测起点设在略高于基线（例如 15–20）并结合多实例总连接预算进行验证，而不是把公式结果直接当终值。
 
-**场景**：业务 1000 QPS，平均 SQL 耗时 20 ms。
+#### 为什么连接池越大反而可能越慢
 
-```
-最小连接数 = 1000 × 0.02 = 20
-```
-
-**但要留余量**——P99 延迟、突发流量、GC pause 都会推高瞬时占用：
-
-```
-实际配置 = Little 定律值 × 安全系数（1.5 ~ 2.0）
-        = 20 × 1.5 = 30
-```
-
-#### Hikari 官方反直觉建议：**小池子更快**
-
-[HikariCP wiki](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing) 的著名实验：
-
-```
-PostgreSQL 9.2 + 96 核服务器
-连接池大小   TPS
-   50      ~100K
-   100     ~85K   ← 反而下降
-   200     ~55K
-   500     ~25K   ← 严重下降
-```
-
-**为什么连接越多反而越慢？**
+[HikariCP Wiki（About Pool Sizing）](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing) 用 PostgreSQL 基准案例演示过一个反直觉现象：在特定硬件与负载下，当活跃连接数远超数据库 CPU 与 I/O 并行能力时，总吞吐（TPS）反而明显下滑、尾延迟恶化。常见瓶颈如下：
 
 | 瓶颈 | 解释 |
 |------|------|
-| **CPU 上下文切换** | 数据库 worker 线程数 ≫ CPU 核数 → 调度抖动 |
-| **磁盘 IO 队列堆积** | 100 连接同时写 redo log，IO 排队反而拖垮 |
-| **锁竞争** | InnoDB 缓冲池 / row lock 等内部锁随连接数二次方放大 |
-| **网络包碎片** | 数千个 socket 频繁切换，TCP 缓冲区利用率下降 |
+| **CPU 上下文切换** | 数据库同时活跃的工作线程远超 CPU 核数，引发频繁调度与缓存失效 |
+| **磁盘 IO 队列堆积** | 过多并发事务同时刷盘/写日志，I/O 队列拉长 |
+| **锁竞争放大** | 缓冲池、行锁、元数据锁等内部争用随并发度上升非线性恶化 |
+| **连接内存与网络开销** | 每条数据库连接都会占用服务端会话内存与 socket 缓冲 |
 
-#### Oracle 推荐公式（黄金参考）
+#### 经验起点公式与验证方法
 
+```text
+数据库侧并行连接参考起点 ≈ (DB_core_count × 2) + effective_spindle_count
 ```
-connections = ((core_count × 2) + effective_spindle_count)
-```
 
-- **core_count**：DB 服务器 CPU 核数
-- **effective_spindle_count**：物理磁盘数（SSD 算 1，RAID 算实际盘数；云上一般算 1）
+- `DB_core_count`：数据库服务器 CPU 核数；`effective_spindle_count`：有效并发磁盘通道（SSD / 云盘常按 1 估作起点）。
+- 该公式只用于给出**数据库总活跃连接数的压测起点**，并不是普适公式；当存在跨实例共享 DB、长事务或高 I/O 等待时，必须实测调校。
 
-**举例**：8 核服务器 + SSD → `8 × 2 + 1 = 17`，配 **20** 即可。
-
-::: warning ⚠️ 怎么验证你的配置
-1. **JMH / wrk 压测**：从 5 个连接开始，每次翻倍，找拐点
-2. **看 `wait_count` / `idle_connections` 监控**：Hikari `metricRegistry` 暴露这两个指标
-3. **看 DB 端 `SHOW PROCESSLIST`**：连接长期空闲就是浪费
-4. **看应用 `connection-timeout` 告警**：频繁 timeout = 池太小
+::: warning ⚠️ 如何验证连接池配置是否合理
+1. **梯度压测**：从较小池容量（如 10）起步逐步调整，同时观察 TPS、P95/P99 与 DB CPU/锁等待，找到吞吐见顶或延迟抬升的拐点。
+2. **监控 Hikari 指标**：重点看 `hikaricp_connections_active`、`hikaricp_connections_pending`（排队线程数）和 `hikaricp_connections_acquire`（获取连接耗时）。
+3. **观察 DB 端连接状态**：通过 `SHOW PROCESSLIST` / `pg_stat_activity` 看活跃与空闲占比，避免连接长期闲置或把 DB 连接打满。
+4. **关注 `connection-timeout` 告警**：持续出现排队超时时，先排查是否存在慢 SQL、长事务或连接泄漏，再评估是否需要扩容。
 :::
 
-#### 队列论延伸：P99 延迟预测
+#### 排队论直觉：为什么不能把连接池跑到满载
 
-当请求到达率 **λ** 接近系统处理能力 **μ × c**（μ=单连接吞吐，c=连接数），**等待时间会爆炸式增长**：
-
-```
-利用率 ρ = λ / (μ × c)
-
-ρ → 0.8 时：P99 等待时间 ≈ 平均服务时间 × 4
-ρ → 0.9 时：P99 等待时间 ≈ 平均服务时间 × 10
-ρ → 0.95 时：P99 等待时间 ≈ 平均服务时间 × 20   ← 雪崩前夜
-ρ → 1.0 时：P99 → ∞（队列无限堆积）
-```
-
-**结论**：**生产推荐 ρ ≤ 0.7**——即"连接利用率不超过 70%"。低于这个值才能保证 P99 稳定。
+在排队模型中，当请求到达率 $\lambda$ 逼近池处理上限 $\mu c$（即利用率 $\rho = \lambda / (\mu c) \to 1$）时，等待队列和尾延迟都会呈**非线性陡增**；具体 P99 放大多少取决于服务时间分布（如慢 SQL 重尾程度）和流量突发特性，不存在对所有业务通用的固定 P99 倍数。工程实践通常为稳态利用率保留充足余量（例如控制在 60%–70% 以下），并配合合理的 `connection-timeout` 快速失败，防止排队雪崩。
 
 ### 连接池关键参数与坑
 
@@ -295,21 +256,26 @@ for (User u : users) {
 
 | ORM | 触发原因 |
 |-----|---------|
-| **JPA / Hibernate** | 默认 `@OneToMany / @ManyToOne` 是 LAZY，访问时才发 SQL |
-| **MyBatis** | resultMap 配置了 association/collection 且开启了 lazyLoading |
+| **JPA / Hibernate** | 两类都要警惕：① `@OneToMany` / `@ManyToMany` 默认 **`FetchType.LAZY`**，循环访问关联集合时逐条触发查询；② **`@ManyToOne` / `@OneToOne` 在 JPA 规范中默认是 `FetchType.EAGER`**，执行 JPQL 列表查询（如 `SELECT o FROM Order o`）时即使业务没用到关联对象，也会为每条记录额外发出 N 次关联查询——因此工程中通常需显式改成 `FetchType.LAZY` |
+| **MyBatis** | `resultMap` 使用了嵌套查询（`<association select="...">` / `<collection select="...">`）；**无论 `fetchType` 配成 `lazy` 还是 `eager`，嵌套查询都会执行 1 + N 次 SQL**（只是触发时机不同） |
 
-### 4 种解决方案
+### 4 种真正消除或缓解 N+1 的方案
 
 | 方案 | 适用 ORM | 原理 | 代价 |
 |------|---------|------|------|
-| **JOIN FETCH** | JPA | `SELECT u FROM User u JOIN FETCH u.orders` 一次 JOIN 取回 | 笛卡尔积，结果集可能膨胀 |
-| **`@EntityGraph`** | JPA | 注解声明要立即加载的关联 | 同上 |
-| **`IN` 批量查询** | 通用 | 第二次查询用 `WHERE user_id IN (id1, id2, ...)` | 2 次 SQL 替代 N+1 次 |
-| **MyBatis nested select** + `fetchType=eager` | MyBatis | 显式控制 | 配置复杂 |
+| **JOIN FETCH** | JPA | `SELECT u FROM User u LEFT JOIN FETCH u.orders` 一次 JOIN 取回 | 一对多 JOIN 会产生行重复，配合分页易触发内存分页 |
+| **`@EntityGraph`** | JPA | 注解声明本次查询要一并抓取的关联路径 | 同上，需注意集合关联分页限制 |
+| **JOIN 嵌套结果映射（nested resultMap）** | MyBatis | 一条 `LEFT JOIN` SQL 查回后由 `<collection ofType="...">` 折叠为对象树 | 同样需注意一对多分页（主表先分页再 JOIN） |
+| **批量 `IN` 查询 / `@BatchSize`** | 通用（JPA & MyBatis） | 先查主表 ID 列表，再一次 `WHERE user_id IN (...)`（或 Hibernate `@BatchSize` 分批）回填 | 2 次（或少量分批）SQL 替代 N+1，最适合需要主表分页的场景 |
 
 #### JPA 解法示例
 
 ```java
+// 0. 实体定义时：把默认 EAGER 的 @ManyToOne / @OneToOne 显式改为 LAZY，防止列表查询默认触发 N+1
+@ManyToOne(fetch = FetchType.LAZY)
+@JoinColumn(name = "user_id")
+private User user;
+
 // ❌ 触发 N+1
 @Query("SELECT u FROM User u WHERE u.status = 1")
 List<User> findActiveUsers();
@@ -323,7 +289,7 @@ List<User> findActiveUsers();
 @Query("SELECT u FROM User u WHERE u.status = 1")
 List<User> findActiveUsers();
 
-// ✅ 方案 3: Hibernate @BatchSize（每次取 50 个 user 的 orders）
+// ✅ 方案 3: Hibernate @BatchSize（每次按 IN 批量取 50 个 user 的 orders）
 @OneToMany(mappedBy = "user", fetch = FetchType.LAZY)
 @BatchSize(size = 50)
 private List<Order> orders;
@@ -333,14 +299,14 @@ private List<Order> orders;
 #### MyBatis 解法
 
 ```xml
-<!-- 方案 A: 立即加载 + nested select -->
-<resultMap id="userMap" type="User">
+<!-- ❌ 反例：nested select 即使设置 fetchType="eager" 依然是 1 + N 次 SQL（只是立刻发，不会合并查询） -->
+<resultMap id="userNestedSelectMap" type="User">
   <id property="id" column="id"/>
   <collection property="orders" select="findOrdersByUser"
               column="id" fetchType="eager"/>
 </resultMap>
 
-<!-- 方案 B: 一次 JOIN（推荐）-->
+<!-- ✅ 方案 A：一次 JOIN + 嵌套结果映射（nested resultMap，仅 1 次 SQL） -->
 <resultMap id="userMap" type="User">
   <id property="id" column="u_id"/>
   <collection property="orders" ofType="Order">
@@ -352,6 +318,16 @@ private List<Order> orders;
   SELECT u.id u_id, o.id o_id, o.amount o_amount
   FROM user u LEFT JOIN order o ON u.id = o.user_id
   WHERE u.status = 1
+</select>
+
+<!-- ✅ 方案 B（需要分页时首选）：业务层先分页查主表拿 userIds，再批量 IN 查询并在内存中按 userId 分组组装（共 2 次 SQL） -->
+<select id="findOrdersByUserIds" resultType="Order">
+  SELECT id, user_id, amount
+  FROM order
+  WHERE user_id IN
+  <foreach collection="userIds" item="uid" open="(" separator="," close=")">
+    #{uid}
+  </foreach>
 </select>
 ```
 
@@ -365,13 +341,12 @@ spring.jpa.properties.hibernate.format_sql=true
 # MyBatis: 启用日志
 logging.level.com.example.mapper=DEBUG
 
-# 生产环境: P6Spy 拦截 + 计数告警
-# 单接口 SQL 数 > 10 触发告警
+# 生产/测试环境: P6Spy / datasource-proxy 拦截并统计单请求 SQL 次数，超阈值告警
 ```
 
-::: tip 💡 面试黄金回答
+::: tip 💡 N+1 面试排查与回答要点
 
-> **"N+1 是 ORM 最经典坑——1 次主查询 + N 次关联查询。JPA 用 JOIN FETCH 或 @EntityGraph 一次性 JOIN；如果担心笛卡尔积膨胀，用 @BatchSize 折中。MyBatis 用 nested resultMap 或一次 JOIN。生产用 P6Spy 拦截 SQL 数量做告警，超阈值立即报警。"**
+先区分默认策略与根因：JPA 中 `@OneToMany` 默认 `LAZY`（遍历触发 N 次查询），而 `@ManyToOne`/`@OneToOne` 默认是 `EAGER`（常需显式改为 `LAZY` 避免列表查询隐式 N+1），再按需用 `JOIN FETCH`、`@EntityGraph` 或 `@BatchSize` 抓取；MyBatis 中嵌套查询（nested select）无论 `lazy` 还是 `eager` 仍是 N+1，必须改成 `LEFT JOIN` 嵌套结果映射（nested resultMap）或两步批量 `IN` 查询（分页场景首选）。上线前配合 SQL 日志或 `datasource-proxy`/P6Spy 统计单请求 SQL 数即可及早暴露。
 
 :::
 

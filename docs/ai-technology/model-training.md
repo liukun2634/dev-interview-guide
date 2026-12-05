@@ -7,33 +7,33 @@ title: 模型微调与训练
 <span class="dig-tag dig-tag--category">AI 技术</span> <span class="dig-tag dig-tag--hard">⭐⭐⭐ 高级</span> <span class="dig-tag dig-tag--hot">🔥🔥 中频</span>
 
 ::: tip 💡 核心要点
-模型训练是指通过数据与反馈优化大语言模型参数的过程，常概括为**预训练（Pre-training）**、**监督微调（SFT）**和**训练后训练（Post-training）**。训练后训练不只做“价值观对齐”，还包括指令遵循、偏好优化、可验证奖励强化学习、工具使用与安全训练。对于多数应用团队，核心关注的是 **LoRA/QLoRA 等 PEFT**、数据质量和可回归的领域评估。
+模型训练是指通过数据与反馈优化大语言模型参数的过程，按阶段可划分为**预训练（Pre-training）**与**后训练（Post-training）**两大阶段；其中**监督微调（SFT）本身即属于后训练阶段的第一步**，随后通常结合偏好优化或强化学习（RLHF、DPO、GRPO/RLVR 等）。后训练不只做“价值观对齐”，还包括指令遵循、工具使用、推理激发与安全训练。对于多数应用团队，核心关注的是 **LoRA/QLoRA 等 PEFT**、数据构建链路与可回归的领域评估。
 :::
 
 ## 训练范式全景
 
-大语言模型的训练是一个多阶段的流程，每个阶段有不同的目标和数据需求：
+大语言模型的训练分为预训练与后训练（含 SFT 与偏好/强化学习），各子阶段的目标和数据需求不同：
 
 ```mermaid
 graph LR
-    subgraph S1["阶段 1: 预训练"]
-        A1["海量无标注文本<br/>(数万亿 Token)"] -->|下一个词预测| B1["基础语言模型<br/>(GPT base)"]
+    subgraph S1["阶段 1: 预训练 Pre-training"]
+        A1["海量无标注文本<br/>(数万亿 Token)"] -->|下一个词预测| B1["基础语言模型<br/>(Base Model)"]
     end
-    subgraph S2["阶段 2: 监督微调 SFT"]
-        A2["高质量指令数据<br/>(数万~数十万)"] -->|指令→回答对| B2["指令遵循模型<br/>(可回答问题)"]
+    subgraph S2["阶段 2: 后训练（一）监督微调 SFT"]
+        A2["高质量指令/对话数据<br/>(数万~数十万)"] -->|assistant-only 监督| B2["指令遵循模型<br/>(Instruct Model)"]
     end
-    subgraph S3["阶段 3: 对齐"]
-        A3["人类偏好数据<br/>(偏好排序)"] -->|RLHF / DPO| B3["对齐的 AI 助手<br/>(安全、有帮助)"]
+    subgraph S3["阶段 3: 后训练（二）偏好优化与 RL"]
+        A3["偏好对 / 可验证奖励"] -->|RLHF / DPO / GRPO| B3["对齐与推理模型<br/>(Aligned / Reasoning)"]
     end
     B1 --> S2
     B2 --> S3
 ```
 
-| 阶段 | 数据规模 | 计算成本 | 目标 |
-|------|----------|----------|------|
-| **预训练** | 大规模文本/代码/多模态数据 | 极高，随模型和预算变化 | 学习通用表示、语言模式与知识 |
-| **SFT** | 数万~数十万条 | 中等（数小时~数天） | 学习遵循指令、对话格式 |
-| **对齐** | 数万条偏好数据 | 中等 | 输出与人类期望一致 |
+| 阶段 | 归属 | 数据规模 | 计算成本 | 目标 |
+|------|------|----------|----------|------|
+| **预训练** | Pre-training | 大规模文本/代码/多模态数据 | 极高，随模型和预算变化 | 学习通用表示、语言模式与知识 |
+| **监督微调（SFT）** | Post-training | 数万~数十万条 | 中等（数小时~数天） | 学习遵循指令、多轮对话与工具格式 |
+| **偏好优化 / RL** | Post-training | 数万条偏好数据或可验证题集 | 中等~较高 | 对齐人类偏好、激发推理与安全边界 |
 
 ---
 
@@ -44,7 +44,7 @@ graph LR
 更新模型的**所有参数**，是最直接的微调方式：
 
 - **优点**：可更新全部参数，适配容量上限高，但并不保证在小数据上一定优于 PEFT
-- **缺点**：仅 FP16 权重就约为 140GB；训练还要容纳梯度、优化器状态和激活，通常远高于 140GB，具体取决于精度、优化器、分片与重计算
+- **缺点**：以 **70B 参数模型采用 BF16/FP16（每参数 2 bytes）** 为例，仅模型权重就约占 **140GB**；训练还要容纳梯度、优化器状态（如 Adam FP32 主权重与一二阶动量）和前向激活，总显存通常远高于 140GB，具体取决于精度、优化器、分片与激活重计算
 - **适用**：有充足计算资源且任务差异大的场景
 
 ### 参数高效微调 PEFT
@@ -94,7 +94,9 @@ class LoRALinear(nn.Module):
     def __init__(self, original_linear: nn.Linear, rank: int = 16, alpha: float = 32):
         super().__init__()
         self.original = original_linear
-        self.original.weight.requires_grad = False  # 冻结原始权重
+        # 一并冻结原始线性层的全部参数（含 weight 与可能存在的 bias）
+        for param in self.original.parameters():
+            param.requires_grad = False
 
         d_in, d_out = original_linear.in_features, original_linear.out_features
 
@@ -177,6 +179,69 @@ LIMA 展示了在强预训练模型和特定对齐设定下，约 1000 条精心
 - **准确性**：答案正确、逻辑清晰
 - **长度适当**：避免过短（信息不足）或过长（注水）
 
+### 深挖案例：SFT 数据到 Loss 的完整链路（为什么训练 Loss 一直在降，指令遵循却退化？）
+
+面试常追问：“**明明看到 SFT 训练 Loss 一路往下掉，上线测指令遵循反而变差甚至乱复读，怎么定位？**” 要答透这个问题，必须把一条样本从原始 JSON 到反向传播 Loss 的完整数据流摊开看。
+
+#### Step 1：原始多轮对话样本
+
+```json
+{
+  "messages": [
+    {"role": "system", "content": "你是订单助手，只输出合法 JSON，禁止编造未查到的字段。"},
+    {"role": "user", "content": "查一下订单 A102 的物流状态。"},
+    {"role": "assistant", "content": "{\"order_id\":\"A102\",\"status\":\"in_transit\"}"},
+    {"role": "user", "content": "已签收就关工单，没签收就说明原因。"},
+    {"role": "assistant", "content": "{\"action\":\"none\",\"reason\":\"订单仍在运输中，暂不可关闭\"}"}
+  ]
+}
+```
+
+#### Step 2：Chat Template 拼接成单条序列
+
+经由 `tokenizer.apply_chat_template(messages, tokenize=False)`，对话被展开为带角色边界符和停止符（EOS）的线性序列（以常见 ChatML 风格示意，实际标记随模型词表而定）：
+
+```text
+<|im_start|>system
+你是订单助手，只输出合法 JSON，禁止编造未查到的字段。<|im_end|>
+<|im_start|>user
+查一下订单 A102 的物流状态。<|im_end|>
+<|im_start|>assistant
+{"order_id":"A102","status":"in_transit"}<|im_end|>
+<|im_start|>user
+已签收就关工单，没签收就说明原因。<|im_end|>
+<|im_start|>assistant
+{"action":"none","reason":"订单仍在运输中，暂不可关闭"}<|im_end|>
+```
+
+**关键约束**：训练侧与推理侧必须使用完全一致的 Chat Template 与 EOS token；只要模板错位，模型就学不到“何时该由 assistant 回答、何时该输出 `<|im_end|>` 停止”。
+
+#### Step 3：`labels` 与 Assistant-only Loss Mask（`-100` 对照）
+
+PyTorch 的 `CrossEntropyLoss(ignore_index=-100)` 会跳过 `label == -100` 的位置（因果语言模型内部还会将 `logits[:-1]` 与 `labels[1:]` 错位一位对齐）。标准多轮 SFT 只监督 **assistant 回复正文 + 该轮结尾 `<|im_end|>`**：
+
+| 序列分段 | `input_ids`（模型输入） | `labels`（参与 Loss） | 原因说明 |
+|----------|------------------------|-----------------------|----------|
+| System 全段 | `<|im_start|>system ... <|im_end|>` | 全部设为 `-100` | 不应强迫模型去预测系统提示词本身 |
+| User 第 1/2 轮 | `<|im_start|>user ... <|im_end|>` | 全部设为 `-100` | 模型不需要学习如何伪造用户提问 |
+| Assistant 角色前缀 | `<|im_start|>assistant\n` | 全部设为 `-100` | 该前缀由推理框架拼接，不需模型生成 |
+| Assistant 第 1/2 轮正文 | `{"order_id":...}` / `{"action":...}` | **保留真实 token ID** | 真正需要学习的指令遵循与格式行为 |
+| Assistant 结尾停止符 | `<|im_end|>`（EOS） | **保留真实 token ID** | 必须监督停止符！若误 mask 成 `-100`，模型会无限续写停不下来 |
+
+#### Step 4：长文本截断与多样本 Packing 的 Attention Mask 隔离
+
+1. **长文本截断陷阱**：若 `max_length` 偏小而粗暴右截断，可能直接切掉最后一轮 `assistant` 正文或 `<|im_end|>`（导致模型学到“说到一半结束”甚至整条样本 `labels` 全是 `-100`、梯度变 `NaN`）；若粗暴左截断，又会把开头 `system` 约束切掉，等于教模型在“没有规则约束”的上下文里强行吐 JSON，破坏泛化。生产中应先统计长度分位数，优先过滤/拆分超长样本或按整轮裁剪并始终保留 `system`。
+2. **多样本 Packing 的 Attention 隔离**：为减少 padding 浪费，训练框架常把多条短样本（样本 A + 样本 B）拼成一条满长序列。**如果只做普通下三角因果掩码而不隔离跨样本注意力**，样本 B 的 token 会 attend 到样本 A 的残留上下文，且 RoPE 位置编码也会接着样本 A 继续递增（而非从 0 重置）。结果是模型在打包训练时能靠跨样本统计把 loss 压低，但在推理单条干净对话时出现串话或指令漂移。正确做法是使用 **Block-diagonal Attention Mask**（或 FlashAttention 变长接口 `cu_seqlens`）并在每条子样本开头重置 `position_ids`。
+
+#### 回到追问：Loss 一直在降，为什么指令遵循反而退化？
+
+| 现象/根因 | 为什么 Loss 会降 | 为什么线上指令遵循退化 | 排查动作 |
+|-----------|------------------|------------------------|----------|
+| **1. 未做 Assistant-only Mask** | 长 `system`/`user` 模板重复度极高，模型背下提示词就能把平均交叉熵拉低 | 真正决定回答质量的 `assistant` token 权重被稀释，回复欠拟合 | 抽查 batch 中 `labels != -100` 的解码文本，确认不含 system/user |
+| **2. EOS 被误 Mask 或模板错位** | 正文 token 预测越来越准，loss 下降 | 推理时无法输出正确停止符，持续复读或吐出伪造的 `user:` 轮次 | 解码最后几个非 `-100` label，核对是否精准落在该模型 EOS 上 |
+| **3. Packing 未隔离 Attention / Position** | 打包序列内拟合了跨样本伪相关 | 推理单条短输入时位置分布与上下文分布偏移 | 开启框架 `packing` 对应的 FlashAttention 变长隔离或关闭 packing 对照验证 |
+| **4. 窄分布过拟合 + 灾难性遗忘** | 训练集 loss 趋近于 0 | 模型死记训练集固定句式，破坏基座原有的泛化指令遵循与拒答能力 | 绝不以 train loss 早停；用独立**领域指令集 + 通用回归集**按 epoch 选 checkpoint |
+
 数据不足时，不能只扩大模型生成量。合成样本的来源、审核、去重、评测隔离，以及回答/概率分布/on-policy 蒸馏的区别，详见 [合成数据与知识蒸馏](./synthetic-data-and-distillation)。
 
 ---
@@ -249,16 +314,24 @@ $$
 
 ### LoRA 微调示例
 
-使用 Hugging Face PEFT 和 TRL 库进行 LoRA 微调：
+最小训练数据样例 `train_data.jsonl`（每行一条 OpenAI Chat 格式对话，TRL `SFTTrainer` 可结合模型自带的 `chat_template` 处理）：
+
+```json
+{"messages":[{"role":"system","content":"你是严谨的订单助手，只输出合法 JSON。"},{"role":"user","content":"查询订单 A102 状态"},{"role":"assistant","content":"{\"order_id\":\"A102\",\"status\":\"in_transit\"}"}]}
+{"messages":[{"role":"system","content":"你是严谨的订单助手，只输出合法 JSON。"},{"role":"user","content":"查询订单 B205 状态"},{"role":"assistant","content":"{\"order_id\":\"B205\",\"status\":\"delivered\"}"}]}
+```
+
+使用 Hugging Face PEFT 和 TRL 库进行 LoRA 微调（注意：`bf16=True` 需 **Ampere 架构及以上 GPU**，如 RTX 30/40 系列、A100/H100；V100/T4 等旧卡需改用 `fp16=True` 或降回 `fp32`）：
 
 ```python
+import torch
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from peft import LoraConfig, get_peft_model
 from trl import SFTConfig, SFTTrainer
 
 # 1. 加载模型和分词器
-model_name = "Qwen/Qwen2.5-7B"  # 或使用 Llama-3/4, DeepSeek-R1 等开源模型
+model_name = "Qwen/Qwen2.5-7B-Instruct"  # 或使用其他带 chat_template 的开源模型
 model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype="auto")
 tokenizer = AutoTokenizer.from_pretrained(model_name)
 
@@ -276,10 +349,11 @@ model = get_peft_model(model, lora_config)
 model.print_trainable_parameters()
 # trainable params: 13,107,200 || all params: 7,628,000,000 || trainable%: 0.17%
 
-# 3. 准备数据
+# 3. 准备数据（见上方 train_data.jsonl 最小样例）
 dataset = load_dataset("json", data_files="train_data.jsonl")
 
-# 4. 训练（当前 TRL API）
+# 4. 训练（当前 TRL API；bf16 需 Ampere/A100/H100 等支持原生 BF16 的硬件）
+use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
 training_args = SFTConfig(
     output_dir="./output",
     num_train_epochs=3,
@@ -287,7 +361,8 @@ training_args = SFTConfig(
     gradient_accumulation_steps=4,
     learning_rate=2e-4,
     warmup_ratio=0.1,
-    bf16=True,
+    bf16=use_bf16,
+    fp16=not use_bf16,
     max_length=2048,
     logging_steps=10,
     save_strategy="epoch",
@@ -297,15 +372,18 @@ trainer = SFTTrainer(
     model=model,
     args=training_args,
     train_dataset=dataset["train"],
-  processing_class=tokenizer,
+    processing_class=tokenizer,
 )
 
 trainer.train()
 
-# 5. 合并并保存
+# 5. 合并权重并同时保存 tokenizer（推理侧需一致的词表与 chat_template）
 merged_model = model.merge_and_unload()
 merged_model.save_pretrained("./merged_model")
+tokenizer.save_pretrained("./merged_model")
 ```
+
+> **落地提醒**：只调用 `merged_model.save_pretrained()` 而不调用 `tokenizer.save_pretrained()`，推理服务（如 vLLM / Transformers）在加载 `./merged_model` 目录时会缺少 `tokenizer.json` 与 `tokenizer_config.json`（含 `chat_template` 和特殊停止符配置），极易导致推理报错或停不下来。
 
 ### 训练基础设施
 
@@ -368,8 +446,8 @@ merged_model.save_pretrained("./merged_model")
 
 <div class="dig-questions">
   <div class="dig-questions__header">
-    <span>📝 面试真题</span>
-    <span style="font-size: 12px; opacity: 0.8;">3 道高频</span>
+    <span>📝 高频自测问题</span>
+    <span style="font-size: 12px; opacity: 0.8;">3 道核心</span>
   </div>
   <div class="dig-questions__item">
     <span>1. 解释 LoRA 的原理及其数学基础，为什么低秩分解有效？</span>
@@ -385,7 +463,7 @@ merged_model.save_pretrained("./merged_model")
   </div>
 </div>
 
-## 面试真题详解
+## 高频问题详解
 
 ### Q1：解释 LoRA 的原理及其数学基础，为什么低秩分解有效？
 

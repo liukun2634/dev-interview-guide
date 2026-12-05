@@ -274,7 +274,7 @@ public class ProductService {
 - **TTL 不能太长**：N 个实例最多有 N 份不一致数据，TTL 越短越接近一致
 - **缓存失效广播**（更严格场景）：发布订阅 / MQ 通知各节点失效
 
-#### 方案二：热点 Key 拆分（适合计数类）
+#### 方案二：热点 Key 拆分（适合计数类 / 分片库存）
 
 把热点 Key **手动分片**到多个 Key：
 
@@ -286,23 +286,58 @@ public class ProductService {
     stock:item_999:9 → 1w QPS
 ```
 
-读取时随机选一个分片，**写入时按 hash 路由**：
+> **两个常见坑**：
+> 1. **随机读一个分片不代表总库存**：每个分片只存大约 $1/N$ 的库存，随机读单分片可能看到 0（其实其他分片还有货）。展示总库存应通过定时聚合全部 $N$ 个分片写入汇总缓存 Key（允许秒级延迟）；“随机读任意一份”只适用于**多副本读扩散**（每份都存完整值），不适用于拆分数额。
+> 2. **裸 `DECR` 失败会留下负数，且单分片空就报错会导致少卖**：如果某分片已为 0，直接执行 `DECR` 会扣成 `-1, -2...`，后续回滚或补货 `INCRBY` 会被负数吃掉；且用户哈希到的分片空了但其他分片仍有货时，不应直接判售罄。
+
+**正确做法：Lua 判断 `>= count` 后原子扣减（不留负值）+ 单桶不足时路由探测其他有货分片**
+
+```lua
+-- KEYS[1]: stock:{itemId}:{shard}
+-- ARGV[1]: count (正整数)
+local count = tonumber(ARGV[1])
+if not count or count <= 0 then
+    return -2
+end
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+if current < count then
+    return -1  -- 不足则直接拒绝，绝不扣成负数
+end
+return redis.call('DECRBY', KEYS[1], count)
+```
 
 ```java
-public long getStock(long itemId) {
-    int shard = ThreadLocalRandom.current().nextInt(10);
-    return redis.get("stock:" + itemId + ":" + shard);
+private static final int SHARD_COUNT = 10;
+
+// 展示总库存：定时任务聚合所有分片写入只读汇总缓存（不可随机读单个分片充当总库存）
+public long getTotalStockForDisplay(long itemId) {
+    Long cached = redis.getLong("stock:total_cache:" + itemId);
+    if (cached != null) return cached;
+    List<String> keys = IntStream.range(0, SHARD_COUNT)
+        .mapToObj(i -> "stock:" + itemId + ":" + i)
+        .toList();
+    return redis.mget(keys).stream().mapToLong(v -> v == null ? 0L : Long.parseLong(v)).sum();
 }
 
-public boolean deduct(long itemId, long userId) {
-    int shard = (int) (userId % 10);    // 按用户哈希避免单个用户竞争同一分片
-    return redis.decr("stock:" + itemId + ":" + shard) >= 0;
+// 原子扣减：优先路由到用户哈希分片，不足时环形探测其余有货分片
+public boolean deduct(long itemId, long userId, int count) {
+    int start = Math.floorMod(userId, SHARD_COUNT);
+    for (int step = 0; step < SHARD_COUNT; step++) {
+        int shard = (start + step) % SHARD_COUNT;
+        Long remaining = redis.eval(DEDUCT_IF_ENOUGH_LUA,
+            List.of("stock:" + itemId + ":" + shard),
+            List.of(String.valueOf(count)));
+        if (remaining != null && remaining >= 0) {
+            return true;  // 扣减成功，且所有分片均不会出现负值
+        }
+    }
+    return false;  // 全部分片均不足
 }
 ```
 
 **适用场景**：
-- ✅ 计数器、库存（同质数据可拆）
-- ❌ 对象数据（一份完整数据不能拆）
+- ✅ 计数器、库存（同质可加总数值，可拆分）
+- ❌ 完整业务对象（不可拆分，应用本地缓存或多副本读扩散）
 
 #### 方案三：读写分离 + 多副本
 
@@ -318,28 +353,44 @@ public boolean deduct(long itemId, long userId) {
 
 #### 方案四：互斥锁防击穿
 
-热点 Key 过期瞬间**只让一个请求重建**，其他请求等待：
+热点 Key 过期瞬间**只让一个请求重建**，其他请求短暂等待重试；**释放锁时必须通过 Lua 校验 `GET key == token` 后再 `DEL`**，防止当前线程因 GC 或慢查询导致锁自动过期后，误删已被其他线程持有的新锁：
+
+```lua
+-- 原子释放分布式锁（校验持锁者 token 一致再删除）
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+```
 
 ```java
 public Product getWithMutex(long id) {
-    Product p = redis.get("product:" + id);
-    if (p != null) return p;
-
-    // Key 失效了：互斥锁防止 N 个请求同时打 DB
+    String cacheKey = "product:" + id;
     String lockKey = "lock:product:" + id;
-    if (redis.setnx(lockKey, "1", 10, TimeUnit.SECONDS)) {
-        try {
-            p = dbGet(id);
-            redis.setex("product:" + id, 60, p);
-            return p;
-        } finally {
-            redis.delete(lockKey);
+
+    for (int attempt = 0; attempt < 5; attempt++) {
+        Product p = redis.get(cacheKey);
+        if (p != null) return p;
+
+        // 每次加锁生成唯一 token，防止释放时误删他人持有的锁
+        String token = UUID.randomUUID().toString();
+        if (redis.setIfAbsent(lockKey, token, Duration.ofSeconds(10))) {
+            try {
+                // 双重检查：拿到锁后再查一次缓存，避免重复回源 DB
+                p = redis.get(cacheKey);
+                if (p != null) return p;
+                p = dbGet(id);
+                redis.setex(cacheKey, 60, p);
+                return p;
+            } finally {
+                // 通过 Lua 脚本校验 GET lockKey == token 后再 DEL
+                redis.eval(UNLOCK_IF_OWNER_LUA, List.of(lockKey), List.of(token));
+            }
         }
-    } else {
-        // 没抢到锁：稍等一下重读缓存
-        Thread.sleep(50);
-        return getWithMutex(id);
+        // 未抢到锁：有限次数退避重读，避免无限递归栈溢出
+        sleepQuietly(50);
     }
+    return dbGet(id); // 超过等待次数后的兜底策略（也可按业务降级）
 }
 ```
 
@@ -380,15 +431,15 @@ public Product getWithLogicalExpire(long id) {
 
 ### 热点商品 / 大 V 的特殊处理（业务侧设计）
 
-::: tip 💡 真实案例：明星结婚导致热搜挂掉
+::: tip 💡 典型场景：突发娱乐热点导致单 Key 过载
 
-2024 年某明星突然结婚 → 关注用户列表 Key 瞬间 50w QPS → Redis 单实例 CPU 100%。
+假设某顶流突发新闻导致单个大 V 信息或热搜词条 Key 瞬间冲到 50 万 QPS，即使部署了 Redis Cluster，单 Key 仍固定落在一个节点上并打满该节点 CPU / 网卡。
 
-**事后应对**（最佳实践组合）：
-1. **本地缓存兜底**：所有读经过 Caffeine，把 99% 流量挡在应用层
-2. **粉丝列表分页 + Bloom Filter**：不一次返回完整列表
-3. **大 V 标识 + 特殊路径**：粉丝数 > 100w 的用户走独立 Redis 实例
-4. **降级**：热点期间返回缓存数据，禁止实时更新
+**组合应对方案**：
+1. **本地缓存兜底**：应用层引入 Caffeine + 短 TTL，将绝大部分热点读请求拦在 Redis 之外
+2. **列表分页 + 缓存隔离**：大列表按页缓存，避免单次拉取超大 Big Key
+3. **大 V 标识 + 特殊路径**：高关注账号路由到独立高配集群或只读多副本扩散
+4. **热点降级**：峰值期间返回短时缓存快照，非核心实时计数改为异步聚合写回
 
 :::
 
@@ -430,7 +481,7 @@ public Product getWithLogicalExpire(long id) {
 
 **Q：怎么处理 Redis 热点 Key？**
 
-> 先识别（hotkeys 命令 / 代理层统计 / 流式 TopK），再按场景选解法：①最通用是**本地缓存（Caffeine + 短 TTL）**，把流量挡在应用层；②计数器类用**Key 拆分**（分 10 片，写按 hash 路由，读随机选）；③缓存击穿用**互斥锁**或**逻辑过期**；④极端场景做**物理隔离**（大 V 用户走独立 Redis 实例）。本地缓存是 80% 场景的首选。
+> 先识别（hotkeys 命令 / 代理层统计 / 流式 TopK），再按场景选解法：①最通用是**本地缓存（Caffeine + 短 TTL）**，把读热点挡在应用层；②计数/库存写热点用**Key 拆分**（分多片 + Lua 校验 `>= count` 原子扣减 + 满空探测其他分片，展示总值靠定时汇总缓存）；③对象读热点也可用**多副本扩散**（随机读副本）；④缓存击穿用**带 token + Lua 释放的互斥锁**或**逻辑过期**；⑤极端大 V 做**物理隔离**。本地缓存是读热点场景的首选。
 
 **Q：为什么 Redis Cluster 解决不了热点 Key？**
 
