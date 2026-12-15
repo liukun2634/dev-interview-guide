@@ -16,27 +16,16 @@ AI 应用工程可以沿着 **LLM 基础 → 最小应用 → Agent 与 Harness 
 
 理解 AI 技术的最好方式是跟踪**一个用户提问从输入到回答**的完整过程：
 
-```
-用户输入（自然语言）
-  ↓
-Prompt 工程（System Prompt + 上下文组装）
-  ↓ 是否需要外部知识？
-  ├── 是 → 选择权威数据源与访问方式
-  │     ├── 文件 / 结构化查询 / 全文或向量检索
-  │     ├── 身份与权限过滤 → 证据选择
-  │     └── 按需读取原文 → 上下文组装
-  ├── 是否需要执行动作？
-  │     └── Agent Harness → 规划 → 行动/工具调用 → 观察 → 验证/恢复
-  │           └── 按需加载 Skill、连接 MCP、持久化检查点
-  └── 否 → 直接调用 LLM
-  ↓
-LLM 推理（以因果 Transformer 自回归生成作示例）
-  ├── KV Cache 加速
-  ├── 量化 / 推测解码优化
-  ├── Structured Outputs / 业务校验
-  └── 安全护栏（Guardrails）
-  ↓
-流式输出 → 前端渲染 → 用户看到回答
+```mermaid
+flowchart TD
+    Input["用户输入（自然语言）"] --> Prompt["Prompt 工程（System Prompt + 上下文组装）"]
+    Prompt --> Know["外部知识：权威源检索 → 权限过滤 → 按需读原文"]
+    Prompt --> Act["执行动作：Agent Harness · Skill / MCP · 检查点"]
+    Prompt --> Direct["单轮任务：无需外部检索与工具"]
+    Act -.->|"观测回流"| Prompt
+    Know & Act & Direct --> Infer["LLM 推理（KV Cache / 量化与推测解码）"]
+    Infer --> Guard["Structured Outputs 业务校验 + 安全护栏（Guardrails）"]
+    Guard --> Output["流式输出 → 前端渲染 → 用户看到回答"]
 ```
 
 多模型、多租户或规模化部署可以引入 **AI Gateway + Model Router**，统一处理协议适配、配额和成本；简单应用不必先搭完整网关。Trace 用于定位过程，Evals 验证任务结果；长任务还需要持久状态、取消和恢复，不能仅依赖一条长连接。

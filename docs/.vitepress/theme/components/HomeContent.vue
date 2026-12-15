@@ -3,7 +3,7 @@
     <div class="ghd-hero">
       <div class="ghd-hero__inner">
         <h1 class="ghd-hero__title">程序员面试手册</h1>
-        <p class="ghd-hero__desc">系统化的程序员面试知识体系，涵盖算法、系统设计、数据库、AI 等 9 大领域</p>
+        <p class="ghd-hero__desc">涵盖 AI 工程、系统设计、数据库与算法等 9 大领域，聚焦原理、失败边界与可验证代码</p>
       </div>
     </div>
 
@@ -49,14 +49,14 @@ import { withBase } from 'vitepress'
 
 const featured = {
   title: 'AI 技术',
-  desc: '推理与多模态模型、RAG、Agent Harness、MCP、Skills、评估与安全，以及最新发布进展',
+  desc: 'LLM 与多模态、可信 RAG、Claude Code、Agent Harness、MCP / A2A、AI 评估与安全',
   link: '/ai-technology/',
 }
 
 const topics = [
   {
     title: '数据结构与算法',
-    desc: '二叉树、哈希表、排序、动态规划等核心知识与高频真题',
+    desc: '核心数据结构、图论与动态规划，以及跳表、RoaringBitmap、撮合引擎等工业级实现',
     link: '/data-structures-and-algorithms/',
     svg: '<svg viewBox="0 0 16 16" width="20" height="20" fill="currentColor"><path d="M4 4a2 2 0 1 1 4 0 2 2 0 0 1-4 0Zm2-3.5a3.5 3.5 0 0 0-2.834 5.54L.414 8.793A1.5 1.5 0 0 0 0 9.854V13.5A1.5 1.5 0 0 0 1.5 15h1A1.5 1.5 0 0 0 4 13.5v-1a.5.5 0 0 1 .5-.5h7a.5.5 0 0 1 .5.5v1a1.5 1.5 0 0 0 1.5 1.5h1a1.5 1.5 0 0 0 1.5-1.5V9.854a1.5 1.5 0 0 0-.414-1.06L12.834 6.04A3.5 3.5 0 0 0 6 .5ZM1.5 9.854 4.354 7H11.5l3 2.854V13.5h-1v-1A2 2 0 0 0 11.5 10.5h-7A2 2 0 0 0 2.5 12.5v1h-1V9.854Z"></path></svg>',
   },
@@ -92,7 +92,7 @@ const topics = [
   },
   {
     title: '系统设计',
-    desc: '缓存策略、限流熔断、消息队列、微服务架构',
+    desc: '容量估算、高并发读写、分布式事务、可信 RAG 架构与 19 个实战系统设计推演',
     link: '/system-design/',
     svg: '<svg viewBox="0 0 16 16" width="20" height="20" fill="currentColor"><path d="M2.5 1.75v11.5c0 .138.112.25.25.25h3.17a.75.75 0 0 1 0 1.5H2.75A1.75 1.75 0 0 1 1 13.25V1.75C1 .784 1.784 0 2.75 0h8.5C12.216 0 13 .784 13 1.75v5.5a.75.75 0 0 1-1.5 0V1.75a.25.25 0 0 0-.25-.25h-8.5a.25.25 0 0 0-.25.25ZM4.75 4h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM4 7.75A.75.75 0 0 1 4.75 7h2a.75.75 0 0 1 0 1.5h-2A.75.75 0 0 1 4 7.75Zm11.774 3.537a.75.75 0 0 0-1.048-1.074L11.19 13.6l-1.405-1.671a.75.75 0 0 0-1.15.962l1.9 2.262a.75.75 0 0 0 1.1.056l4.139-3.893Z"></path></svg>',
   },
