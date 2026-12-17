@@ -6,7 +6,7 @@ title: HTTP/3 与 QUIC 深度
 
 <span class="dig-tag dig-tag--category">网络协议</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **HTTP/3 已是 2026 主流——Cloudflare 70%+ 流量、Google 80%+ 已 HTTP/3**。面试**必问**："为什么 QUIC 能解决 HTTP/2 的 TCP 队头阻塞？" 能讲清 **QUIC = UDP + TLS 1.3 + 多路复用 + 连接迁移 + 0-RTT** 立刻区分中/高级。
 :::
 

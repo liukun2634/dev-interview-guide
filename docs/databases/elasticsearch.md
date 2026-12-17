@@ -6,7 +6,7 @@ title: Elasticsearch 全文搜索
 
 <span class="dig-tag dig-tag--category">搜索引擎</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **Elasticsearch（ES）2026 已不只是"全文搜索"——也是分析、可观测性、RAG 混合检索的核心**。面试必问：**倒排索引怎么实现**？**ES vs OpenSearch 怎么选**？**Lucene Segment 写入流程**？**ES 8 的 KNN 向量检索怎么用**？能讲清"**倒排索引 + 分片机制 + ES 8 BBQ 向量量化**"立刻区分中/高级。
 :::
 

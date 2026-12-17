@@ -6,7 +6,7 @@ title: NoSQL 数据库全景
 
 <span class="dig-tag dig-tag--category">数据存储</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **NoSQL 不是"反 SQL"，是"针对特定场景优化"**。2026 面试必问：你**为什么选 MongoDB 而不是 PostgreSQL**？**DynamoDB 怎么设计分区键**？**Cassandra 的 LWT 为什么慢**？**Azure Cosmos DB 的 5 种一致性级别**怎么选？能讲清"**选型 = CAP 权衡 + 数据模型 + 一致性需求**"的人，立刻区分中/高级。
 :::
 

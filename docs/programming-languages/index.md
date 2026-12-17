@@ -14,17 +14,18 @@ title: 编程语言
 
 ## 🗺️ 全章节地图
 
-### ☕ Java 体系
+### Java 体系
 
-| 主题 | 核心知识点 | 重要度 |
-|------|----------|------|
-| [Java 基础](./java-fundamentals) | JVM 分区、GC、HashMap、`synchronized` vs `ReentrantLock`、`volatile` | ⭐⭐⭐⭐⭐ |
-| [Java 并发编程](./java-concurrency) | 线程池、AQS、CAS、ThreadLocal、并发容器、异步任务生命周期；新 API 需区分 preview 与正式状态 | ⭐⭐⭐⭐⭐ |
-| [Java 集合框架](./java-collections) | `ArrayList` vs `LinkedList`、`ConcurrentHashMap` 1.8 改造、fail-fast vs fail-safe | ⭐⭐⭐⭐⭐ |
-| [JVM 深入](./jvm-internals) | 类加载与双亲委派、JMM 与 happens-before、JIT、GC 选型（G1/ZGC/Generational ZGC） | ⭐⭐⭐⭐⭐ |
-| [Java 新特性](./java-modern-features) | Lambda/Stream/Optional、Record、虚拟线程 + Pinning JFR、JDK 21-25 路线 | ⭐⭐⭐⭐ |
-| [Java 工程实战](./java-engineering) 🆕 | JVM 调优 Checklist、Spring Boot vs Quarkus、GraalVM Native / CRaC、虚拟线程陷阱、答题模板 | ⭐⭐⭐⭐⭐ |
-| [Java JMH 基准测试](./java-jmh) | 预热、测量、优化消除、参数与实验可重复性 | ⭐⭐⭐⭐ |
+| 主题 | 核心知识点 |
+|------|----------|
+| [Java 基础](./java-fundamentals) | JVM 分区、GC、HashMap、`synchronized` vs `ReentrantLock`、`volatile` |
+| [Java 并发原理（JMM、锁与 AQS）](./java-concurrency) | JMM 与 happens-before、`volatile`、`synchronized` 锁升级、CAS/ABA、AQS 与各类锁、`ThreadLocal` 泄漏边界 |
+| [Java 并发工具、线程池与虚拟线程](./java-concurrency-tools) | `ThreadPoolExecutor` 调度与调参、`ConcurrentHashMap`、同步器、`CompletableFuture`、虚拟线程与 Pinning 排障 |
+| [Java 集合框架](./java-collections) | `ArrayList` vs `LinkedList`、`ConcurrentHashMap` 1.8 改造、fail-fast vs fail-safe |
+| [JVM 深入](./jvm-internals) | 类加载与双亲委派、JMM 与 happens-before、JIT、GC 选型（G1/ZGC/Generational ZGC） |
+| [Java 新特性](./java-modern-features) | Lambda/Stream/Optional、Record、虚拟线程 + Pinning JFR、JDK 21-25 路线 |
+| [Java 工程实战](./java-engineering) | JVM 调优 Checklist、Spring Boot vs Quarkus、GraalVM Native / CRaC、虚拟线程陷阱、答题模板 |
+| [Java JMH 基准测试](./java-jmh) | 预热、测量、优化消除、参数与实验可重复性 |
 
 ### ⚙️ C++ 体系（5 篇，游戏 / 嵌入式 / 高频交易 / 系统编程）
 

@@ -137,7 +137,7 @@ public void consume(ConsumerRecord<String, String> record) {
 
 ---
 
-### 5. Exactly-Once 语义 — Kafka 事务配置要点（必背追问）
+### 5. Exactly-Once 语义 — Kafka 事务配置要点
 
 **面试 Top 追问**："Kafka 怎么实现 Exactly-Once？"——这是高级岗位**必考**，能讲清楚 PID + Epoch + Transaction Coordinator 三件套，立刻区分初中高级。
 

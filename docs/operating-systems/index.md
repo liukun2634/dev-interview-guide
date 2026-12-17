@@ -28,7 +28,8 @@ title: 操作系统
 | 主题 | 概念 | 核心知识点 |
 |------|------|------|
 | [I/O 模型](./io-model) | 五种 I/O 模型与高性能网络编程 | 阻塞/非阻塞、select/poll/epoll、零拷贝、Reactor、io_uring、Netty |
-| [🔥 系统调用与中断](./syscall-interrupt) | 用户态/内核态切换与中断机制 | Ring 0/3、syscall、vDSO、硬中断/软中断、上下半部、NAPI |
+| [系统调用与中断](./syscall-interrupt) | 用户态/内核态切换与中断机制 | Ring 0/3、syscall、vDSO、硬中断/软中断、上下半部、NAPI |
+| [eBPF 与现代 Linux 观测加速](./ebpf-observability) | 内核沙箱可编程与无侵入观测 | Verifier / JIT / BPF Maps / CO-RE、kprobe/tracepoint/XDP、On/Off-CPU 火焰图 |
 
 ### 虚拟化与容器
 

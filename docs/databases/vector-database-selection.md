@@ -2,12 +2,12 @@
 title: 向量数据库选型深度
 ---
 
-# 向量数据库选型深度（2026 必备）
+# 向量数据库选型深度
 
-<span class="dig-tag dig-tag--category">数据库</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
+<span class="dig-tag dig-tag--category">数据库</span> <span class="dig-tag dig-tag--medium">中级</span>
 
-::: tip 💡 核心要点（2026 必备）
-**RAG / 推荐 / 搜索 / 多模态检索**全靠向量数据库。2026 主流选型已**收敛到 5 个核心选项**：**Milvus / Qdrant / Pinecone / pgvector / Weaviate**。能讲清"什么场景选什么 + 为什么"是 RAG 系统设计**必背追问点**。
+::: tip 💡 核心要点与阅读分工
+本页聚焦**存储与数据库选型视角**：主流向量库架构取舍、ANN 索引（HNSW / IVF / DiskANN）与量化内存账、元数据过滤选择率陷阱及生产落地清单。Embedding 表示学习、模型演进与稠密/稀疏语义对比见 [AI 技术 · Embedding 与向量数据库](../ai-technology/embedding-and-vector-db)；完整端到端召回评测见 [RAG 检索增强生成](../ai-technology/rag)。
 :::
 
 ## 概念
@@ -25,7 +25,7 @@ title: 向量数据库选型深度
 
 ---
 
-## 主流选型对比（2026 收敛）
+## 主流选型对比
 
 ### 选型矩阵
 
@@ -34,7 +34,7 @@ title: 向量数据库选型深度
 | **Milvus**（Zilliz）| **专用向量 DB**（开源）| 大规模、高吞吐、多索引；支持 GPU 加速与分布式扩展；生态广 | 部署复杂（分布式架构）| 大规模向量检索与高吞吐场景（需结合实测评估） |
 | **Qdrant**（Rust）| 专用向量 DB（开源）| 支持 Payload Index 与 Filtered HNSW；Rust 运行时稳定；单机部署简单 | 集群与超大规模运维经验需团队验证 | 中等规模生产与元数据过滤密集场景 |
 | **Pinecone** | 云端 SaaS | **零运维、Serverless 按需付费**、低延迟 | 闭源、贵、数据出境 | **不想运维 + 海外业务** |
-| **pgvector** | PostgreSQL 扩展 | **已有 PG 直接用**、SQL 关联、事务一致性 | 1M 向量后性能下降明显 | **< 1M 向量 + 已有 PG 栈** |
+| **pgvector** | PostgreSQL 扩展 | **已有 PG 直接用**、SQL 关联、事务一致性、支持 HNSW / `halfvec` 与迭代扫描 | 缺乏原生分布式向量分片；与 OLTP 共库时内存和构建开销互相抢占 | **中小到千万级规模 + 已有 PG 栈 + 强事务关联** |
 | **Weaviate** | 专用向量 DB（开源）| 内置模块化（OpenAI/HuggingFace 集成）、GraphQL | 性能不如 Milvus/Qdrant | 快速 PoC |
 | **Chroma** | 嵌入式（Python 库）| **极简、单文件部署**、Python 友好 | 不适合生产规模 | **本地原型 / 小项目** |
 | **Elasticsearch + ANN** | 全文搜索 + 向量 | 全文 + 向量**混合检索**最成熟 | 资源消耗大 | **已有 ES** 想加向量 |
@@ -43,27 +43,31 @@ title: 向量数据库选型深度
 | **MongoDB Atlas Vector Search** | NoSQL + 向量 | 已有 MongoDB 直接用 | 仅 Atlas 云版本支持 | MongoDB 用户 |
 | **Redis Vector** | KV + 向量 | 已有 Redis 直接用、超低延迟 | 内存贵、不适合大规模 | **缓存 + 小规模实时** |
 
-### 决策树（2026 实战）
+### 选型决策路径
 
-```
-向量数 < 1M？
-├─ Yes → 已有 PostgreSQL？
-│       ├─ Yes → pgvector
-│       └─ No  → Chroma（本地）/ Qdrant（生产）
-│
-└─ No → 1M < 向量数 < 100M？
-       ├─ Yes → 需要复杂过滤？
-       │       ├─ Yes → Qdrant
-       │       └─ No  → Milvus（生态最广）
-       │
-       └─ No → > 100M
-              ├─ 不想运维 → Pinecone
-              └─ 想自建 → Milvus（GPU + 分布式）
+```mermaid
+flowchart TD
+    Start["评估向量规模、过滤选择率与现有技术栈"] --> Scale{"向量规模"}
+    Scale -->|"< 千万级（中小规模）"| HasPG{"已有 PostgreSQL 且需强事务/SQL 关联？"}
+    HasPG -->|"是"| PG["pgvector（HNSW + halfvec / 迭代扫描）"]
+    HasPG -->|"否"| Proto{"本地原型还是生产服务？"}
+    Proto -->|"本地原型"| Chroma["Chroma / FAISS"]
+    Proto -->|"生产服务"| Qdrant1["Qdrant（单机简单 + 过滤强）"]
+
+    Scale -->|"千万 ~ 亿级"| HasES{"已有 ES/OpenSearch 且重全文混合？"}
+    HasES -->|"是"| ES["先评估 ES/OpenSearch 混合检索"]
+    HasES -->|"否"| Filter{"复杂元数据过滤密集？"}
+    Filter -->|"是"| Qdrant2["对比 Qdrant 与 Milvus（同选择率压测）"]
+    Filter -->|"否"| Milvus1["Milvus（多索引 + 生态完善）"]
+
+    Scale -->|"> 亿级（超大规模）"| Ops{"自建运维还是托管？"}
+    Ops -->|"零运维 + 满足合规"| Pinecone["Pinecone / 托管向量云"]
+    Ops -->|"自建可控"| Milvus2["Milvus（分布式分片 + DiskANN / 量化）"]
 ```
 
 ---
 
-## ANN 索引算法对比（必背）
+## ANN 索引算法对比
 
 **向量数据库的灵魂是 ANN 索引**。精确 K-NN 是 O(N×D)，亿级规模算不动，必须用近似算法。
 
@@ -209,20 +213,16 @@ Reranker 常能显著改善 Top K 排序质量，但会增加额外推理延迟�
 
 ## 与 RAG 的协作模式
 
-```
-用户 Query
-    ↓
-① Embedding (OpenAI text-embedding-3-small, 1536d)
-    ↓
-② 向量 DB 检索 (Milvus HNSW, recall=top 50)
-    ↓
-③ BM25 检索 (Elasticsearch, recall=top 50)
-    ↓
-④ RRF 融合 → top 30
-    ↓
-⑤ Reranker (BGE-Reranker-v2) → top 10
-    ↓
-⑥ 拼 Prompt + LLM 生成
+```mermaid
+flowchart LR
+    Q["用户 Query"] --> ACL["服务端注入 ACL / 租户过滤条件"]
+    ACL --> Emb["Embedding 向量化"]
+    ACL --> BM25["BM25 / 稀疏词面检索（Top 50）"]
+    Emb --> Vec["向量 DB ANN 检索（Top 50）"]
+    Vec --> RRF["RRF 倒数排名融合（Top 30）"]
+    BM25 --> RRF
+    RRF --> Rerank["Cross-Encoder 重排（Top 10）"]
+    Rerank --> LLM["上下文组装 + LLM 生成与引用核验"]
 ```
 
 详见 [RAG 检索增强生成](../ai-technology/rag)。

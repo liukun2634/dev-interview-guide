@@ -281,7 +281,7 @@ for (const inputTokens of [1, 15, 16, 17, 1000, 8192]) {
   assert.ok((result.maxConcurrent + 1) * result.bytesPerRequest > kvInputs.kvBudgetBytes);
 }
 
-const runHarnessTrial = await example('harness-engineering.md', 'runHarnessTrial');
+const runHarnessTrial = await example('harness-recovery-and-eval.md', 'runHarnessTrial');
 const harnessCases = [
   { fault: 'none', maxWrites: 2, naive: ['completed', 1, 1], guarded: ['completed', 1, 1] },
   { fault: 'lost-result', maxWrites: 2, naive: ['completed', 2, 2], guarded: ['completed', 1, 1] },

@@ -2,11 +2,11 @@
 title: PostgreSQL 深度
 ---
 
-# PostgreSQL 深度（vs MySQL 决策、2026 必备）
+# PostgreSQL 深度（vs MySQL 决策）
 
-<span class="dig-tag dig-tag--category">关系型数据库</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
+<span class="dig-tag dig-tag--category">关系型数据库</span> <span class="dig-tag dig-tag--medium">中级</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **2026 PostgreSQL 已是大多数新项目首选**——不是因为 MySQL 不好，而是 **PG 的扩展生态（pgvector / TimescaleDB / PostGIS / FDW）让"一个 PG 解决 80% 数据需求"**。能讲清"**MVCC 实现差异（in-place vs append-only）**"、"**JSONB 怎么替代 MongoDB**"、"**PG 17 新特性**" 立刻区分中/高级。
 :::
 

@@ -84,8 +84,9 @@ Spring 不是一个框架，而是一个**生态系统**。理解各模块的关
 
 | 框架 | 核心思想 | 数据流 | 适合场景 |
 |------|---------|--------|---------|
-| **React** | UI = f(state)，组件化 + 虚拟 DOM | 单向数据流（state → view） | 灵活选型、生态丰富、中小到大型项目 |
-| **Angular** | 全功能框架、依赖注入、TypeScript 优先 | 双向绑定 + RxJS | 大型企业级应用、团队规范统一 |
+| **React** | UI = f(state)，组件化 + Fiber 虚拟 DOM | 单向数据流（state → view） | 灵活选型、生态丰富、中小到大型项目 |
+| **Vue 3** | Proxy 细粒度响应式 + 编译期 PatchFlags 优化 | 单向数据流 + 双向语法糖 | 渐进式落地、开发效率高、中后台与全栈应用 |
+| **Angular** | 全功能框架、依赖注入、TypeScript 优先 | 双向绑定 + Signals / RxJS | 大型企业级应用、团队规范统一 |
 
 **前端框架的共同核心问题：**
 1. **组件化**——如何拆分和复用 UI
@@ -214,15 +215,22 @@ Spring 面试最爱问"XX 什么时候会失效"。理解失效原因就是理�
 | AOP 与拦截机制 | 中间件 / 过滤器 / 代理 / Source Generator | 🔥🔥 | [AOP 与拦截](./asp-net-core/aop-and-interception) |
 | 请求管道与鉴权 | Middleware、路由、Controller vs Minimal API、认证授权 | 🔥🔥 | [请求管道](./asp-net-core/request-pipeline) |
 
+### Python / Go 后端框架
+
+| 类别 | 核心内容 | 详细页面 |
+|------|---------|---------|
+| Python FastAPI 与 Go Gin/gRPC | ASGI 事件循环阻塞陷阱、Pydantic v2、Gin 洋葱中间件、`context` 取消与优雅停机、AI 流式接口 | [Python / Go 后端实践](./python-go-backend) |
+
 ### 前端：基础与主流框架
 
-| 类别 | 核心内容 | 面试频率 | 详细页面 |
-|------|---------|---------|---------|
-| JavaScript 核心与异步机制 | 执行上下文、闭包、原型链、`this`、事件循环与并发调度器 | 🔥🔥🔥 | [JavaScript 核心与异步机制](./javascript-core) |
-| 浏览器渲染、缓存与安全性能 | 渲染流水线、HTTP 缓存、CORS/Cookie/XSS/CSRF、Core Web Vitals | 🔥🔥🔥 | [浏览器渲染、缓存与安全性能](./browser-and-performance) |
-| TypeScript | 类型系统、infer/satisfies、5.x 新特性、Branded Types | 🔥🔥🔥 | [TypeScript](./typescript) |
-| React | 组件化、Hooks、虚拟 DOM、状态管理、RSC、React 19、微前端 | 🔥🔥🔥 | [React](./react) |
-| Angular | 模块化、依赖注入、RxJS、变更检测、Signals、Zoneless | 🔥🔥 | [Angular](./angular) |
+| 类别 | 核心内容 | 详细页面 |
+|------|---------|---------|
+| JavaScript 核心与异步机制 | 执行上下文、闭包、原型链、`this`、事件循环与并发调度器 | [JavaScript 核心与异步机制](./javascript-core) |
+| 浏览器渲染、缓存与安全性能 | 渲染流水线、HTTP 缓存、CORS/Cookie/XSS/CSRF、Core Web Vitals | [浏览器渲染、缓存与安全性能](./browser-and-performance) |
+| TypeScript | 类型系统、infer/satisfies、5.x 新特性、Branded Types | [TypeScript](./typescript) |
+| React | 组件化、Hooks、Fiber 虚拟 DOM、状态管理、RSC、React 19、微前端 | [React](./react) |
+| Vue 3 | Proxy 响应式、`track`/`trigger`、PatchFlags 与 Block Tree、LIS Diff、与 React 选型对比 | [Vue 3 核心原理与选型](./vue3) |
+| Angular | 模块化、依赖注入、RxJS、变更检测、Signals、Zoneless | [Angular](./angular) |
 
 ---
 

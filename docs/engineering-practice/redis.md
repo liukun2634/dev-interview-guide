@@ -52,14 +52,16 @@ Redis 是以内存为主要工作集的键值存储，常规命令执行以串�
 
 ### 持久化和复制分别挡住哪一种故障？
 
-```text
-主节点执行 SET，并返回 OK
-    -> 异步传播到副本
-    -> AOF 缓冲写入操作系统
-    -> 根据策略 fsync 到持久化介质
+```mermaid
+flowchart LR
+    Client["客户端写入<br/>SET k v"] -->|"1. 主内存写入后即返回 OK"| Master["主节点 (Master)<br/>单线程串行执行命令"]
+    Master -->|"2. 异步复制流<br/>(写入 repl_backlog)"| Replica["副本节点 (Replica)<br/>断线用 PSYNC 增量/全量同步"]
+    Master -->|"3. 写入 AOF 缓冲"| OSBuf["OS Page Cache"]
+    OSBuf -->|"4. 按 appendfsync 策略刷盘<br/>(always / everysec / no)"| Disk["持久化磁盘<br/>AOF / RDB (fork+COW)"]
+    Sentinel["Sentinel 集群<br/>quorum 判定客观下线<br/>多数派授权故障转移"] -.->|"主宕机时提升最新副本<br/>未同步的已确认写可能丢失"| Replica
 ```
 
-这是不同里程碑的示意，不表示所有配置都遵循相同返回时序。必须问清“成功”是主内存接受、副本接收，还是磁盘确认。
+上图展示了命令确认、异步复制、磁盘落盘与故障转移四条独立边界，不表示所有配置都遵循相同返回时序。必须问清“成功”是主内存接受、副本接收，还是磁盘确认。
 
 1. **`appendfsync always/everysec/no`**：在延迟与数据丢失窗口间取舍；`no` 交给操作系统刷盘。`everysec` 的约 1 秒只描述典型预期，磁盘阻塞、系统故障和相关配置会改变结果。
 2. **fork 与 COW**：生成 RDB/AOF 重写子进程时有 fork 暂停，父进程继续写会复制被修改的内存页。高写入期可能产生明显额外内存与 I/O 压力，不能把 `maxmemory` 设成机器全部内存。
@@ -122,12 +124,22 @@ Lua 比较随机 token 再删除，只能防 A 误删 B 的锁，不能防 A 继
 
 **为什么需要二级缓存？** 本地命中可省去网络、协议和序列化成本，适合热点集中的可缓存读。实际收益取决于对象大小、访问分布和一致性要求，不能用一次 CPU 内存访问的纳秒延迟代替整个本地缓存调用时间，也不能预先保证 99% 命中率。
 
-```
-请求 → L1 本地缓存（Caffeine） ──命中→ 返回（< 1μs）
-          ↓ miss
-       L2 Redis ──命中→ 回填 L1 → 返回（~1ms）
-          ↓ miss
-       DB → 回填 L2 + L1 → 返回
+```mermaid
+flowchart TD
+    subgraph ReadPath["读路径（多级回源与逐层回填）"]
+        Req["读请求"] --> L1{"L1 Caffeine 本地缓存<br/>进程内命中?"}
+        L1 -->|"命中 (亚微秒级)"| Ret1["直接返回"]
+        L1 -->|"Miss"| L2{"L2 Redis 集群<br/>命中?"}
+        L2 -->|"命中 (~ms 级)"| Fill1["回填 L1 后返回"]
+        L2 -->|"Miss"| DBRead["查权威 DB<br/>回填 L2 + L1 (有界回源)"]
+    end
+
+    subgraph WritePath["写路径（事务提交后可靠失效）"]
+        Tx["同一 DB 事务<br/>更新业务表 + 写 Outbox 事件(id, version)"] -->|"Commit 成功"| Relay["Outbox 派发器 / CDC<br/>失败自动重试"]
+        Relay -->|"1. 删远端缓存"| DelL2["DEL L2 Redis Key"]
+        Relay -->|"2. 发布失效广播"| PubSub["Redis Pub/Sub / MQ"]
+        PubSub -->|"在线节点清理 L1"| EvictL1["各应用节点清本地 L1<br/>断线重连清缓存 + 短 TTL 兜底"]
+    end
 ```
 
 #### 典型实现：Spring + Caffeine + Redis

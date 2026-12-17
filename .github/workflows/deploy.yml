@@ -29,11 +29,17 @@ jobs:
           node-version: 20
           cache: npm
 
+      - name: Setup Java (for algorithm example checks)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - name: Install dependencies
         run: npm ci
 
-      - name: Build
-        run: npm run docs:check
+      - name: Build and verify
+        run: npm run docs:check:all
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3

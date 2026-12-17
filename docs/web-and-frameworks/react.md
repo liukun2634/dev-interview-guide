@@ -168,10 +168,31 @@ const list = items.map(item => (
 React 16 引入 Fiber 重写了协调（Reconciliation）引擎：
 
 - **旧架构（Stack Reconciler）**：递归处理，一旦开始不可中断，大树更新会阻塞主线程
-- **Fiber 架构**：将渲染工作拆成小单元（fiber 节点），利用浏览器空闲时间（`requestIdleCallback` 思想）分片执行，支持**中断、恢复、优先级调度**
-- 分两个阶段：
-  - **Render 阶段**（可中断）：构建 Fiber 树，计算变更
-  - **Commit 阶段**（不可中断）：将变更一次性应用到真实 DOM
+- **Fiber 架构**：将渲染工作拆成小单元（Fiber 节点，通过 `child`/`sibling`/`return` 链表连接），结合 Scheduler 优先级车道（Lanes）与时间切片分片执行，支持**中断、恢复、放弃过期渲染**
+- 分两个阶段：**Render 阶段**（纯计算、可中断）与 **Commit 阶段**（同步应用 DOM 变更、不可中断）
+
+```mermaid
+flowchart TD
+    Trigger["状态更新触发<br/>setState / props / context / startTransition"] --> Sched["Scheduler 优先级调度 (Lanes)<br/>离散交互 > 连续输入 > Transition 并发低优"]
+
+    subgraph RenderPhase["Render 阶段（可中断 / 时间切片 / 纯函数计算）"]
+        WIP["构建 workInProgress Fiber 树<br/>(与当前 current 树双缓存对比)"] --> Diff["beginWork / Diff 协调<br/>同层比较 + type 复用 + key 匹配"]
+        Diff --> Flags["completeWork 收集副作用标记<br/>(Placement / Update / Deletion)"]
+        Flags -->|"帧预算用尽或高优任务抢占"| Yield["让出主线程给浏览器响应输入/绘制<br/>稍后恢复或重算"]
+        Yield -.-> WIP
+    end
+
+    Sched --> WIP
+
+    subgraph CommitPhase["Commit 阶段（同步执行 / 不可中断）"]
+        Before["1. BeforeMutation<br/>读取变更前 DOM 快照"] --> Mut["2. Mutation<br/>批量执行真实 DOM 增删改 + 切换 root.current 指针"]
+        Mut --> Layout["3. Layout<br/>同步执行 useLayoutEffect / ref 绑定"]
+    end
+
+    Flags -->|"整棵 workInProgress 树就绪"| Before
+    Layout --> Paint["浏览器 Layout / Paint 绘制画面"]
+    Paint --> Passive["异步执行 useEffect (Passive Effects)"]
+```
 
 ---
 
@@ -607,10 +628,11 @@ export default function NewPostPage() {
 
 #### RSC 边界规则（最常踩的坑）
 
-```
-Server Component ─可以引入→ Client Component （会被打包到 bundle）
-Client Component ─不能引入→ Server Component （编译报错）
-Client Component ─可以接收 RSC 渲染结果作为 children/props
+```mermaid
+flowchart LR
+    SC["Server Component<br/>服务端渲染, 可直连 DB, 不进客户端 Bundle"] -->|"允许直接 import"| CC["Client Component ('use client')<br/>打包进客户端 Bundle, 支持 Hooks 与事件"]
+    SC -->|"作为 children / props 插槽传入<br/>(仅传递序列化 RSC Payload)"| CC
+    CC -.->|"禁止直接 import (编译报错)"| SC
 ```
 
 错误示例（最常见）：

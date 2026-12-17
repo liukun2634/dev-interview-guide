@@ -6,7 +6,7 @@ title: CPU / 内存 100% 排查实战
 
 <span class="dig-tag dig-tag--category">性能排查</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **面试 Top 真题**："生产 CPU / 内存飙到 100%，怎么排查？"——能在 30 秒内说出 **3 层 SOP（系统 → Java → AKS）+ 6 个核心命令** 立刻区分中/高级。不光会用 `top`，还要会**用 jstack 定位热点线程**、**用 kubectl describe 看 OOMKilled**、**用 Azure Monitor 看 Node Pool 资源压力**。
 :::
 
@@ -497,7 +497,7 @@ kubectl get pod my-pod -o jsonpath='{.status.containerStatuses[0].lastState.term
 
 > **注意**：退出码 `137`（`128 + 9`）只表示进程收到了 `SIGKILL` 被强杀，可能由 **cgroup OOMKilled**、**liveness/startup probe 失败或优雅终止超时（`terminationGracePeriodSeconds` 到期）被 kubelet 强杀**、**节点内存驱逐**或**外部手工 `kill -9`** 引起，必须结合 `lastState.terminated.reason`（是否为 `OOMKilled`）与宿主机 `dmesg` 日志确认，不可直接等同于 OOM。
 
-详见 [K8s — Pod 故障 5 大模式](./kubernetes#pod-故障-5-大模式速查)。
+详见 [K8s — Pod 故障 5 大模式](./kubernetes-operations#pod-故障-5-大模式速查)。
 
 #### 第 4 步：Azure Monitor Container Insights
 

@@ -6,7 +6,7 @@ title: 容器隔离原理（Namespace + cgroup）
 
 <span class="dig-tag dig-tag--category">操作系统</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **"容器不是虚拟机"**——容器就是**带了 Namespace + cgroup + chroot 的普通 Linux 进程**。Docker / Containerd / K8s 都基于这套 Linux 内核机制。2026 面试**必问**："Docker 怎么实现隔离？" 能讲清 **6 种 Namespace + cgroup v2 + Capabilities + seccomp** 四件套，立刻区分初/中/高级工程师。
 :::
 
@@ -210,7 +210,7 @@ securityContext:
     type: RuntimeDefault
 ```
 
-详见 [K8s — Pod Security Standards](../engineering-practice/kubernetes#pod-安全标准-pss-——-psp-的继任者)。
+详见 [K8s — Pod Security Standards](../engineering-practice/kubernetes-operations#pod-安全标准-pss-——-psp-的继任者)。
 
 ---
 
@@ -354,7 +354,7 @@ java \
   -jar app.jar
 ```
 
-详见 [K8s — Pod 故障 5 大模式 OOMKilled](../engineering-practice/kubernetes#pod-故障-5-大模式速查)。
+详见 [K8s — Pod 故障 5 大模式 OOMKilled](../engineering-practice/kubernetes-operations#pod-故障-5-大模式速查)。
 
 ### Go 容器感知演进
 

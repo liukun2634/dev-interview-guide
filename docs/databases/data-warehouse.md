@@ -6,7 +6,7 @@ title: 数据仓库与 Lakehouse
 
 <span class="dig-tag dig-tag--category">数据存储</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **数据仓库（DW）≠ 数据湖（Data Lake）≠ Lakehouse**。Snowflake / BigQuery / Databricks / Redshift / Azure Synapse 是 2026 OLAP / 数仓面试**必背**。能讲清三代演进、**存算分离架构**、**Snowflake Micro-partition**、**BigQuery Slot**、**Databricks Photon + Delta Lake**——立刻区分中/高级数据工程师。
 :::
 

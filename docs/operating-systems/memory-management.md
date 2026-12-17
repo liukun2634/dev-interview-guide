@@ -486,7 +486,7 @@ dmesg | grep -i "killed process"
 # Out of memory: Killed process 1234 (java) total-vm:8GB
 ```
 
-详见 [K8s — Pod 故障 5 大模式](../engineering-practice/kubernetes#pod-故障-5-大模式速查)。
+详见 [K8s — Pod 故障 5 大模式](../engineering-practice/kubernetes-operations#pod-故障-5-大模式速查)。
 
 ### Linux 性能排障证据链闭环：P99 飙升与容器偶发 OOM 实战
 

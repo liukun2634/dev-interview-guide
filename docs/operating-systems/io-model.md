@@ -40,29 +40,20 @@ I/O 模型描述了应用程序与操作系统之间进行数据读写时的交�
 
 调用 `aio_read()` 后立即返回，内核负责等待数据并完成拷贝，全部完成后通知应用。**两个阶段都不阻塞**。Linux 的 `io_uring`（5.1+）是目前最成熟的实现。
 
-#### 五种模型对比（ASCII 图）
+#### 五种模型对比
 
-```
-                  数据准备阶段        数据拷贝阶段
-                 ┌─────────────┐    ┌─────────────┐
-阻塞 I/O        │   阻塞等待   │    │   阻塞拷贝   │
-                 └─────────────┘    └─────────────┘
+```mermaid
+flowchart LR
+    subgraph Sync["同步 I/O（数据拷贝阶段均由调用线程阻塞完成）"]
+        BIO["阻塞 I/O (BIO)<br/>准备: 阻塞等待 → 拷贝: 阻塞拷贝"]
+        NIO["非阻塞 I/O (NIO)<br/>准备: 轮询 EAGAIN → 拷贝: 阻塞拷贝"]
+        MUX["I/O 多路复用 (select/poll/epoll)<br/>准备: 阻塞在 epoll_wait (O(k) 就绪链表) → 拷贝: 阻塞拷贝"]
+        SIG["信号驱动 I/O (SIGIO)<br/>准备: 非阻塞信号通知 → 拷贝: 阻塞拷贝"]
+    end
 
-                 ┌─────────────┐    ┌─────────────┐
-非阻塞 I/O      │ 轮询/EAGAIN  │    │   阻塞拷贝   │
-                 └─────────────┘    └─────────────┘
-
-                 ┌─────────────┐    ┌─────────────┐
-I/O 多路复用    │ 阻塞在select │    │   阻塞拷贝   │
-                 └─────────────┘    └─────────────┘
-
-                 ┌─────────────┐    ┌─────────────┐
-信号驱动 I/O    │ 非阻塞(信号) │    │   阻塞拷贝   │
-                 └─────────────┘    └─────────────┘
-
-                 ┌─────────────┐    ┌─────────────┐
-异步 I/O        │    非阻塞    │    │    非阻塞    │
-                 └─────────────┘    └─────────────┘
+    subgraph Async["真正异步 I/O（两阶段均由内核完成，调用线程不阻塞）"]
+        AIO["异步 I/O (io_uring / AIO)<br/>准备: 内核异步等待 → 拷贝: 内核完成并写入 CQE"]
+    end
 ```
 
 #### 同步 vs 异步的本质区别
@@ -214,43 +205,40 @@ epoll 的核心优势建立在**“连接多、活跃少、fd 集合相对稳定
 
 ### 4. 零拷贝（Zero-Copy）
 
-#### 传统 I/O（以读文件发送到网络为例）
+```mermaid
+flowchart LR
+    subgraph Trad["传统 read + write（4 次拷贝: 2 DMA + 2 CPU，4 次切换）"]
+        T1["磁盘"] -->|"DMA"| T2["内核 Page Cache"]
+        T2 -->|"CPU 拷贝 (read)"| T3["用户缓冲区"]
+        T3 -->|"CPU 拷贝 (write)"| T4["Socket 发送缓冲"]
+        T4 -->|"DMA"| T5["网卡 NIC"]
+    end
 
+    subgraph Mmap["mmap + write（3 次拷贝: 2 DMA + 1 CPU，4 次切换）"]
+        M1["磁盘"] -->|"DMA"| M2["Page Cache ↔ 用户态共享映射"]
+        M2 -->|"CPU 拷贝 (write)"| M3["Socket 发送缓冲"]
+        M3 -->|"DMA"| M4["网卡 NIC"]
+    end
+
+    subgraph Sendfile["sendfile + DMA Gather（2 次拷贝: 2 DMA + 0 CPU，2 次切换）"]
+        S1["磁盘"] -->|"DMA"| S2["内核 Page Cache"]
+        S2 -->|"仅传描述符(地址+长度)给 Socket"| S3["DMA Gather 直传网卡 NIC"]
+    end
+
+    subgraph Uring["io_uring 异步环（批量提交 + 内核异步完成）"]
+        U1["用户态写 SQE / 读 CQE"] <-->|"mmap 无锁共享 SQ/CQ 双环"| U2["内核异步执行 (可选 SQPOLL / SEND_ZC)"]
+    end
 ```
-磁盘 → (DMA拷贝) → 内核读缓冲区
-     → (CPU拷贝) → 用户缓冲区       ← read() 返回，上下文切换 ×2
-     → (CPU拷贝) → Socket 发送缓冲区
-     → (DMA拷贝) → 网卡             ← write() 返回，上下文切换 ×2
 
-共 4 次拷贝（2 次 CPU 拷贝 + 2 次 DMA 拷贝），4 次上下文切换
-```
-
-#### mmap + write（3 次拷贝）
+#### 传统 I/O vs mmap vs sendfile 核心调用
 
 ```c
-void *buf = mmap(fd, ...);   // 内核读缓冲区映射到用户空间（省去一次 CPU 拷贝）
+// mmap + write：内核读缓冲区映射到用户空间（省去一次 CPU 拷贝）
+void *buf = mmap(fd, ...);
 write(socket_fd, buf, len);
-```
 
-```
-磁盘 → (DMA拷贝) → 内核读缓冲区（与用户空间共享映射）
-     → (CPU拷贝) → Socket 发送缓冲区
-     → (DMA拷贝) → 网卡
-
-共 3 次拷贝，4 次上下文切换
-```
-
-#### sendfile（2 次拷贝，Linux 2.4+ 支持 DMA gather）
-
-```c
+// sendfile（Linux 2.4+ 配合网卡 DMA scatter-gather，0 次 CPU 拷贝）
 sendfile(socket_fd, file_fd, offset, count);
-```
-
-```
-磁盘 → (DMA拷贝) → 内核读缓冲区
-     → (DMA gather拷贝) → 网卡    ← 内核直接将 fd 引用发给网卡，无需 CPU 参与
-
-共 2 次拷贝（均为 DMA），2 次上下文切换（无 CPU 拷贝）
 ```
 
 #### 零拷贝对比表

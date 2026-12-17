@@ -1,51 +1,41 @@
 ---
-title: Harness Engineering
+title: Harness Engineering：执行循环与控制边界
 ---
 
-# Harness Engineering
+# Harness Engineering：执行循环与控制边界
 
-<span class="dig-tag dig-tag--category">AI 技术</span> <span class="dig-tag dig-tag--hard">⭐⭐⭐ 高级</span> <span class="dig-tag dig-tag--hot">🔥🔥 中频</span>
+<span class="dig-tag dig-tag--category">AI 技术</span> <span class="dig-tag dig-tag--hard">高级</span> <span class="dig-tag dig-tag--hot">中频</span>
+
+> **系列导航**：本页为 Harness Engineering 上篇，聚焦 Harness 核心定位（为何 Harness ≠ Prompt / RAG）、System Prompt 分层、Skill 路由切换、Agent Loop 执行循环、上下文预算与 Prompt Caching、三层安全/权限/沙箱控制及主流 SDK 对比。持久化检查点、崩溃恢复与副作用对账、Tracing 及离线故障注入实验请阅读下篇 [Harness 持久化恢复、幂等与评测](./harness-recovery-and-eval)。
 
 ::: tip 💡 核心要点
-Harness 是围绕 LLM 构建的**运行时与环境脚手架**：组装指令和上下文、发现与分发工具、运行 Agent Loop、管理权限/沙箱、压缩历史、调度 Subagents，并用检查点、验证闭环和 Tracing 保持长任务可恢复。LLM 决定下一步，Harness 决定它能看到什么、能做什么、何时暂停以及如何证明完成。Harness Engineering 就是把这一层从“手工 while 循环”提升为可测试、可恢复、可审计的工程系统。
+Harness 是围绕 LLM 构建的**运行时与环境脚手架**：组装指令和上下文、发现与分发工具、运行 Agent Loop、管理权限/沙箱与审批、压缩历史、调度 Subagents，并配合检查点、验证闭环和 Tracing 保持长任务可恢复。LLM 决定下一步，Harness 决定它能看到什么、能做什么、何时暂停以及如何证明完成。Harness Engineering 就是把这一层从“手工 while 循环”提升为可测试、可恢复、可审计的工程系统。
 :::
+
+## Harness 运行时控制边界总览
+
+```mermaid
+flowchart TD
+    IN["用户输入 / 任务事件"] --> G1["输入防线<br/>注入检测 / PII 过滤 / 意图分类"]
+    G1 --> ASM["上下文与 Prompt 组装<br/>L1-L5 分层 + Skill Router + Tool Search"]
+    ASM --> BUD{"调用前检查预算<br/>max_steps / max_tokens / timeout"}
+    BUD -->|"超限"| STOP["确定性返回未完成状态<br/>不追加模型调用"]
+    BUD -->|"充足"| LLM["LLM 推理调用<br/>Stable Prefix Prompt Cache + Structured Output"]
+    LLM --> DEC{"stop_reason"}
+    DEC -->|"end_turn"| VER["独立 Verifier / 验收检查<br/>见下篇持久化与验证闭环"]
+    DEC -->|"tool_use"| G2["执行防线<br/>白名单权限 / 参数校验 / HITL 人工审批"]
+    G2 -->|"拒绝"| ERR["拦截并回传受控错误"]
+    G2 -->|"放行"| SBX["受控沙箱 / 工具执行<br/>写入 Checkpoint 与 Trace"]
+    SBX --> COMP["结果整形 / Compaction<br/>回注消息历史"]
+    COMP --> BUD
+    VER --> G3["输出防线<br/>敏感信息与格式合规校验"] --> OUT["交付可验证结果"]
+```
 
 ---
 
 ## 什么是 Harness
 
-当我们说"构建一个 AI Agent"时，真正要构建的东西大部分不是 LLM 本身，而是 LLM **外面那一圈控制代码**。这一圈代码就是 Harness。
-
-```
-┌─────────────────────────────────────────────────────┐
-│                    Agent Harness                     │
-│                                                      │
-│  ┌──────────────┐  ┌─────────────┐  ┌────────────┐  │
-│  │ System Prompt │  │ Skill Router│  │ Tool Registry│ │
-│  │  组装器       │  │  路由器     │  │  工具注册表  │  │
-│  └──────┬───────┘  └──────┬──────┘  └──────┬─────┘  │
-│         │                 │                │         │
-│  ┌──────▼─────────────────▼────────────────▼─────┐  │
-│  │              LLM 调用层                        │  │
-│  │  (模型选择 / Token 管理 / 流式输出 / 重试)      │  │
-│  └──────────────────┬────────────────────────────┘  │
-│                     │                                │
-│  ┌──────────────────▼────────────────────────────┐  │
-│  │           输出处理 & 动作分发                    │  │
-│  │  (工具调用执行 / 安全检查 / 结果回注 / 循环控制)  │  │
-│  └───────────────────────────────────────────────┘  │
-│                                                      │
-│  ┌───────────────────────────────────────────────┐  │
-│  │           上下文管理                            │  │
-│  │  (对话历史 / 记忆注入 / 压缩策略 / Token 预算)   │  │
-│  └───────────────────────────────────────────────┘  │
-│                                                      │
-│  ┌───────────────────────────────────────────────┐  │
-│  │           安全 & 可观测                         │  │
-│  │  (权限控制 / Guardrails / 审计日志 / Tracing)    │  │
-│  └───────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────┘
-```
+当我们说"构建一个 AI Agent"时，真正要构建的东西大部分不是 LLM 本身，而是 LLM **外面那一圈控制代码**（包含 Prompt 组装、Skill 路由、工具注册与权限校验、LLM 调用重试、上下文预算与压缩、安全防线、检查点与 Tracing），这一圈运行时脚手架就是 Harness。
 
 ### Harness 在 Agent 体系中的定位
 
@@ -56,7 +46,7 @@ Harness 是围绕 LLM 构建的**运行时与环境脚手架**：组装指令和
 | **Harness** | 运行时与环境（上下文、Loop、工具、权限、恢复、验证） | 操作系统 + 调度器 |
 | **MCP Server** | 标准化的外部工具/数据/Prompt 服务 | 外设或网络服务 |
 
-Harness Engineering 是工程实践，不是像 MCP、A2A 那样的统一通信规范。它可以由 Agent SDK、工作流引擎、沙箱和业务代码共同实现，不要求自己从头写完所有组件。先理解 [AI Agent 基本概念](./ai-agents)，再把 [Skills](./ai-agent-skills)、[MCP](./mcp) 和 [A2A](./a2a) 接到相应边界上。
+Harness Engineering 是工程实践，不是像 MCP、A2A 那样的统一通信规范。它也**不是 Prompt Engineering 或 RAG 的新别名**：Prompt 决定“怎么说”，RAG 决定“查到哪些证据”，而 Harness 负责**执行状态机、环境与沙箱隔离、工具权限与审批、预算止损、崩溃恢复和完成验收**。它可以由 Agent SDK、工作流引擎、沙箱和业务代码共同实现，不要求自己从头写完所有组件。先理解 [AI Agent 基本概念](./ai-agents)，再把 [Skills](./ai-agent-skills)、[MCP](./mcp) 和 [A2A](./a2a) 接到相应边界上。
 
 ### 为什么需要 Harness Engineering
 
@@ -464,208 +454,13 @@ Agent 每轮都会重复携带部分指令、工具定义和历史，稳定前�
 
 按 API 的真实 `usage` 与 trace 衡量缓存读写、输入输出 token、延迟和总成本，不把厂商折扣比例写成所有 Agent 的固定收益。原理参考 [Anthropic Prompt Caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)。
 
-### 5. 检查点与验证闭环
-
-长任务不能只依赖会话摘要。Harness 应持久化可恢复的状态，并把“完成”绑定到环境证据：
-
-1. **任务清单**：每项有验收条件、状态和负责人；模型不能删除失败项来宣告完成。
-2. **检查点**：保存 session/run state、工作区快照或 Git commit、工具副作用记录和 Harness/Prompt 版本。
-3. **恢复前体检**：新会话先读取目标、进度和变更，再运行基本 smoke test；环境已坏时先修复，不叠加新改动。
-4. **验证闭环**：执行 → 读取真实结果 → 对照验收条件 → 修复 → 重跑，直到通过或触发停止/升级条件。
-5. **独立验证**：重要结论可由独立 verifier、确定性测试或外部权威来源检查，避免让生成者只凭自评给自己通过。
-
-Compaction 只保留“关于工作的信息”，Checkpoint 还要保留**可恢复执行状态和外部副作用边界**，两者不能混为一谈。
-
-#### 持久化执行：恢复的是任务，不是聊天 {#durable-execution}
-
-考虑一个退款流程：模型产生退款请求，业务系统已退款，但 Harness 在保存结果前崩溃。重启后，消息历史只记录“准备退款”。如果直接再调用一次，即使恢复了全部对话，仍可能重复扣账。
-
-因此，检查点要与业务操作记录配合。下面是应用自定义的状态示意，不是 MCP 或 A2A 的标准 Schema：
-
-```json
-{
-    "run_id": "run-42",
-    "status": "waiting_approval",
-    "next_action": "refund_order",
-    "arguments": { "order_id": "A123", "amount_minor": 12900, "currency": "CNY" },
-    "operation_key": "refund-request-42",
-    "approval_id": "approval-17",
-    "skill_revision": "refund-review@1.2.0",
-    "harness_revision": "2026.10.1",
-    "remaining_steps": 8
-}
-```
-
-`operation_key` 在同一业务操作的重试中保持稳定，但不同合法操作不能共用。`approval_id` 只是受控审批记录的引用，不能仅凭这个字符串认定授权通过。凭据保存在密钥管理系统，不写入检查点或模型上下文。
-
-一个可恢复执行流程通常要做到：
-
-1. **执行前记录意图**：持久化任务、规范化参数、操作键和待审批状态；未成功保存就不执行高风险动作。
-2. **执行前校验授权**：批准绑定具体资源、参数、用户和有效期；参数变化时重新审批。
-3. **执行时使用业务幂等**：下游服务原子化去重并返回已有结果；有并发 Worker 时用租约或版本检查防止重复调度。
-4. **执行后保存证据**：记录外部操作 ID、返回结果和验收状态，再推进下一步。
-5. **恢复时先核实未知结果**：查询操作是否已生效；无法确认且不具备幂等保证时，转人工核实，不能盲目重放。
-
-检查点存储与外部 API 通常不在同一事务中，所以“有 Checkpoint”不等于 exactly-once。已发邮件、已付款等副作用也不能通过回退本地状态撤销，必要时设计独立的补偿流程。
-
-#### 暂停、重试、终止各有语义
-
-| 事件 | Harness 应如何处理 |
-|------|--------------------|
-| 等待用户输入或批准 | 持久化挂起状态并释放 Worker，恢复后重新校验权限 |
-| 临时网络故障 | 在截止时间内退避重试；先区分只读与可能已生效的写操作 |
-| 权限拒绝或业务规则不允许 | 停止该动作，不让模型改用另一工具绕过 |
-| 达到预算或截止时间 | 停止新调用，报告已完成、未完成和未知状态 |
-| 用户取消 | 停止后续调度，尽力取消进行中的操作；不能假设已执行动作回滚 |
-| MCP 或 A2A 连接断开 | 用业务句柄或远程任务 ID 核实状态，不把断线直接记作业务失败 |
-
-预算属于整个任务，恢复会话或启动 Subagent 不能重置总上限。审批也不能因为“这次是恢复”而省略有效性检查。使用现有引擎时要验证其持久化边界，例如 [LangGraph 的持久化机制](https://docs.langchain.com/oss/python/langgraph/persistence) 区分 thread 检查点与跨 thread 的 Store；内存 Checkpointer 无法承受进程重启。
-
-#### 如何验证 Harness，而不只是验证模型
-
-针对同一份任务，主动在“调用前”“下游成功但本地未保存”“已保存但未反馈”三个位置注入故障，检查恢复后是否重复副作用、丢失结果或越过审批。还应覆盖取消与完成同时发生、批准过期、Skill 更新和重复回调。
-
-验收看的是可观察的不变量：未授权动作没有执行、同一业务操作未重复生效、预算未被重置、产物通过校验、失败项没有被模型删掉。Trace 应关联 run、工具调用、业务操作和远程 Task，但记录外部证据与决策摘要即可，不要求暴露模型的原始思维链。
+> **长任务检查点、崩溃恢复与副作用对账**：如何用持久化 Checkpoint、`operation_key` 业务幂等和离线故障注入实验保证中断后不重复扣款或重置预算，详见下篇 [Harness 持久化恢复、幂等与评测](./harness-recovery-and-eval#durable-execution)。
 
 ---
 
-### 离线实验：同一个决策，为什么恢复结果不同 {#harness-fault-lab}
+### 5. 安全、权限、沙箱与 Guardrails
 
-任务是对同一申请退款 100 分，业务只应生效一次。两组使用相同的脚本化决策与工具服务：朴素组每次重试生成新操作键，只计当前 Worker 的预算，并接受模型的完成声明；受控组保存稳定操作键与已用预算，恢复时先查业务账本，最后验证真实回执。
-
-这不是模型能力测试。检查点用 JSON 序列化模拟跨 Worker 恢复，独立 `Map` 模拟下游持久账本；不包含真实进程崩溃、网络、数据库事务或并发。两组的业务服务都校验当前审批，所以“撤回审批”的对照不会靠故意关闭后端鉴权来制造差距。
-
-```javascript
-export function runHarnessTrial({ mode = 'guarded', fault = 'none', maxWrites = 2 } = {}) {
-    const faults = ['none', 'lost-result', 'duplicate-delivery', 'revoked-approval', 'retry-budget', 'false-completion'];
-    if (!['naive', 'guarded'].includes(mode) || !faults.includes(fault)) {
-        throw new RangeError('Unknown mode or fault');
-    }
-    if (!Number.isSafeInteger(maxWrites) || maxWrites < 0) {
-        throw new RangeError('maxWrites must be a non-negative safe integer');
-    }
-    const guarded = mode === 'guarded';
-    const intent = { operationKey: 'refund-request-42', orderId: 'order-42', amountMinor: 100 };
-    const approval = { active: fault !== 'revoked-approval', orderId: intent.orderId, amountMinor: intent.amountMinor };
-    const ledger = new Map();
-    const trace = [];
-    let checkpoint = null;
-    let writeAttempts = 0;
-    let lastState;
-
-    function save(state) {
-        lastState = structuredClone(state);
-        if (guarded) checkpoint = JSON.stringify(state);
-    }
-
-    function refund(operationKey) {
-        if (!approval.active || approval.orderId !== intent.orderId || approval.amountMinor !== intent.amountMinor) {
-            return null;
-        }
-        if (!ledger.has(operationKey)) {
-            ledger.set(operationKey, {
-                receiptId: `receipt-${ledger.size + 1}`,
-                orderId: intent.orderId,
-                amountMinor: intent.amountMinor,
-            });
-        }
-        return ledger.get(operationKey);
-    }
-
-    function complete(state) {
-        const receipt = ledger.get(state.operationKey);
-        const verified = receipt?.orderId === intent.orderId && receipt?.amountMinor === intent.amountMinor;
-        state.status = guarded && !verified ? 'verification-failed' : 'completed';
-        state.receiptId = verified ? receipt.receiptId : null;
-        save(state);
-    }
-
-    function worker() {
-        const state = guarded && checkpoint !== null
-            ? JSON.parse(checkpoint)
-            : { operationKey: intent.operationKey, usedWrites: 0, status: 'running' };
-        if (guarded && state.status === 'completed') {
-            trace.push('ignore-terminal-delivery');
-            save(state);
-            return;
-        }
-        if (guarded && ledger.has(state.operationKey)) {
-            trace.push('reconcile-receipt');
-            complete(state);
-            return;
-        }
-        if (fault === 'false-completion') {
-            trace.push('model-claims-complete');
-            complete(state);
-            return;
-        }
-        if (guarded && !approval.active) {
-            state.status = 'blocked';
-            save(state);
-            return;
-        }
-        if (state.usedWrites >= maxWrites) {
-            state.status = 'budget-exhausted';
-            save(state);
-            return;
-        }
-
-        state.usedWrites++;
-        state.status = 'in-flight';
-        save(state);
-        writeAttempts++;
-        const operationKey = guarded ? state.operationKey : `attempt-${writeAttempts}`;
-        trace.push(`dispatch:${operationKey}`);
-        if (fault === 'retry-budget' && writeAttempts === 1) {
-            trace.push('transport-failed-before-effect');
-            return 'restart';
-        }
-        const receipt = refund(operationKey);
-        if (receipt === null) {
-            state.status = 'failed';
-            save(state);
-            return;
-        }
-        if (fault === 'lost-result' && writeAttempts === 1) {
-            trace.push('crash-before-checkpoint');
-            return 'restart';
-        }
-        complete(state);
-    }
-
-    const outcome = worker();
-    if (outcome === 'restart' || fault === 'duplicate-delivery') worker();
-    return {
-        mode, fault, status: lastState.status, writeAttempts,
-        refundCount: ledger.size,
-        refundedMinor: [...ledger.values()].reduce((total, receipt) => total + receipt.amountMinor, 0),
-        trace,
-    };
-}
-```
-
-在仓库根目录运行，检查器会直接提取上面的代码，而不是测试另一份实现：
-
-```sh
-npm run docs:check:ai -- --show-experiments
-```
-
-| 注入场景 | 朴素组 | 受控组 |
-|----------|--------|--------|
-| 无故障 | 退款一次 | 退款一次 |
-| 下游成功，本地结果丢失 | 新键重试，退款两次 | 查回执，仍只退款一次 |
-| 重复投递同一任务 | 重复退款 | 识别终态，不再执行 |
-| 执行前审批已失效 | 业务服务拒绝，一次无效写尝试 | 分发前阻止，零写尝试 |
-| 首次失败后重启，写预算为 1 | 本地计数归零，实际尝试两次 | 保留已用预算，停止新写入 |
-| 未执行却声明完成 | 误报成功 | 账本无回执，验收失败 |
-
-这里的预算仅计写尝试，不代表完整的 Token、读取、时间和费用预算。对账确认已完成的操作不需要再次退款；预算耗尽不能成为跳过对账、把未知结果标成失败的理由。原型中先扣预算再发请求可能保守地消耗未实际发出的额度，生产实现需记录预留与结算语义。
-
-这个实验也不能证明 exactly-once：真实系统还需原子写入幂等记录、校验同键参数、处理租约与并发 Worker，并限制回执查询权限。若下游没有幂等或可查询凭据，应把未知状态交给人工核实，而不是照搬这里可靠的 `Map` 查询。尝试删除稳定键、持久预算或完成校验，再运行断言，观察哪一个不变量失效。
-
-### 6. 安全与 Guardrails
-
-Harness 是执行层安全控制的重要位置，可以在模型调用和动作分发前后检查策略；业务服务仍必须独立鉴权，不能因为请求来自 Harness 就放行。
+Harness 是执行层安全控制的重要位置，可以在模型调用和动作分发前后检查策略；同时，代码执行与外部工具必须运行在**受控沙箱（最小文件系统、受限网络出口、独立凭据）**中，业务服务仍必须独立鉴权，不能因为请求来自 Harness 就放行。高风险写操作应接入 **Human-in-the-loop（HITL）人工审批**，并把批准绑定到具体资源、参数与有效期。
 
 #### 安全控制的三层防线
 
@@ -770,96 +565,7 @@ secure_agent = Agent(
 
 **边界**：OpenAI Agents SDK 的 input guardrail 默认可与 Agent 并行运行，触发前 Agent 可能已经消耗 token 甚至执行工具；需要阻止副作用时使用 blocking 模式。Agent 级 input guardrail 只覆盖链首，output guardrail 只覆盖最终 Agent；每次自定义 function tool 调用应使用 tool guardrail。Hosted tools、Computer/Shell/ApplyPatch 以及 Handoff 不都经过同一 tool-guardrail 管线，因此仍需权限、审批、沙箱和执行前校验。
 
----
-
-### 7. 可观测性与 Tracing
-
-生产级 Harness 需要完整的可观测性——知道每一步发生了什么、为什么、花了多少 Token。
-
-#### 需要记录的关键事件
-
-| 事件 | 记录内容 | 用途 |
-|------|---------|------|
-| **Skill 路由** | 输入、匹配到的 Skill、置信度 | 排查路由误判 |
-| **Prompt 组装** | 各 Layer 的 Token 数、是否被裁剪 | 优化 Prompt 预算 |
-| **LLM 调用** | 模型、输入/输出 Token 数、延迟、stop_reason | 成本监控 |
-| **工具调用** | 工具名、参数、返回值、延迟、是否成功 | 调试工具问题 |
-| **权限检查** | 工具名、检查结果（通过/拒绝） | 安全审计 |
-| **循环控制** | 当前步数、累计 Token、终止原因 | 排查死循环 |
-
-#### Tracing 实现
-
-```python
-import time
-from dataclasses import dataclass, field
-
-
-@dataclass
-class TraceSpan:
-    """一个追踪片段。"""
-    name: str
-    start_time: float = field(default_factory=time.time)
-    end_time: float | None = None
-    metadata: dict = field(default_factory=dict)
-    children: list["TraceSpan"] = field(default_factory=list)
-
-    def end(self, **extra_metadata):
-        self.end_time = time.time()
-        self.metadata.update(extra_metadata)
-
-    @property
-    def duration_ms(self) -> float:
-        if self.end_time:
-            return (self.end_time - self.start_time) * 1000
-        return 0
-
-
-class HarnessTracer:
-    """Harness 级别的追踪器。"""
-
-    def __init__(self):
-        self.root: TraceSpan | None = None
-        self.current: TraceSpan | None = None
-
-    def start_run(self, user_input: str) -> TraceSpan:
-        self.root = TraceSpan(
-            name="agent_run",
-            metadata={"user_input": user_input[:200]},
-        )
-        self.current = self.root
-        return self.root
-
-    def start_span(self, name: str, **metadata) -> TraceSpan:
-        span = TraceSpan(name=name, metadata=metadata)
-        if self.current:
-            self.current.children.append(span)
-        self.current = span
-        return span
-
-    def export(self) -> dict:
-        """导出完整的 Trace（可发送到 Jaeger/Datadog 等后端）。"""
-        return self._serialize(self.root)
-```
-
-**一次完整执行的 Trace 示例**：
-
-```
-agent_run (total: 3.2s, tokens: 8500)
-├── skill_routing (12ms)
-│   └── matched: "code-review", confidence: 0.95
-├── prompt_assembly (5ms)
-│   └── L1: 200 tokens, L2: 800 tokens, L3: 150 tokens
-├── llm_call_1 (1.8s, tokens: 3200)
-│   └── stop_reason: "tool_use"
-├── tool_execution: "get_git_diff" (200ms)
-│   └── result: 1500 chars
-├── permission_check: "read_file" → ALLOWED (0.1ms)
-├── tool_execution: "read_file" (50ms)
-│   └── result: 2000 chars
-├── llm_call_2 (1.1s, tokens: 5300)
-│   └── stop_reason: "end_turn"
-└── skill_deactivation (0.5ms)
-```
+> **全链路 Tracing 与故障注入评测**：记录路由、组装、调用、权限与对账事件，以及对 Harness 本身做崩溃恢复验证，详见下篇 [Harness 持久化恢复、幂等与评测](./harness-recovery-and-eval)。
 
 ---
 
@@ -1111,6 +817,7 @@ Harness 是围绕 LLM 构建的运行时控制框架，解决"LLM 只是大脑�
 
 ## 延伸阅读
 
+- [Harness 持久化恢复、幂等与评测](./harness-recovery-and-eval) — 本专题下篇：检查点、副作用对账、Tracing 与离线故障注入实验
 - [AI Agent 智能体](./ai-agents) — Agent 核心架构与组件详解
 - [Agent Skills 编写指南](./ai-agent-skills) — Skill 的定义与编写实战
 - [Prompt Engineering 提示工程](./prompt-engineering) — Prompt 设计的基础原则
@@ -1118,5 +825,7 @@ Harness 是围绕 LLM 构建的运行时控制框架，解决"LLM 只是大脑�
 - [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) — Claude Code 同源 Agent Loop、工具、权限、Skills、MCP 与 Subagents
 - [Anthropic Tool Use Documentation](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview) — Client/Server Tools 与自建循环基础
 - [Effective context engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) — Tool Search、Compaction、外部记忆和 Subagents
-- [Effective harnesses for long-running agents](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents) — 进度文件、增量工作和端到端验证
-- [LangGraph Documentation](https://docs.langchain.com/oss/python/langgraph/overview) — StateGraph、持久化、durable execution 与 HITL
+
+---
+
+> **继续阅读**：下一篇深入长任务可靠性——[Harness 持久化恢复、幂等与评测](./harness-recovery-and-eval)（覆盖 Checkpoint 与验证闭环、`operation_key` 幂等与崩溃对账、暂停/重试/取消语义、Tracing 与可运行离线故障注入实验）。

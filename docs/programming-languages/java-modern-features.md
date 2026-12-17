@@ -221,7 +221,7 @@ ForkJoinPool customPool = new ForkJoinPool(20);
 customPool.submit(() -> list.parallelStream().forEach(this::callRemoteApi)).get();
 ```
 
-详见 [Java 并发 — ForkJoinPool 陷阱](./java-concurrency#forkjoinpool-cpu-密集型并行计算)。
+详见 [Java 并发 — ForkJoinPool 陷阱](./java-concurrency-tools#forkjoinpool-cpu-密集型并行计算)。
 
 #### Collectors 高频实战（必背）
 

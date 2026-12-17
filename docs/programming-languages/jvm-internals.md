@@ -29,16 +29,60 @@ title: JVM 深入
 
 ## 核心原理
 
+### JVM 运行时内存区域与执行引擎总览
+
+```mermaid
+flowchart TD
+    Bytecode[".class 字节码文件"] --> CL["类加载子系统<br/>Bootstrap / Platform / App ClassLoader"]
+
+    subgraph Shared["线程共享区（随 JVM 启停，GC 主战场）"]
+        Heap["堆 Heap (-Xms / -Xmx)<br/>新生代 (Eden / S0 / S1) + 老年代 (G1 Region)"]
+        Meta["元空间 Metaspace (本地内存)<br/>类元数据 / 运行时常量池 / 方法信息"]
+    end
+
+    subgraph Private["线程私有区（随线程创建销毁，无 GC）"]
+        Stack["虚拟机栈 VM Stack (-Xss)<br/>栈帧: 局部变量表 / 操作数栈 / 动态链接"]
+        Native["本地方法栈 Native Method Stack"]
+        PC["程序计数器 PC Register<br/>唯一不会 OOM 的区域"]
+    end
+
+    Direct["堆外直接内存 Direct Memory<br/>NIO DirectByteBuffer / Netty 池化内存"]
+
+    CL -->|"加载类元数据"| Meta
+    CL -->|"生成 java.lang.Class 对象"| Heap
+
+    subgraph Engine["执行引擎"]
+        Interp["字节码解释器<br/>启动快"]
+        JIT["JIT 编译器 (C1 / C2 分层编译)<br/>热点代码 → 机器码 + 逃逸分析"]
+        GC["垃圾收集器<br/>G1 / ZGC / Parallel"]
+    end
+
+    Shared <--> Engine
+    Private <--> Engine
+    GC -.->|"回收不可达对象"| Heap
+    GC -.->|"触发 Cleaner / PhantomReference"| Direct
+```
+
 ### 1. 类加载机制
 
-#### 类加载过程
+#### 类加载过程与双亲委派模型
 
-```
-加载      验证      准备      解析      初始化
-Loading → Verify → Prepare → Resolve → Initialize
-  ↑                                        ↑
-读取字节码                            执行 <clinit>，
-生成 Class 对象                       赋静态变量初始值
+```mermaid
+flowchart LR
+    subgraph Lifecycle["类加载 5 阶段"]
+        L1["1. 加载 Loading<br/>读取字节流 → 生成 Class 对象"] --> L2["2. 验证 Verify<br/>校验字节码安全与合法性"]
+        L2 --> L3["3. 准备 Prepare<br/>静态变量分配内存并赋零值"]
+        L3 --> L4["4. 解析 Resolve<br/>符号引用 → 直接引用"]
+        L4 --> L5["5. 初始化 Initialize<br/>执行 clinit(), 赋真实初值"]
+    end
+
+    subgraph Delegation["双亲委派与打破路径"]
+        App["Application ClassLoader<br/>(应用 classpath)"] -->|"1. 向上委派"| Ext["Platform / Ext ClassLoader<br/>(扩展类库)"]
+        Ext -->|"2. 向上委派"| Boot["Bootstrap ClassLoader<br/>(核心库 java.lang.*)"]
+        Boot -.->|"3. 父无法加载时向下回退"| Ext
+        Ext -.->|"4. 回退由子加载器加载"| App
+        Boot -.->|"打破委派: SPI (JDBC)<br/>经线程上下文类加载器加载实现类"| App
+    end
 ```
 
 各阶段职责：
@@ -63,20 +107,7 @@ Loading → Verify → Prepare → Resolve → Initialize
 
 #### 双亲委派模型
 
-```
-Application ClassLoader（用户类）
-        |  委托
-        v
-Extension/Platform ClassLoader（扩展类）
-        |  委托
-        v
-Bootstrap ClassLoader（核心类库）
-        |  加载失败时向下返回
-        v
-    由子加载器自己加载
-```
-
-**流程**：收到加载请求 → 先委托父加载器 → 父也委托其父 → 直到 Bootstrap → 若父无法加载再由自己尝试 → 都失败则抛 `ClassNotFoundException`。
+**流程**（见上方类加载与双亲委派图）：收到加载请求 → 先委托父加载器 → 父也委托其父 → 直到 Bootstrap → 若父无法加载再由自己尝试 → 都失败则抛 `ClassNotFoundException`。
 
 **好处**：
 - 防止核心类被覆盖（`java.lang.String` 永远由 Bootstrap 加载）

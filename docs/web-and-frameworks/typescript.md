@@ -6,7 +6,7 @@ title: TypeScript 5.x 类型系统深度
 
 <span class="dig-tag dig-tag--category">前端工程化</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 2026 年 **TypeScript 5.5+ 已是前端标配**。面试不再问"什么是 TypeScript"，而是问 **泛型约束 / 条件类型 / 模板字面量 / `infer`** 这些深度用法，以及 **5.x 新特性**（const 类型参数、装饰器 GA、推导改进）。能讲清 `as const` / `satisfies` / `infer` 三件套立刻区分初/中/高级。
 :::
 

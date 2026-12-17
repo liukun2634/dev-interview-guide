@@ -16,26 +16,22 @@ title: 进程与线程
 
 进程在生命周期中会经历五种状态，操作系统通过状态机来管理所有进程：
 
-```
-        创建
-          │
-          ▼
-        新建 (New)
-          │  admit
-          ▼
-┌─────► 就绪 (Ready) ──── scheduler dispatch ────► 运行 (Running)
-│         ▲                                              │
-│         │  interrupt                                   │
-│         └──────────────────────────────────────────────┘
-│                                                        │
-│         I/O or event wait                              │
-│       ┌─────── 阻塞 (Blocked) ◄────────────────────────┘
-│       │           │
-│       │           │ I/O or event completion
-│       └───────────┘
-│
-│  exit
-└─────── 终止 (Terminated)
+```mermaid
+stateDiagram-v2
+    state "新建 (New)" as New
+    state "就绪 (Ready)" as Ready
+    state "运行 (Running)" as Running
+    state "阻塞 (Blocked)" as Blocked
+    state "终止 (Terminated)" as Terminated
+
+    [*] --> New : fork / exec 创建
+    New --> Ready : admit 加入就绪队列
+    Ready --> Running : 调度器派发 (dispatch)
+    Running --> Ready : 时间片耗尽 / 抢占中断
+    Running --> Blocked : 等待 I/O 或同步事件
+    Blocked --> Ready : I/O 完成或事件唤醒
+    Running --> Terminated : exit() / 致命信号
+    Terminated --> [*]
 ```
 
 | 状态 | 说明 |
@@ -51,6 +47,27 @@ title: 进程与线程
 ### Linux 进程状态 R/S/D/Z/T（必背追问）
 
 **面试 Top 题**："`ps aux` 输出里 STAT 列那些字母分别什么意思？" —— 国内外大厂都爱问。Linux 把抽象模型映射成 6+ 个具体状态：
+
+```mermaid
+stateDiagram-v2
+    state "R (Running / Runnable)" as R
+    state "S (可中断睡眠)" as S
+    state "D (不可中断睡眠, 计入 Load)" as D
+    state "T (暂停 / 被跟踪)" as T
+    state "Z (僵尸 Zombie, 保留 PCB)" as Z
+    state "X (销毁 Dead)" as X
+
+    [*] --> R : 创建入队
+    R --> S : 等待常规 I/O 或事件
+    S --> R : 事件到达或收到信号唤醒
+    R --> D : 内核关键 I/O 等待 (忽略 kill -9)
+    D --> R : 底层磁盘/NFS 返回后唤醒
+    R --> T : SIGSTOP / ptrace 调试
+    T --> R : SIGCONT 恢复
+    R --> Z : exit() 退出但父进程未 wait()
+    Z --> X : 父进程 wait() 或 init 回收
+    X --> [*]
+```
 
 | STAT | 全称 | 含义 | 触发场景 |
 |------|------|------|---------|
@@ -428,7 +445,7 @@ class BoundedBuffer {
 | **synchronized + wait/notify** | 一般 | 短 | 简单场景、面试基础 |
 | **ReentrantLock + Condition** | 好 | 中 | 需要多条件区分（满 vs 空）|
 | **BlockingQueue** | **最好** | **极短** | **生产首选**，封装好 |
-| **Disruptor**（无锁）| 最快 | 长 | 单机百万 TPS（详见 [现代并发工具](../programming-languages/java-concurrency#disruptor-单机百万-tps-的无锁队列)）|
+| **Disruptor**（无锁）| 最快 | 长 | 单机百万 TPS（详见 [现代并发工具](../programming-languages/java-concurrency-tools#disruptor-单机百万-tps-的无锁队列)）|
 
 ### 题 2：读者-写者问题
 

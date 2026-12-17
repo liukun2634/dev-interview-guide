@@ -29,16 +29,18 @@ TCP 是面向连接的可靠传输协议，通过三次握手建立连接、四�
 
 三次握手（Three-Way Handshake）确保双方都能发送和接收数据，建立可靠连接。
 
-```
-    Client                        Server
-      │                              │
-      │─── SYN (seq=x) ────────────►│  [客户端：SYN_SENT]
-      │                              │  [服务端：SYN_RECEIVED]
-      │◄── SYN+ACK (seq=y, ack=x+1)─│
-      │                              │
-      │─── ACK (ack=y+1) ──────────►│  [双方：ESTABLISHED]
-      │                              │
-      │      连接已建立，开始传输       │
+```mermaid
+sequenceDiagram
+    participant C as 客户端 (Client)
+    participant S as 服务端 (Server)
+
+    Note over S: LISTEN (监听端口)
+    C->>S: 1. SYN (seq=x)
+    Note over C: SYN_SENT
+    Note over S: SYN_RCVD (进入半连接队列)
+    S->>C: 2. SYN+ACK (seq=y, ack=x+1)
+    C->>S: 3. ACK (ack=y+1)
+    Note over C,S: 双方进入 ESTABLISHED (进入全连接队列，可传输数据)
 ```
 
 ### 每步的含义
@@ -68,22 +70,24 @@ TCP 是面向连接的可靠传输协议，通过三次握手建立连接、四�
 
 四次挥手（Four-Way Teardown）优雅地关闭全双工连接，双方各自关闭自己的发送通道。
 
-```
-    Client (主动关闭方)                  Server (被动关闭方)
-          │                                    │
-          │─── FIN (seq=u) ──────────────────►│  [Client: FIN_WAIT_1]
-          │                                    │  [Server: CLOSE_WAIT]
-          │◄── ACK (ack=u+1) ─────────────────│
-          │                                    │
-          │  [Client: FIN_WAIT_2]              │  (Server 继续发送剩余数据)
-          │                                    │
-          │◄── FIN (seq=v) ────────────────────│  [Server: LAST_ACK]
-          │                                    │
-          │─── ACK (ack=v+1) ──────────────────►│  [Server: CLOSED]
-          │                                    │
-          │  [Client: TIME_WAIT, 等待 2MSL]    │
-          │                                    │
-          │  [Client: CLOSED]                  │
+```mermaid
+sequenceDiagram
+    participant C as 主动关闭方 (Client)
+    participant S as 被动关闭方 (Server)
+
+    Note over C,S: ESTABLISHED (双向通信中)
+    C->>S: 1. FIN (seq=u) — 应用调用 close()
+    Note over C: FIN_WAIT_1
+    Note over S: CLOSE_WAIT (内核自动回 ACK，等待应用调用 close)
+    S->>C: 2. ACK (ack=u+1)
+    Note over C: FIN_WAIT_2 (半关闭，仍可接收服务端数据)
+    S-->>C: 继续发送剩余未发完的数据...
+    S->>C: 3. FIN (seq=v) — 服务端应用调用 close()
+    Note over S: LAST_ACK
+    C->>S: 4. ACK (ack=v+1)
+    Note over S: CLOSED
+    Note over C: TIME_WAIT (等待 2MSL，Linux 默认 60s)
+    Note over C: 2MSL 超时后进入 CLOSED
 ```
 
 ### 为什么是四次而不是三次？

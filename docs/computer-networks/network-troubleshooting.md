@@ -6,7 +6,7 @@ title: 网络故障排查工具集
 
 <span class="dig-tag dig-tag--category">网络运维</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **面试 Top 真题："服务突然变慢，怎么定位是网络问题？"** 能 5 秒说出 `ping → mtr → ss → tcpdump → curl --trace` 排查流程，并讲清每个工具能看什么，立刻区分中/高级工程师。
 :::
 

@@ -1,5 +1,9 @@
 ---
 title: 并查集（迁移说明）
+search: false
+outline: false
+prev: false
+next: false
 ---
 
 # 并查集（Union-Find）

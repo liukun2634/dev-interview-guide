@@ -6,7 +6,7 @@ title: Prompt Injection 攻防与 LLM 安全
 
 <span class="dig-tag dig-tag--category">AI 安全</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **Prompt Injection 是 OWASP 2025 LLM Top 10 的 LLM01**。它无法仅靠“更强的 System Prompt”根治：企业系统要区分直接/间接注入，在用户、外部内容、模型、工具和数据存储之间建立信任边界，并用最小权限、服务端授权、输出处理和持续红队测试限制影响范围。
 :::
 

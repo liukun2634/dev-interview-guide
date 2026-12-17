@@ -197,7 +197,7 @@ export function chooseResumeMode({
 - **重复请求**：相同业务操作 ID 与参数应返回已有结果或在途状态；同一幂等键对应不同参数必须拒绝，不能静默复用。
 - **压缩竞争**：旧快照不得覆盖新约束。通过历史版本比较或 Compare-and-Swap 发布快照，失败则重新读取尾部消息。
 
-这类测试应同时观察模型输入与业务操作次数。仅证明“助手最后回复了退款成功”，无法证明没有发生重复退款。持久化执行和幂等实现继续参阅 [Harness 的长任务恢复](./harness-engineering#durable-execution)。
+这类测试应同时观察模型输入与业务操作次数。仅证明“助手最后回复了退款成功”，无法证明没有发生重复退款。持久化执行和幂等实现继续参阅 [Harness 的长任务恢复](./harness-recovery-and-eval#durable-execution)。
 
 ## Agent 记忆的两种分类 {#memory-types}
 
@@ -289,5 +289,5 @@ export function chooseResumeMode({
 - [Anthropic：Effective context engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)
 - [LangGraph：持久化与跨会话存储](https://docs.langchain.com/oss/python/langgraph/persistence)
 - [Prompt Engineering](./prompt-engineering)
-- [Harness：持久化执行](./harness-engineering#durable-execution)
+- [Harness：持久化执行](./harness-recovery-and-eval#durable-execution)
 - [安全：来源与信任边界](./security-and-jailbreak)

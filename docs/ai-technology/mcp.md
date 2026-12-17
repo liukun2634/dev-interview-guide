@@ -600,7 +600,7 @@ MCP Apps、Tasks、Skills over MCP 应分别检查其发布状态、扩展声明
 
 例如生成报表：先创建作业并返回受调用者权限保护的句柄，Worker 生成文件，Client 查询状态，再授权下载产物。作业状态与文件保留期要明确，不能依赖一个一直不退出的工具回调。
 
-资金操作或发信超时后，先判断副作用是否已经发生；稳定业务幂等键、状态查询与人工核实比“再试一次”更重要。恢复与审批的完整设计见 [Harness 的持久化执行](./harness-engineering#durable-execution)。
+资金操作或发信超时后，先判断副作用是否已经发生；稳定业务幂等键、状态查询与人工核实比“再试一次”更重要。恢复与审批的完整设计见 [Harness 的持久化执行](./harness-recovery-and-eval#durable-execution)。
 
 ### 扩展什么时候值得接入
 

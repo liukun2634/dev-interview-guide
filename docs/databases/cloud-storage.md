@@ -6,7 +6,7 @@ title: 对象存储与云存储
 
 <span class="dig-tag dig-tag--category">数据存储</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **对象存储是云原生时代的"底层文件系统"**——图片/视频/日志/备份/数据湖/大模型权重/Parquet 全部往里塞。2026 面试**必问**：你怎么选 Azure Blob / S3 / GCS？冷热分层怎么设计？如何防数据泄露？如何避免天价账单？
 :::
 

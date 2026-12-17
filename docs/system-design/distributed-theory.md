@@ -173,7 +173,7 @@ sequenceDiagram
 
 Basic Paxos 每次共识都需要两轮 RPC，开销较大。Multi-Paxos 优化：选出一个稳定的 Leader，后续日志直接跳过 Prepare 阶段，只执行 Accept，大幅减少通信轮次。
 
-**活锁（Live-Lock）问题 — 必背追问点**
+**活锁（Live-Lock）问题**
 
 Basic Paxos 允许多个 Proposer 并发提案，可能出现互相抢占：
 
@@ -474,7 +474,7 @@ ZooKeeper 和 etcd 都是分布式协调服务，提供强一致性的配置存�
 
 ---
 
-## 脑裂（Split-Brain）防御 — 必背追问点
+## 脑裂（Split-Brain）防御
 
 **面试一旦聊到主从、Sentinel、ZK、etcd，必追"脑裂怎么办？"**——这道题问的是**网络分区下两个 Leader 同时存活**的解决方案。
 

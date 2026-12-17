@@ -83,7 +83,8 @@ flowchart TD
 | Agent Skills | 标准目录、渐进加载、指令设计与版本管理 | [Agent Skills](./ai-agent-skills) |
 | MCP 模型上下文协议 | 原语、Server、宿主接入、认证与排查 | [MCP](./mcp) |
 | A2A 智能体协作协议 | Agent Card、任务、断线恢复与授权 | [A2A](./a2a) |
-| Harness Engineering | 执行状态、环境、幂等、审批与验证 | [Harness Engineering](./harness-engineering) |
+| Harness Engineering：执行循环与控制边界 | 执行循环、环境沙箱、工具契约、权限审批与预算约束 | [执行循环与控制边界](./harness-engineering) |
+| Harness 持久化恢复、幂等与评测 | 检查点恢复、副作用对账、幂等重试、可观测与故障注入评测 | [持久化恢复与评测](./harness-recovery-and-eval) |
 | Agent 交互与生成式 UI | AG-UI、A2UI、MCP Apps 与状态恢复 | [Agent 交互](./agent-ui) |
 | Computer Use 与多 Agent 编排 | GUI 操作、视觉定位、沙箱与编排 | [Computer Use](./agent-computer-use) |
 | 实时语音与 Voice Agent | 实时架构、打断、工具执行与音频评估 | [Voice Agent](./voice-agents) |

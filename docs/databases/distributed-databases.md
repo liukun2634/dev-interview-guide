@@ -6,7 +6,7 @@ title: 分布式数据库（NewSQL）
 
 <span class="dig-tag dig-tag--category">数据存储</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
-::: tip 💡 核心要点（2026 必备）
+::: tip 💡 核心要点
 **NewSQL = SQL + 强一致 + 水平扩展**——既不像 MySQL 单机有上限，也不像 NoSQL 牺牲事务。2026 大厂面试**必问**：你为什么选 TiDB 而不是 MySQL 分库分表？Raft / Paxos / Percolator 怎么实现跨节点事务？Snowflake Schema 的全局唯一 ID 怎么生成？
 :::
 

@@ -94,7 +94,7 @@ title: AI 时代面试准备策略
 | **LLM 推理服务** | 统计 TTFT/TPOT 与显存容量，评估分页缓存与批处理 | 输入长度从 2K 涨到 64K，或长短请求混跑导致尾延迟飙升怎么改？ |
 | **Computer Use Agent** | 沙箱隔离 + 快路径优先 + 步数预算 | 任务触发了发邮件/付款等外部不可逆操作后失败，为什么 VM 快照不够？ |
 
-详见 [AI 系统设计](./ai-system-design)、[RAG](./rag)、[Harness](./harness-engineering)和 [推理优化](./inference-optimization)。建议直接运行 [Harness 故障对照](./harness-engineering#harness-fault-lab)与 [权限过滤对照](./rag#acl-retrieval-lab)，先预测结果，再解释哪条不变量被破坏。
+详见 [AI 系统设计](./ai-system-design)、[RAG](./rag)、[Harness](./harness-engineering)和 [推理优化](./inference-optimization)。建议直接运行 [Harness 故障对照](./harness-recovery-and-eval#harness-fault-lab)与 [权限过滤对照](./rag#acl-retrieval-lab)，先预测结果，再解释哪条不变量被破坏。
 
 ### 3. 一轮 45 分钟模拟面试复盘
 

@@ -162,7 +162,7 @@ export function canPlayAudio(event, state) {
 
 口头的“嗯”“好”是否构成批准，取决于明确的产品交互契约与风险级别，不能一律视为确认。高风险操作可能需要额外身份验证或屏幕确认，不能仅凭音频中的一句话授权。
 
-后端长任务继续运行时，语音会话可回应澄清或查询进度，但需保证新要求与旧操作的关系明确。执行状态与恢复机制应由 [Harness](./harness-engineering#durable-execution) 管理，不绑定到单条音频连接。
+后端长任务继续运行时，语音会话可回应澄清或查询进度，但需保证新要求与旧操作的关系明确。执行状态与恢复机制应由 [Harness](./harness-recovery-and-eval#durable-execution) 管理，不绑定到单条音频连接。
 
 ## 延迟应该怎样测 {#voice-latency}
 
