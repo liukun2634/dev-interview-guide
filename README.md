@@ -2,13 +2,13 @@
 
 # 程序员面试手册 / Dev Interview Guide
 
-**不只背八股的程序员面试手册 — 聚焦 AI 工程、高并发系统设计、真实线上排障与可验证代码反例**
+**不只背八股的中文开源技术与面试手册 — 聚焦 AI 工程、高并发系统设计、线上排障反例与离线可验证代码**
 
-*A failure-driven, test-verified technical interview guide for AI, backend, and full-stack engineers — 258+ deep dives in Chinese.*
+*A failure-driven, test-verified technical handbook for AI, backend, and full-stack engineers — 270 deep dives & 240+ Mermaid diagrams in Chinese.*
 
 [![在线阅读](https://img.shields.io/badge/📖_在线阅读-Docs-0969da?style=for-the-badge)](https://liukun2634.github.io/dev-interview-guide/)
-[![专题规模](https://img.shields.io/badge/深度专题-258%2B_篇-1f883d?style=for-the-badge)](https://liukun2634.github.io/dev-interview-guide/)
-[![VitePress](https://img.shields.io/badge/Built_with-VitePress-646cff?style=for-the-badge)](https://vitepress.dev/)
+[![专题规模](https://img.shields.io/badge/深度专题-270_篇-1f883d?style=for-the-badge)](https://liukun2634.github.io/dev-interview-guide/)
+[![架构图解](https://img.shields.io/badge/Mermaid_图解-240%2B_张-8250df?style=for-the-badge)](https://liukun2634.github.io/dev-interview-guide/)
 [![License: CC BY-SA 4.0](https://img.shields.io/badge/License-CC_BY--SA_4.0-lightgrey?style=for-the-badge)](./LICENSE)
 
 [📖 在线阅读（推荐）](https://liukun2634.github.io/dev-interview-guide/) · [🤖 AI 工程与 Agent 专题](https://liukun2634.github.io/dev-interview-guide/ai-technology/) · [🏗️ 系统设计实战](https://liukun2634.github.io/dev-interview-guide/system-design/) · [🤝 参与贡献](./CONTRIBUTING.md)
@@ -16,7 +16,7 @@
 <br />
 
 <a href="https://liukun2634.github.io/dev-interview-guide/">
-  <img src="./docs/public/og-cover.png" alt="程序员面试手册封面预览" width="760" />
+  <img src="./docs/public/screenshots/home.png" alt="程序员面试手册在线站首页预览" width="760" />
 </a>
 
 </div>
@@ -28,11 +28,17 @@
 很多面试手册停留在“名词解释 + 结论背诵”，面试官追问一句 **“什么条件下会失效？线上怎么排查？”** 就会露馅。本手册聚焦三个高区分度能力：
 
 1. **前沿 AI 工程与 Agent 实战（传统八股盲区）**
-   系统拆解确定性 Eval 评分器、企业级可信 RAG 权限与撤权、Agent Harness、Skills、MCP/A2A、推理优化，以及独立的 [Claude Code 运行机制专题](docs/ai-technology/claude-code/index.md)。
-2. **反例驱动 + 离线可执行校验**
-   不止口头讲原理，仓库内置 `npm run docs:check:ai` 与 `npm run docs:check:algorithms`，直接提取文档中的真实代码离线验证评估指标、重试策略与算法边界。
-3. **真实排障证据链 + 项目深挖表达框架**
-   从 [MySQL 死锁日志](docs/databases/transaction-lock.md)、[Linux P99 与容器 OOM 指标](docs/operating-systems/memory-management.md)、[tcpdump 抓包实录](docs/computer-networks/network-troubleshooting.md) 推导根因，并附带 [把平淡 CRUD 项目讲出架构深度](docs/engineering-practice/project-deep-dive-and-bq.md) 的正反话术对照。
+   系统拆解确定性 Eval 评分器、企业级可信 RAG 权限与撤权、Agent Harness 执行与持久化恢复、Skills、MCP/A2A、推理优化，以及 6 篇独立的 [Claude Code 运行机制专题](docs/ai-technology/claude-code/index.md)。
+2. **图文并重 + 离线可执行代码校验**
+   全站包含 **240+ 张 Mermaid 架构图与时序图**，且仓库内置 `npm run docs:check:ai` 与 `npm run docs:check:algorithms`，直接从 Markdown 提取真实代码离线单测验证，避免“纸上谈兵”的伪代码。
+3. **反例驱动 + 真实线上排障证据链**
+   覆盖 [MySQL MDL 锁队列与 Online DDL](docs/engineering-practice/online-ddl-migration.md)、[K8s 下 gRPC 负载均衡失效](docs/computer-networks/grpc-protobuf.md)、[Linux OOM / eBPF 火焰图](docs/operating-systems/ebpf-observability.md)、[tcpdump 抓包实录](docs/computer-networks/network-troubleshooting.md)，并附带 [把平淡 CRUD 项目讲出架构深度](docs/engineering-practice/project-deep-dive-and-bq.md) 的正反话术对照。
+
+<p align="center">
+  <a href="https://liukun2634.github.io/dev-interview-guide/ai-technology/">
+    <img src="./docs/public/screenshots/ai-overview.png" alt="AI 技术章节与全栈调用链 Mermaid 图预览" width="760" />
+  </a>
+</p>
 
 ```mermaid
 flowchart LR
@@ -41,46 +47,46 @@ flowchart LR
     C --> D["4. 条件变化追问<br/>流量×10 / 撤权 / 容灾取舍"]
 ```
 
-## 🔥 先用 3 道高频追问测一测
+## 先用 3 道高频追问测一测
 
 如果你能在 2 分钟内讲清下面 3 个问题的边界和取舍，说明这部分基本功已经很扎实；如果卡壳，点击即可直接进入拆解：
 
 1. **Agent 最终把任务做完了，为什么评估仍可能判失败？** → [AI 评估与可靠性工程](docs/ai-technology/ai-evaluation.md)
 2. **文档刚撤权、模型正在流式生成，怎么避免越权泄密？** → [企业知识库与可信 RAG](docs/system-design/ai-design/enterprise-rag.md)
-3. **Redis Lua 预扣 + 异步 MQ 写库，为什么仍可能超卖或少卖？** → [高并发写架构](docs/system-design/high-concurrency-write.md)
+3. **K8s 扩了 10 个 Pod，为什么 gRPC 流量依然全打在 1 台上？** → [gRPC 与 Protobuf 协议深度](docs/computer-networks/grpc-protobuf.md)
 
-## ⭐ 王牌专题直达
+## 王牌专题直达
 
-| 方向 | 推荐先读 | 你能直接带走的面试武器 |
+| 方向 | 推荐先读 | 你能直接带走的工程与面试武器 |
 |---|---|---|
-| **AI 工程与 Agent** | [AI 评估与可靠性](docs/ai-technology/ai-evaluation.md) · [企业可信 RAG](docs/system-design/ai-design/enterprise-rag.md) · [Agent Harness](docs/ai-technology/harness-engineering.md) · [Claude Code 专题](docs/ai-technology/claude-code/index.md) | 确定性评分器代码、撤权时序边界、长程 Agent 容错与工具权限设计 |
-| **高并发与系统设计** | [高并发写架构](docs/system-design/high-concurrency-write.md) · [系统设计 45 分钟演练](docs/system-design/system-design-methodology.md) · [网盘大文件分片同步](docs/system-design/interview-cases/cloud-drive-sync.md) | Outbox + 幂等流水兜底、限流削峰算账公式、限时白板表达节奏 |
-| **线上排障与项目深挖** | [项目深挖与 STAR-L](docs/engineering-practice/project-deep-dive-and-bq.md) · [MySQL 死锁日志](docs/databases/transaction-lock.md) · [Linux OOM 排障](docs/operating-systems/memory-management.md) · [tcpdump 实战](docs/computer-networks/network-troubleshooting.md) | 3 分钟项目五段式开场、正反话术对照、从日志/指标/报文定位根因 |
-| **算法与工程手撕** | [算法 45 分钟模拟与对拍](docs/data-structures-and-algorithms/foundations/problem-solving-workflow.md) · [动态规划总论](docs/data-structures-and-algorithms/dynamic-programming/index.md) · [Bloom Filter / 跳表 / 撮合引擎](docs/data-structures-and-algorithms/index.md) | 区间不变量模板、手工 Dry-Run 流程、高频工程数据结构手撕（Java/C++） |
+| **AI 工程与 Agent** | [AI 评估与可靠性](docs/ai-technology/ai-evaluation.md) · [企业可信 RAG](docs/system-design/ai-design/enterprise-rag.md) · [Agent Harness 与恢复评测](docs/ai-technology/harness-engineering.md) · [Claude Code 专题](docs/ai-technology/claude-code/index.md) | 确定性评分器代码、撤权时序边界、长程 Agent 容错与工具权限设计 |
+| **高并发与系统设计** | [高并发写架构](docs/system-design/high-concurrency-write.md) · [系统设计 45 分钟演练](docs/system-design/system-design-methodology.md) · [网盘大文件分片同步](docs/system-design/interview-cases/cloud-drive-sync.md) | Outbox + 幂等流水兜底、限流削峰算账公式、19 个实战系统推演 |
+| **线上排障与交付底线** | [在线 DDL 平滑迁移](docs/engineering-practice/online-ddl-migration.md) · [eBPF 观测加速](docs/operating-systems/ebpf-observability.md) · [Git 底层与事故恢复](docs/engineering-practice/git-workflow.md) · [项目深挖与 STAR-L](docs/engineering-practice/project-deep-dive-and-bq.md) | MDL 锁雪崩排查、火焰图定位、Expand-Contract 迁移与项目叙事框架 |
+| **算法与工业级手撕** | [经典排序与工业实现](docs/data-structures-and-algorithms/arrays/sorting.md) · [字符串匹配](docs/data-structures-and-algorithms/arrays/string-matching.md) · [跳表 / RoaringBitmap / 撮合引擎](docs/data-structures-and-algorithms/index.md) | Timsort/pdqsort/KMP/Z 算法、区间不变量模板与工业级手写实现 |
 
-## 🧭 按备考节奏快速上手
+## 按备考节奏快速上手
 
 | 你的状态 | 建议先看 | 目标 |
 |---|---|---|
 | **面试临近（3 天自测）** | [项目深挖与行为面试](docs/engineering-practice/project-deep-dive-and-bq.md) · [系统设计 45 分钟演练](docs/system-design/system-design-methodology.md) · [算法 45 分钟现场模拟](docs/data-structures-and-algorithms/foundations/problem-solving-workflow.md) | 校准现场沟通节奏、取舍表达与手工 Dry-Run |
-| **按岗位冲刺（1～2 周）** | **AI 工程**：[AI 岗位路线](docs/ai-technology/index.md) · **后端**：[数据库](docs/databases/index.md) / [系统设计](docs/system-design/index.md) · **全栈/前端**：[JS 核心](docs/web-and-frameworks/javascript-core.md) / [浏览器与性能](docs/web-and-frameworks/browser-and-performance.md) / [React](docs/web-and-frameworks/react.md) | 按目标岗位补齐最易被深挖的短板 |
-| **高级加分（真实排障）** | [MySQL 死锁日志拆解](docs/databases/transaction-lock.md) · [Linux P99 与 OOM 排障闭环](docs/operating-systems/memory-management.md) · [tcpdump 抓包实录推导](docs/computer-networks/network-troubleshooting.md) | 从真实日志、指标与报文出发推导根因 |
+| **按岗位冲刺（1～2 周）** | **AI 工程**：[AI 岗位路线](docs/ai-technology/index.md) · **后端**：[数据库](docs/databases/index.md) / [系统设计](docs/system-design/index.md) · **全栈/前端**：[React](docs/web-and-frameworks/react.md) / [Vue 3](docs/web-and-frameworks/vue3.md) / [FastAPI & Gin](docs/web-and-frameworks/python-go-backend.md) | 按目标岗位补齐最易被深挖的短板 |
+| **高级加分（真实排障）** | [MySQL 死锁日志拆解](docs/databases/transaction-lock.md) · [Linux OOM 与 eBPF](docs/operating-systems/memory-management.md) · [K8s 弹性治理与排障](docs/engineering-practice/kubernetes-operations.md) | 从真实日志、指标与报文出发推导根因 |
 
-## 📚 9 大领域知识全景（258+ 篇）
+## 9 大领域知识全景（270 篇）
 
 | 领域 | 核心内容 | 入口 |
 |:------|:------|:------|
-| **🤖 AI 技术** | LLM 与推理模型、SFT 训练、RAG/Embedding、Agent Harness、Skills、MCP/A2A、Claude Code、评估放量与安全 | [进入专题](docs/ai-technology/index.md) |
-| **🏗️ 系统设计** | 45 分钟演练、分布式理论与事务、高并发读写、支付/红包/交易/协同/网盘同步与 AI 系统设计 | [进入专题](docs/system-design/index.md) |
-| **🔧 工程实践** | 项目深挖与行为面试（STAR-L）、故障复盘、分层测试、Docker/K8s/Helm/GitOps、可观测性与线上排障 | [进入专题](docs/engineering-practice/index.md) |
-| **🗄️ 数据库** | MySQL 锁与死锁日志、PostgreSQL、Redis、NewSQL、NoSQL、Elasticsearch、数仓、向量库与云存储 | [进入专题](docs/databases/index.md) |
-| **📊 数据结构与算法** | 45 分钟现场模拟、差分对拍与 AI 辅练、通用模板、动态规划、图搜索与工程数据结构手撕（Java/C++） | [进入专题](docs/data-structures-and-algorithms/index.md) |
-| **💻 操作系统** | 进程与线程、CFS/EEVDF 调度、futex/内存序、内存与 OOM 排障闭环、epoll/io_uring 与容器隔离 | [进入专题](docs/operating-systems/index.md) |
-| **🌐 计算机网络** | 网络模型、TCP/UDP、HTTP/HTTPS/QUIC、DNS、WebSocket、安全边界与 tcpdump 排障实战 | [进入专题](docs/computer-networks/index.md) |
-| **🌍 Web 与框架** | Spring/Boot/Security、ASP.NET Core、JavaScript 核心与异步、浏览器渲染/缓存/安全、TypeScript、React、Angular | [进入专题](docs/web-and-frameworks/index.md) |
-| **☕ 编程语言** | Java、C++、C#、Python、Go、Rust 的并发模型、内存管理、取消语义与工程陷阱 | [进入专题](docs/programming-languages/index.md) |
+| **AI 技术** | LLM 与推理模型、SFT 训练、RAG/Embedding、Agent Harness 与持久化恢复、Skills、MCP/A2A、Claude Code、评估与安全 | [进入专题](docs/ai-technology/index.md) |
+| **系统设计** | 45 分钟演练、分布式理论与事务、高并发读写、19 个高频场景（支付/红包/交易/协同/网盘/推理）与 AI 系统设计 | [进入专题](docs/system-design/index.md) |
+| **工程实践** | Git 底层与恢复、在线 DDL 平滑迁移、应用安全与供应链、分层测试、Docker/K8s（架构+排障）/Helm/GitOps、Redis/MQ 实战 | [进入专题](docs/engineering-practice/index.md) |
+| **数据库** | MySQL 锁与死锁日志、PostgreSQL、Redis、NewSQL、NoSQL、Elasticsearch、数仓、向量库选型与云存储 | [进入专题](docs/databases/index.md) |
+| **数据结构与算法** | 经典排序与字符串匹配、45 分钟对拍、通用模板、动态规划、图搜索与工业级手撕（跳表/RoaringBitmap/AC 自动机/撮合引擎） | [进入专题](docs/data-structures-and-algorithms/index.md) |
+| **操作系统** | 进程与线程、CFS/EEVDF 调度、futex/内存序、内存与 OOM 排障、epoll/io_uring、eBPF 观测加速与容器隔离 | [进入专题](docs/operating-systems/index.md) |
+| **计算机网络** | 网络模型、TCP/UDP、HTTP/HTTPS/QUIC、gRPC 与 Protobuf、DNS、WebSocket、安全边界与 tcpdump 排障实战 | [进入专题](docs/computer-networks/index.md) |
+| **Web 与框架** | Spring/Boot/Security、ASP.NET Core、Python FastAPI 与 Go Gin/gRPC、JS/TS/浏览器性能、React、Vue 3、Angular | [进入专题](docs/web-and-frameworks/index.md) |
+| **编程语言** | Java（含并发原理/工具与虚拟线程）、C++、C#、Python（含 PEP 703 No-GIL）、Go、Rust 的并发、内存与工程陷阱 | [进入专题](docs/programming-languages/index.md) |
 
-## 🚀 本地运行与可验证示例检查
+## 本地运行与可验证示例检查
 
 在线阅读（推荐）：**[https://liukun2634.github.io/dev-interview-guide/](https://liukun2634.github.io/dev-interview-guide/)**
 
@@ -96,8 +102,9 @@ npm run docs:dev
 ```bash
 npm run docs:check:source      # 检查 Markdown 内部链接与锚点
 npm run docs:check:ai          # 提取文档中的 JS 代码，离线验证 AI 评估指标与重试策略
-npm run docs:check:algorithms  # 回归验证算法示例代码
-npm run docs:check             # AI 示例检查 + 生产构建 + 链接与 sitemap 校验（同 CI 门禁）
+npm run docs:check:algorithms  # 回归验证算法示例代码（需 JDK）
+npm run docs:check             # AI 示例检查 + 生产构建 + 链接与 sitemap 校验
+npm run docs:check:all         # 算法 + AI 示例 + 生产构建 + 链接与 sitemap 全套校验（同 CI 门禁）
 ```
 
 ## 🤝 参与贡献 & 支持项目
