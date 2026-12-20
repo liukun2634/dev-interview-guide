@@ -6,7 +6,7 @@ title: MySQL 日志机制
 
 ## 概念
 
-MySQL 的日志系统是保证数据库**持久性、一致性和高可用**的核心机制。理解三种关键日志——redo log、undo log、binlog——以及它们之间的协作关系，是 MySQL 面试的必考点。
+MySQL 的日志系统是保证数据库**持久性、一致性和高可用**的核心机制。理解三种关键日志（redo log、undo log、binlog）以及它们之间的协作关系，是 MySQL 面试的必考点。
 
 | 日志 | 所属层 | 类型 | 核心作用 |
 |------|--------|------|----------|
@@ -78,7 +78,7 @@ MySQL 异常重启后，InnoDB 的崩溃恢复并非“只重放已提交事务�
 
 #### 组提交（Group Commit）：高并发写性能的关键
 
-**组提交是 MySQL 5.6+ 突破写性能瓶颈的关键技术**。如果每个事务都独立 fsync，**高并发下磁盘 IO 是绝对瓶颈**——10k TPS 就需要 10k 次 fsync。
+**组提交是 MySQL 5.6+ 突破写性能瓶颈的关键技术**。如果每个事务都独立 fsync，**高并发下磁盘 IO 是绝对瓶颈**（10k TPS 就需要 10k 次 fsync）。
 
 ##### BLGC（Binary Log Group Commit）三阶段
 
@@ -368,7 +368,7 @@ MySQL 重启时，会扫描 redo log 中处于 **prepare** 状态的记录，并
 | prepare | 没有 | 回滚事务（rollback） |
 | commit | - | 直接提交 |
 
-> **关键前提**：上述崩溃一致性结论依赖“双 1”持久化配置——`innodb_flush_log_at_trx_commit=1` 与 `sync_binlog=1`——以及底层磁盘/存储设备正确履行 `fsync` 落盘语义。如果将 `sync_binlog` 设为 0 或大于 1，崩溃时仍可能出现主库已提交（或备库未收到）而 binlog 丢失的情况。
+> **关键前提**：上述崩溃一致性结论依赖“双 1”持久化配置（`innodb_flush_log_at_trx_commit=1` 与 `sync_binlog=1`）以及底层磁盘/存储设备正确履行 `fsync` 落盘语义。如果将 `sync_binlog` 设为 0 或大于 1，崩溃时仍可能出现主库已提交（或备库未收到）而 binlog 丢失的情况。
 
 ---
 
@@ -400,7 +400,7 @@ MySQL 重启时，会扫描 redo log 中处于 **prepare** 状态的记录，并
 
 **Q2：为什么需要两阶段提交？**
 
-因为 redo log 和 binlog 是两个独立的系统，若不做协调，在它们之间的任意时刻崩溃都会导致两者不一致——redo log 有记录但 binlog 没有，或反之。不一致会导致：主从数据不同，或用 binlog 做数据恢复时结果有误。
+因为 redo log 和 binlog 是两个独立的系统，若不做协调，在它们之间的任意时刻崩溃都会导致两者不一致（redo log 有记录但 binlog 没有，或反之）。不一致会导致：主从数据不同，或用 binlog 做数据恢复时结果有误。
 
 两阶段提交通过 prepare → 写 binlog → commit 的流程，并在崩溃恢复时以 binlog 中是否存在对应 XID 为准，确保 redo log 和 binlog 要么都生效、要么都不生效，从而保证一致性。
 
@@ -505,11 +505,11 @@ sequenceDiagram
 
 **Q: 什么是GTID？有什么优势？**
 
-A: GTID（Global Transaction Identifier）是每个已提交事务的全局唯一标识，格式为 `source_id:transaction_id`。优势：① **简化主从切换**——新主库无需指定binlog文件名和位置（`CHANGE MASTER TO MASTER_AUTO_POSITION=1`），自动找到复制断点；② **自动跳过重复事务**——GTID已执行过的事务不会再次执行，避免数据重复；③ **便于追踪**——可精确追踪每个事务在哪个库上执行。
+A: GTID（Global Transaction Identifier）是每个已提交事务的全局唯一标识，格式为 `source_id:transaction_id`。优势：① **简化主从切换**：新主库无需指定binlog文件名和位置（`CHANGE MASTER TO MASTER_AUTO_POSITION=1`），自动找到复制断点；② **自动跳过重复事务**：GTID已执行过的事务不会再次执行，避免数据重复；③ **便于追踪**：可精确追踪每个事务在哪个库上执行。
 
 **Q: undo log 有什么作用？**
 
-A: undo log（回滚日志）有两个核心作用：① **事务回滚**——记录数据修改前的值，事务失败时按 undo log 逆向还原数据；② **MVCC快照读**——为 ReadView 提供历史版本数据，实现非锁定一致性读（每行通过 `roll_pointer` 串联成版本链，读取时按 ReadView 规则找到对应历史版本）。undo log 存储在 ibdata 文件或独立的 undo tablespace（MySQL 5.6+）。
+A: undo log（回滚日志）有两个核心作用：① **事务回滚**：记录数据修改前的值，事务失败时按 undo log 逆向还原数据；② **MVCC快照读**：为 ReadView 提供历史版本数据，实现非锁定一致性读（每行通过 `roll_pointer` 串联成版本链，读取时按 ReadView 规则找到对应历史版本）。undo log 存储在 ibdata 文件或独立的 undo tablespace（MySQL 5.6+）。
 
 **Q: MySQL如何保证崩溃恢复后数据不丢失？**
 

@@ -15,7 +15,7 @@ title: 消息队列
 ## 核心概念
 
 - **架构选型与原理前置**：点对点 vs 发布/订阅、Kafka/RabbitMQ/RocketMQ/Pulsar 对比、Partition/ISR/HW 与零拷贝原理见 [系统设计 · 消息队列](../system-design/message-queue)。
-- **工程落地核心闭环**：生产中几乎所有 MQ 线上事故都集中在四个点——**Offset 错误提交导致丢消息、非原子去重导致误跳或重放、毒消息卡死分区、消费慢引发 Rebalance 与积压**。下文按这四条主线展开实战配置。
+- **工程落地核心防线**：生产中几乎所有 MQ 线上事故都集中在四个点：**Offset 错误提交导致丢消息、非原子去重导致误跳或重放、毒消息卡死分区、消费慢引发 Rebalance 与积压**。下文按这四条主线展开实战配置。
 
 ---
 
@@ -139,7 +139,7 @@ public void consume(ConsumerRecord<String, String> record) {
 
 ### 5. Exactly-Once 语义 — Kafka 事务配置要点
 
-**面试 Top 追问**："Kafka 怎么实现 Exactly-Once？"——这是高级岗位**必考**，能讲清楚 PID + Epoch + Transaction Coordinator 三件套，立刻区分初中高级。
+**面试 Top 追问**："Kafka 怎么实现 Exactly-Once？"这是高级岗位**必考**，能讲清楚 PID + Epoch + Transaction Coordinator 三件套，立刻区分初中高级。
 
 #### 三种语义对比
 
@@ -265,7 +265,7 @@ producer.commitTransaction();
 
 > **面试官：Kafka 怎么实现 Exactly-Once？**
 >
-> **答**：分两层：① **幂等生产者**（`enable.idempotence=true`）—— PID + SequenceNumber 防单 Producer 单 Partition 重发；② **事务消息**（`transactional.id`）—— Transaction Coordinator + Control Message + Producer Epoch（防僵尸），实现跨 Partition / Topic 原子写，配合 `sendOffsetsToTransaction` 把消费 Offset 原子提交。消费端必须设 `isolation.level=read_committed`。代价是吞吐降 20-30%，所以**普通业务用 At-Least-Once + 消费端幂等就够**，金融场景再上事务。RocketMQ 走的是另一条路——**二阶段消息 + 状态回查**，解决"本地事务 + 发消息"的分布式事务问题。
+> **答**：分两层：① **幂等生产者**（`enable.idempotence=true`）：靠 PID + SequenceNumber 防单 Producer 单 Partition 重发；② **事务消息**（`transactional.id`）：靠 Transaction Coordinator + Control Message + Producer Epoch（防僵尸），实现跨 Partition / Topic 原子写，配合 `sendOffsetsToTransaction` 把消费 Offset 原子提交。消费端必须设 `isolation.level=read_committed`。代价是吞吐降 20-30%，所以**普通业务用 At-Least-Once + 消费端幂等就够**，金融场景再上事务。RocketMQ 走的是另一条路：**二阶段消息 + 状态回查**，解决"本地事务 + 发消息"的分布式事务问题。
 
 ---
 
@@ -279,7 +279,7 @@ producer.commitTransaction();
 
 **如何保证消息顺序？**
 
-> Kafka 仅保证单个 Partition 内有序。实现全局/局部有序的方式：将需要顺序消费的消息（如同一订单的所有事件）路由到同一 Partition——通过相同的 Key（`producer.send(topic, key, value)`），Kafka 会将相同 Key 的消息分配到同一 Partition。
+> Kafka 仅保证单个 Partition 内有序。实现全局/局部有序的方式：将需要顺序消费的消息（如同一订单的所有事件）路由到同一 Partition，通过相同的 Key（`producer.send(topic, key, value)`），Kafka 会将相同 Key 的消息分配到同一 Partition。
 
 ---
 

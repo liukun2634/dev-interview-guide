@@ -18,7 +18,7 @@ title: GitOps 与 Argo CD
 |------|------|
 | **1. 声明式** | 所有系统配置以**声明式**形式表达（YAML / Helm / Kustomize），不是脚本步骤 |
 | **2. 版本化 + 不可变** | 所有配置存 **Git**，PR + 审计 + Rollback 全靠 Git 历史 |
-| **3. 自动拉取** | Controller **从 Git 主动拉取**（pull）—— 而不是 CI **推送**（push） |
+| **3. 自动拉取** | Controller **从 Git 主动拉取**（pull），而不是 CI **推送**（push） |
 | **4. 持续协调** | Controller 持续比对**期望状态 vs 实际状态**，发现漂移自动修复 |
 
 ### 传统 CI/CD vs GitOps
@@ -447,7 +447,7 @@ spec:
 
 ### Q3: `selfHeal` 和 `prune` 各起什么作用？
 
-**`automated.selfHeal: true`** —— 监测到**集群实际状态偏离 Git 期望**就自动同步还原。典型场景：有人手工 `kubectl edit deployment` 改了 replicas，**几秒后被自动还原成 Git 里的值**。**`automated.prune: true`** —— 监测到 **Git 里删了某资源**就在集群删除。**高危边界**：`allowEmpty: false` 只拦截“渲染清单完全为空”的场景，挡不住“清单非空但误删 90% 资源”的事故；必须组合关键资源的 `argocd.argoproj.io/sync-options: Prune=false` 注解、Git PR 评审/删量门禁、`SyncWindow` 变更窗口以及 `PruneLast=true` 共同防护。
+**`automated.selfHeal: true`**：监测到**集群实际状态偏离 Git 期望**就自动同步还原。典型场景：有人手工 `kubectl edit deployment` 改了 replicas，**几秒后被自动还原成 Git 里的值**。**`automated.prune: true`**：监测到 **Git 里删了某资源**就在集群删除。**高危边界**：`allowEmpty: false` 只拦截“渲染清单完全为空”的场景，挡不住“清单非空但误删 90% 资源”的事故；必须组合关键资源的 `argocd.argoproj.io/sync-options: Prune=false` 注解、Git PR 评审/删量门禁、`SyncWindow` 变更窗口以及 `PruneLast=true` 共同防护。
 
 ### Q4: 为什么需要 ApplicationSet？
 
@@ -455,7 +455,7 @@ spec:
 
 ### Q5: GitOps 怎么管理敏感信息（密钥 / 证书）？
 
-**三大方案**：① **Sealed Secrets**（Bitnami）—— kubeseal CLI 用集群公钥加密，**加密后的 YAML 可放 Git**，Controller 在集群内解密；离线无依赖；② **External Secrets Operator** —— Controller 从 Vault / AWS Secrets Manager 同步到集群 Secret；适合多团队集中管理；③ **SOPS + KMS** —— Mozilla 出品，文件级加密；配 `argocd-vault-plugin`。**绝对禁止**：直接把 Secret YAML 推到 Git（base64 等同明文）。
+**三大方案**：① **Sealed Secrets**（Bitnami）：kubeseal CLI 用集群公钥加密，**加密后的 YAML 可放 Git**，Controller 在集群内解密，离线无依赖；② **External Secrets Operator**：Controller 从 Vault / AWS Secrets Manager 同步到集群 Secret，适合多团队集中管理；③ **SOPS + KMS**：Mozilla 出品，文件级加密，配 `argocd-vault-plugin`。**绝对禁止**：直接把 Secret YAML 推到 Git（base64 等同明文）。
 
 ### Q6: Argo CD 自身怎么部署？App-of-Apps 是什么？
 
@@ -463,7 +463,7 @@ spec:
 
 ### Q7: 怎么实现金丝雀发布？
 
-**Argo CD 不直接做金丝雀**——它只负责"部署到集群"。**渐进式发布要用 Argo Rollouts**：① 定义 `Rollout` 替代 `Deployment`；② 配 `strategy.canary` 的 steps（10% → pause → 30% → analysis → 50% → 100%）；③ 配 `AnalysisTemplate` 从 Prometheus 查成功率/延迟自动决策；④ 配合 Istio / NGINX Ingress 做流量切分。**全程自动化**：指标达标自动推进，违反自动回滚。
+**Argo CD 不直接做金丝雀**，它只负责"部署到集群"。**渐进式发布要用 Argo Rollouts**：① 定义 `Rollout` 替代 `Deployment`；② 配 `strategy.canary` 的 steps（10% → pause → 30% → analysis → 50% → 100%）；③ 配 `AnalysisTemplate` 从 Prometheus 查成功率/延迟自动决策；④ 配合 Istio / NGINX Ingress 做流量切分。**全程自动化**：指标达标自动推进，违反自动回滚。
 
 ---
 
@@ -471,14 +471,14 @@ spec:
 
 ::: warning ⚠️ GitOps 8 大新手坑
 
-1. **`prune: true` 误删大批量资源** —— `allowEmpty: false` 仅防全空清单，挡不住误删 90% 资源；必须组合关键资源注解 `argocd.argoproj.io/sync-options: Prune=false`、PR 评审/删量检查、`SyncWindow` 与 `PruneLast=true`
-2. **直接把 Secret YAML 推 Git** —— base64 等同明文；用 Sealed Secrets / ESO
-3. **CI 镜像构建后人工改 manifest** —— **应自动化**：CI 推新镜像 tag → 自动 PR 到 manifest 仓库（Argo Image Updater）
-4. **手工 kubectl 改集群** —— 配 `selfHeal: true` 自动还原；团队禁止操作 prod 集群
-5. **没设 Resource Limits** —— Argo CD 应用控制器本身 OOM；HA 模式建议 4Gi+ 内存
-6. **Argo CD 和业务同 namespace** —— 必须独立 namespace（默认 `argocd`），权限隔离
-7. **多团队共用一个 Project** —— Project + RBAC 是多租户基础，每团队独立 Project
-8. **不打 `app.kubernetes.io/instance` label** —— Argo CD 靠它跟踪资源归属；自定义资源要主动加
+1. **`prune: true` 误删大批量资源**：`allowEmpty: false` 仅防全空清单，挡不住误删 90% 资源；必须组合关键资源注解 `argocd.argoproj.io/sync-options: Prune=false`、PR 评审/删量检查、`SyncWindow` 与 `PruneLast=true`
+2. **直接把 Secret YAML 推 Git**：base64 等同明文；用 Sealed Secrets / ESO
+3. **CI 镜像构建后人工改 manifest**：**应自动化**，CI 推新镜像 tag → 自动 PR 到 manifest 仓库（Argo Image Updater）
+4. **手工 kubectl 改集群**：配 `selfHeal: true` 自动还原；团队禁止操作 prod 集群
+5. **没设 Resource Limits**：Argo CD 应用控制器本身 OOM；HA 模式建议 4Gi+ 内存
+6. **Argo CD 和业务同 namespace**：必须独立 namespace（默认 `argocd`），权限隔离
+7. **多团队共用一个 Project**：Project + RBAC 是多租户基础，每团队独立 Project
+8. **不打 `app.kubernetes.io/instance` label**：Argo CD 靠它跟踪资源归属；自定义资源要主动加
 :::
 
 ---

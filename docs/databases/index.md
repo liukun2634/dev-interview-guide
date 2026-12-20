@@ -89,7 +89,7 @@ title: 数据库
 ├─ ⑦ 向量检索（RAG / 推荐 / 相似度）
 │   └─ [向量数据库选型](./vector-database-selection)
 │
-└─ ⑧ 文件 / 图片 / 视频 / 备份 / 数据湖底座
+└─ ⑧ 文件 / 图片 / 视频 / 备份 / 数据湖存储
     └─ [对象存储](./cloud-storage)（Azure Blob / S3 / GCS）
 ```
 
@@ -153,7 +153,7 @@ title: 数据库
                                  │ Spark            │
                                  └──────────────────┘
 
-         ↓ 备份归档 / Lakehouse 表数据 / 存算分离冷层常见底座 ↓
+         ↓ 备份归档 / Lakehouse 表数据 / 存算分离冷层底层存储 ↓
          ┌─────────────────────────────────────────────────────┐
          │      Azure Blob / S3 / GCS / OSS / MinIO            │
          │  （热路径 OLTP 与缓存仍主要依赖内存、本地 NVMe / 块存储） │
@@ -182,7 +182,7 @@ title: 数据库
 
 9. [数据仓库与 Lakehouse](./data-warehouse) → OLAP / BI / 数据栈
 10. [向量数据库选型](./vector-database-selection) → AI / RAG 时代必备
-11. [对象存储与云存储](./cloud-storage) → 云原生底座
+11. [对象存储与云存储](./cloud-storage) → 云原生底层存储
 
 ---
 

@@ -69,7 +69,7 @@ title: 系统设计
 | [搜索与推荐](./search-and-recommendation) | 搜索引擎与推荐系统架构 | 倒排索引、分词、召回与排序、协同过滤、向量检索 |
 | [综合案例](./real-world-cases) | 45 分钟高频综合题速览与架构权衡对照 | 秒杀、IM、Feed 流、短视频推荐核心矛盾与演进 |
 | [系统设计实战题](./interview-cases/) | 以常见产品场景构造的模拟设计练习，规模与技术选型按题设讨论 | 即时通信、电商、支付、配送、协作与 AI 平台等场景 |
-| [AI 系统设计方法论](./ai-design/) | AI 应用/平台系统设计的完整闭环 | 业务边界、权限与数据、评估指标、故障恢复与成本控制 |
+| [AI 系统设计方法论](./ai-design/) | AI 应用/平台系统设计的全流程设计方法 | 业务边界、权限与数据、评估指标、故障恢复与成本控制 |
 | [企业知识库与可信 RAG](./ai-design/enterprise-rag) | 生产级可信 RAG 系统深度拆解 | 文档级撤权一致性、索引版本、检索评估与拒答策略 |
 
 ## 建议顺序
@@ -83,6 +83,6 @@ title: 系统设计
 按以下四个层次推进，可以有效建立知识体系：
 
 1. **方法论**：先看 [系统设计方法论](./system-design-methodology)，掌握面试答题框架，避免在没有结构的情况下陷入细节
-2. **理论基础**：阅读 [分布式理论](./distributed-theory) 和 [分布式事务](./distributed-transaction)，建立 CAP/BASE/一致性的认知底座
+2. **理论基础**：阅读 [分布式理论](./distributed-theory) 和 [分布式事务](./distributed-transaction)，打牢 CAP/BASE/一致性的理论基础
 3. **技术组件**：依次学习 [高可用架构](./high-availability)、[高并发读架构](./high-concurrency-read)、[高并发写架构](./high-concurrency-write)、[缓存策略](./caching-strategies)、[限流与熔断](./rate-limiting)、[消息队列](./message-queue)、[存储选型](./database-selection)、[API 设计](./api-design)
 4. **综合应用**：结合 [微服务架构](./microservices)、[搜索与推荐](./search-and-recommendation) 和 [综合案例](./real-world-cases)，做到融会贯通

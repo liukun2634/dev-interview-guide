@@ -7,7 +7,7 @@ title: eBPF 与现代 Linux 观测加速
 <span class="dig-tag dig-tag--category">操作系统</span> <span class="dig-tag dig-tag--hard">深入</span>
 
 ::: tip 核心要点
-eBPF（extended Berkeley Packet Filter）允许在不修改内核源码、不加载高风险内核模块的前提下，将经过严格静态验证的字节码安全注入 Linux 内核事件路径，经 JIT 编译为原生机器码运行。它已经从早期的网络抓包演进为云原生时代**零侵入可观测性、高性能网络数据面（如 Cilium）与内核级运行时安全（如 Falco/Tetragon）**的统一底座。
+eBPF（extended Berkeley Packet Filter）允许在不修改内核源码、不加载高风险内核模块的前提下，将经过严格静态验证的字节码安全注入 Linux 内核事件路径，经 JIT 编译为原生机器码运行。它已经从早期的网络抓包演进为云原生时代**零侵入可观测性、高性能网络数据面（如 Cilium）与内核级运行时安全（如 Falco/Tetragon）**的统一内核基础设施。
 :::
 
 ---

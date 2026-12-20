@@ -260,7 +260,7 @@ filter {
 
 ## OpenTelemetry 深度
 
-OpenTelemetry（OTel）是 CNCF 顶级项目，2024-2025 年已经成为**可观测领域的事实标准**——统一了 Logs / Metrics / Traces 三大支柱的采集协议。
+OpenTelemetry（OTel）是 CNCF 顶级项目，2024-2025 年已经成为**可观测领域的事实标准**，统一了 Logs / Metrics / Traces 三大支柱的采集协议。
 
 ### 为什么需要 OTel
 
@@ -308,7 +308,7 @@ tracestate: rojo=00f067aa0ba902b7,congo=t61rcWkgMzE
 
 ::: tip 💡 面试加分点
 
-能说出**"OTel 用 W3C TraceContext 取代 Zipkin B3 / Jaeger uber-trace-id，成为跨厂商兼容的标准"**——这是了解 2024-2025 趋势的信号。Spring Boot 3 / Spring Cloud 2024 已默认使用 W3C 格式。
+能说出**"OTel 用 W3C TraceContext 取代 Zipkin B3 / Jaeger uber-trace-id，成为跨厂商兼容的标准"**，这是了解 2024-2025 趋势的信号。Spring Boot 3 / Spring Cloud 2024 已默认使用 W3C 格式。
 
 :::
 
@@ -341,7 +341,7 @@ OpenTelemetry `Baggage` 只是明文可透传的 HTTP Header，**客户端或非
 | **Probabilistic**（概率采样）| 固定百分比 | 实现最简 | 关键 Trace 可能漏 |
 
 ::: warning ⚠️ 采样组合的常见逻辑误区
-**切忌误以为“入口先做 1% 头部采样，再靠尾部采样兜底捕获所有错误”**——一旦入口头部采样把 99% 的 Trace 丢弃了，对应的 Span 根本不会发往 Collector，后续尾部采样器**永远找不回已经被丢弃的错误或慢请求 Trace**！
+**切忌误以为“入口先做 1% 头部采样，再靠尾部采样兜底捕获所有错误”**：一旦入口头部采样把 99% 的 Trace 丢弃了，对应的 Span 根本不会发往 Collector，后续尾部采样器**永远找不回已经被丢弃的错误或慢请求 Trace**！
 - **要保证错误/慢请求必采**：应用侧必须将目标链路 **100%（全量）上报**至 Collector，并通过 `loadbalancingexporter` 按 `TraceID` 哈希把同一条 Trace 的全部 Span 汇聚到同一个 Gateway Collector 实例，由**尾部采样器自身**同时执行多条策略（如：`100% 错误 + 100% 慢请求 + 1%–5% 正常请求概率基线`）；
 - **若因带宽成本必须在入口做头部采样**（如过滤健康检查或对超高 QPS 非核心接口做头部限采），必须明确尾采样**只能在头部放行的子集内**做二次筛选，不能宣称“错误 100% 必采”。
 :::
@@ -357,7 +357,7 @@ java -javaagent:opentelemetry-javaagent.jar \
      -jar app.jar
 ```
 
-**何时还需要手动埋点**：业务关键节点（核心算法步骤、关键状态机切换）—— Auto 只采集框架边界，业务内部需要 `Tracer.spanBuilder("step-name").startSpan()` 手工补充。
+**何时还需要手动埋点**：业务关键节点（核心算法步骤、关键状态机切换）。Auto 只采集框架边界，业务内部需要 `Tracer.spanBuilder("step-name").startSpan()` 手工补充。
 
 ### OTel Collector 端到端架构（生产必备）
 
@@ -415,7 +415,7 @@ java -javaagent:opentelemetry-javaagent.jar \
 
 ### Tail-based Sampling 实战配置
 
-**头部采样的根本痛点**：决定采不采时还不知道这条 Trace 会不会出错/慢——结果错误链路常被采漏。
+**头部采样的根本痛点**：决定采不采时还不知道这条 Trace 会不会出错/慢，结果错误链路常被采漏。
 
 **Tail Sampling 解决**：等所有 Span 收完再决策。
 
@@ -460,7 +460,7 @@ processors:
 
 **问题**：监控看到 P99 飙到 5 秒，但不知道是**哪条具体请求**导致的。
 
-**Exemplars** = 在 Histogram 指标中**附加一条代表性 Trace 的 TraceID**——Grafana 里点指标点即可跳到对应 Trace。
+**Exemplars** = 在 Histogram 指标中**附加一条代表性 Trace 的 TraceID**，在 Grafana 里点指标点即可跳到对应 Trace。
 
 ```text
 P99 latency 监控曲线
@@ -490,7 +490,7 @@ management:
 
 ### Span Metrics（Span 自动转指标）
 
-OTel Collector 的 `spanmetrics` connector **自动从 Trace 计算 RED 指标**（Rate / Errors / Duration）——不需要应用代码加埋点：
+OTel Collector 的 `spanmetrics` connector **自动从 Trace 计算 RED 指标**（Rate / Errors / Duration），不需要应用代码加埋点：
 
 ```yaml
 connectors:
@@ -513,7 +513,7 @@ service:
 
 ### eBPF Tracing：零代码全栈观测（2026 兴起）
 
-**OpenTelemetry + eBPF** 让 Trace 采集**完全跳过应用 SDK**——内核直接抓 syscalls。
+**OpenTelemetry + eBPF** 让 Trace 采集**完全跳过应用 SDK**，由内核直接抓 syscalls。
 
 | 工具 | 特色 |
 |------|------|
@@ -531,7 +531,7 @@ service:
 | **性能开销** | 1-5% | < 1% |
 | **部署位置** | 应用内 | 内核态 |
 
-**2026 趋势**：**SDK + eBPF 混合**——SDK 抓业务上下文，eBPF 补全网络层和未被 instrument 的依赖。
+**2026 趋势**：**SDK + eBPF 混合**（SDK 抓业务上下文，eBPF 补全网络层和未被 instrument 的依赖）。
 
 ---
 
@@ -562,7 +562,7 @@ service:
 
 ### 四大黄金信号 vs 用户视角 SLI
 
-Google SRE 提出的"四大黄金信号"（Latency / Traffic / Errors / Saturation）是**服务端视角**——关注实例健康。真正能衡量"用户感受"的是**用户视角 SLI**：
+Google SRE 提出的"四大黄金信号"（Latency / Traffic / Errors / Saturation）是**服务端视角**，关注实例健康。真正能衡量"用户感受"的是**用户视角 SLI**：
 
 | 视角 | 例子 | 谁会看 |
 |------|------|--------|

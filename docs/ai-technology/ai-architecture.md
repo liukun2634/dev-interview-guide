@@ -709,7 +709,7 @@ MCP **不替代 Function Calling / Tool Calling**：Function Calling 是模型�
 
 **要点**：
 
-**架构全景**：
+**整体架构**：
 
 ```mermaid
 graph TD

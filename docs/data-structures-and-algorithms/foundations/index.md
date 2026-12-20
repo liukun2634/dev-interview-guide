@@ -36,7 +36,7 @@ title: 基础知识
 4. 进阶看 [高阶算法模板](./advanced-templates)，覆盖 KMP / Manacher / 树状数组 / 线段树 等大厂高阶题型。
 5. 遇到计数题看 [取模与快速幂](./modular-arithmetic)，把“边算边取模 + 快速幂 + 逆元”三件套讲透。
 6. 然后看 [Java 环境配置](./java-problem-solving-basics)，把常用模板和实现成本压下来。
-7. 再看 [调试技巧](./debug-and-review)，把做题闭环补齐。
+7. 再看 [调试技巧](./debug-and-review)，补齐调试与复盘流程。
 8. 最后看 [AI 时代刷题](./ai-assisted-practice)，明确 AI 该怎么用，而不是被它替代。
 
 ## 当前范围

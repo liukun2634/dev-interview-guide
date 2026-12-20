@@ -9,7 +9,7 @@ title: Harness Engineering：执行循环与控制边界
 > **系列导航**：本页为 Harness Engineering 上篇，聚焦 Harness 核心定位（为何 Harness ≠ Prompt / RAG）、System Prompt 分层、Skill 路由切换、Agent Loop 执行循环、上下文预算与 Prompt Caching、三层安全/权限/沙箱控制及主流 SDK 对比。持久化检查点、崩溃恢复与副作用对账、Tracing 及离线故障注入实验请阅读下篇 [Harness 持久化恢复、幂等与评测](./harness-recovery-and-eval)。
 
 ::: tip 💡 核心要点
-Harness 是围绕 LLM 构建的**运行时与环境脚手架**：组装指令和上下文、发现与分发工具、运行 Agent Loop、管理权限/沙箱与审批、压缩历史、调度 Subagents，并配合检查点、验证闭环和 Tracing 保持长任务可恢复。LLM 决定下一步，Harness 决定它能看到什么、能做什么、何时暂停以及如何证明完成。Harness Engineering 就是把这一层从“手工 while 循环”提升为可测试、可恢复、可审计的工程系统。
+Harness 是围绕 LLM 构建的**运行时与环境脚手架**：组装指令和上下文、发现与分发工具、运行 Agent Loop、管理权限/沙箱与审批、压缩历史、调度 Subagents，并配合检查点、验证机制和 Tracing 保持长任务可恢复。LLM 决定下一步，Harness 决定它能看到什么、能做什么、何时暂停以及如何证明完成。Harness Engineering 就是把这一层从“手工 while 循环”提升为可测试、可恢复、可审计的工程系统。
 :::
 
 ## Harness 运行时控制边界总览
@@ -22,7 +22,7 @@ flowchart TD
     BUD -->|"超限"| STOP["确定性返回未完成状态<br/>不追加模型调用"]
     BUD -->|"充足"| LLM["LLM 推理调用<br/>Stable Prefix Prompt Cache + Structured Output"]
     LLM --> DEC{"stop_reason"}
-    DEC -->|"end_turn"| VER["独立 Verifier / 验收检查<br/>见下篇持久化与验证闭环"]
+    DEC -->|"end_turn"| VER["独立 Verifier / 验收检查<br/>见下篇持久化与验证"]
     DEC -->|"tool_use"| G2["执行防线<br/>白名单权限 / 参数校验 / HITL 人工审批"]
     G2 -->|"拒绝"| ERR["拦截并回传受控错误"]
     G2 -->|"放行"| SBX["受控沙箱 / 工具执行<br/>写入 Checkpoint 与 Trace"]
@@ -828,4 +828,4 @@ Harness 是围绕 LLM 构建的运行时控制框架，解决"LLM 只是大脑�
 
 ---
 
-> **继续阅读**：下一篇深入长任务可靠性——[Harness 持久化恢复、幂等与评测](./harness-recovery-and-eval)（覆盖 Checkpoint 与验证闭环、`operation_key` 幂等与崩溃对账、暂停/重试/取消语义、Tracing 与可运行离线故障注入实验）。
+> **继续阅读**：下一篇深入长任务可靠性——[Harness 持久化恢复、幂等与评测](./harness-recovery-and-eval)（覆盖 Checkpoint 与验证机制、`operation_key` 幂等与崩溃对账、暂停/重试/取消语义、Tracing 与可运行离线故障注入实验）。

@@ -33,7 +33,7 @@ FastAPI 并非独立的网络服务器，而是站在四个核心组件之上：
 
 1. **进程管理层（Gunicorn / K8s 多副本）**：由于 CPython GIL 限制单进程无法利用多核 CPU，生产环境通常按 CPU 核数启动多个 Worker（在容器编排中更推荐“1 容器 1 Uvicorn 进程 + K8s 多 Pod 副本”，简化资源隔离与监控）。
 2. **ASGI 服务器（Uvicorn）**：基于 `uvloop`（libuv 封装）与 `httptools` 驱动事件循环，处理 HTTP/1.1、WebSocket 与生命周期事件（`lifespan`）。
-3. **Web 底座（Starlette）**：提供路由、中间件、流式响应、异常处理器与 `anyio` 线程池适配。
+3. **底层 Web 框架（Starlette）**：提供路由、中间件、流式响应、异常处理器与 `anyio` 线程池适配。
 4. **类型与校验层（Pydantic v2 + `Depends`）**：Pydantic v2 核心以 Rust（`pydantic-core`）重写，请求体解析与 JSON 序列化性能较 v1 提升数倍；`Depends` 提供请求级依赖注入，支持 `yield` 语法自动清理资源，且同一请求内相同依赖默认缓存复用一次。
 
 ### 2.2 头号生产事故：在 `async def` 中调用同步阻塞代码

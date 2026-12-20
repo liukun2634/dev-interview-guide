@@ -7,7 +7,7 @@ title: Java 环境配置
 <span class="dig-tag dig-tag--category">基础知识</span> <span class="dig-tag dig-tag--easy">⭐ 入门</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
 ::: tip 💡 章节范围
-本页是 **Java 刷题的 API 速查手册**——把面试/笔试常用 Java API（数组、字符串、List、Map、Set、TreeMap、Deque、PriorityQueue、位运算、Math、Comparator）按场景整理，每行代码都带行内注释和必踩坑。算法思路与套路见 [基础算法模板](./basic-templates) 和 [高阶算法模板](./advanced-templates)；Java 语言本身的语法、JVM、并发原理见 [Java 体系](../../programming-languages/java-fundamentals)。
+本页是 **Java 刷题的 API 速查手册**，把面试/笔试常用 Java API（数组、字符串、List、Map、Set、TreeMap、Deque、PriorityQueue、位运算、Math、Comparator）按场景整理，每行代码都带行内注释和必踩坑。算法思路与套路见 [基础算法模板](./basic-templates) 和 [高阶算法模板](./advanced-templates)；Java 语言本身的语法、JVM、并发原理见 [Java 体系](../../programming-languages/java-fundamentals)。
 :::
 
 ## 这页解决什么问题
@@ -259,7 +259,7 @@ String s3 = String.format("%03d", 7);               // 格式化 → "007"
 **ArrayList** 是 Java 刷题用得最多的"动态数组"：底层一根 `Object[]`，元素按下标随机访问 `O(1)`、末尾追加均摊 `O(1)`、中间插入/删除 `O(n)`。**它就是数组的可变长封装**，几乎所有需要"长度不固定的数组"场景都用它（DFS 回溯收集路径、分组、邻接表、按行存二维结果）。
 
 - **vs 数组 `int[]`**：数组长度定死、性能极致、但要装箱才能放进集合；`ArrayList` 长度自动扩容（每次 1.5×），但只能存 `Integer` 等包装类型，**不能直接存 `int`**。
-- **vs `LinkedList`**：刷题**永远用 `ArrayList`**——`LinkedList` 的 `get(i)` 是 `O(n)`，缓存不友好，几乎一无是处。需要双端队列用 `ArrayDeque`，不用 `LinkedList`。
+- **vs `LinkedList`**：刷题**永远用 `ArrayList`**，因为 `LinkedList` 的 `get(i)` 是 `O(n)`，缓存不友好，几乎一无是处。需要双端队列用 `ArrayDeque`，不用 `LinkedList`。
 - **初始容量**：能预估大小时给 `new ArrayList<>(n)`，避免反复扩容；默认初始容量 10。
 
 ```java
@@ -382,16 +382,16 @@ List<Integer> c2 = new ArrayList<>(List.of(1, 2, 3)); // 可变 ← 刷题首选
 #### 5 大避坑（必背）
 
 ::: warning ⚠️ 这 5 个错你写过至少 2 个
-1. **`Arrays.asList(int[])` 是 `List<int[]>`**——基本类型不会展开装箱；只能用 `Arrays.stream(nums).boxed()...`
-2. **`list.toArray()` 返回 `Object[]`**——不能强转 `int[][]` / `String[]`；必须传 `toArray(new T[0])`
-3. **`List<List<Integer>>` 不能直接 `toArray(new int[0][])`**——会抛 `ArrayStoreException`（内层是 `List` 不是 `int[]`）；得 stream + `mapToInt` 转一层（见上面例 5）
-4. **`Arrays.asList(1,2,3)` / `List.of(...)` 是固定大小**——`add`/`remove` 抛 `UnsupportedOperationException`；要可变就外面包 `new ArrayList<>(...)`
-5. **`new ArrayList<>(arr)` 编译错**——构造器要 `Collection` 不是数组；**`int[]` 要 stream 装箱**，**`Integer[]` / `String[]` 要先 `List.of(arr)` 包一层** → `new ArrayList<>(List.of(arr))`
+1. **`Arrays.asList(int[])` 是 `List<int[]>`**：基本类型不会展开装箱；只能用 `Arrays.stream(nums).boxed()...`
+2. **`list.toArray()` 返回 `Object[]`**：不能强转 `int[][]` / `String[]`；必须传 `toArray(new T[0])`
+3. **`List<List<Integer>>` 不能直接 `toArray(new int[0][])`**：会抛 `ArrayStoreException`（内层是 `List` 不是 `int[]`）；得 stream + `mapToInt` 转一层（见上面例 5）
+4. **`Arrays.asList(1,2,3)` / `List.of(...)` 是固定大小**：`add`/`remove` 抛 `UnsupportedOperationException`；要可变就外面包 `new ArrayList<>(...)`
+5. **`new ArrayList<>(arr)` 编译错**：构造器要 `Collection` 不是数组；**`int[]` 要 stream 装箱**，**`Integer[]` / `String[]` 要先 `List.of(arr)` 包一层** → `new ArrayList<>(List.of(arr))`
 :::
 
 #### `toArray(new T[0])` 为什么传 0
 
-不是浪费——`toArray` **忽略传入数组的长度**，按 List 实际大小**重新分配**返回。传 `new T[0]` 是 JVM 推荐写法，**JIT 内联后比传 `new T[list.size()]` 还快**。**唯一例外**：传入数组比 List 大时会复用并把剩余位置填 `null`——所以刷题永远传 0。
+不会浪费：`toArray` **忽略传入数组的长度**，按 List 实际大小**重新分配**返回。传 `new T[0]` 是 JVM 推荐写法，**JIT 内联后比传 `new T[list.size()]` 还快**。**唯一例外**：传入数组比 List 大时会复用并把剩余位置填 `null`，所以刷题永远传 0。
 
 ### 排序模式速查（一维 / 二维 / 字符串 / 字符）
 
@@ -436,7 +436,7 @@ Arrays.sort(words, (a, b) -> a.length() != b.length()
 
 #### 2. 二维数组排序（区间 / 会议室 / 排程必考）
 
-二维数组 `int[][]` 排序是 **LeetCode 56/57/452/1235** 等区间题的核心套路。**`Arrays.sort(int[][], Comparator)` 是允许的**——虽然基本类型一维不能用 Comparator，但**二维数组的元素是 `int[]`（引用类型）**，所以可以传 Comparator。
+二维数组 `int[][]` 排序是 **LeetCode 56/57/452/1235** 等区间题的核心套路。**`Arrays.sort(int[][], Comparator)` 是允许的**：虽然基本类型一维不能用 Comparator，但**二维数组的元素是 `int[]`（引用类型）**，所以可以传 Comparator。
 
 ```java
 int[][] intervals = {{1, 3}, {2, 6}, {8, 10}, {15, 18}};
@@ -471,7 +471,7 @@ Arrays.sort(tasks, Comparator.comparingLong(t -> t[0]));
 
 ::: warning ⚠️ 二维排序经典坑
 1. **`(a, b) -> a[0] - b[0]` 在大数下会溢出** → 改 `Integer.compare(a[0], b[0])` 或 `Comparator.comparingInt`
-2. **`int[][]` 排序是按 **引用** 整行交换**——不会破坏行内顺序
+2. **`int[][]` 排序是按 **引用** 整行交换**，不会破坏行内顺序
 3. **不可以这样写**：`Arrays.sort(intervals, (a, b) -> a[0] - b[0] != 0 ? a[0] - b[0] : a[1] - b[1])` 在两列都有大值时双重溢出
 4. **想要稳定排序**？`Arrays.sort` 对**对象数组**（`int[][]` 算）**是稳定的**（TimSort）；对 `int[]` 基本类型用 Dual-Pivot QuickSort **不稳定**
 :::
@@ -581,7 +581,7 @@ Arrays.sort(boxed, Comparator.reverseOrder());            // 降序
 | `list.sort(Comparator)` | TimSort | O(n log n) | ✅ 稳定 |
 | `Arrays.parallelSort(...)` | 并行归并 | O(n log n) / p 核 | ✅ 稳定 |
 
-**结论**：刷题需要稳定排序时（比如多关键字、保留原顺序），**包装类型版本**自动稳定；**`int[]` 不稳定**——但刷题用 `int[]` 的场景几乎不在乎稳定性（值就是值）。
+**结论**：刷题需要稳定排序时（比如多关键字、保留原顺序），**包装类型版本**自动稳定；**`int[]` 不稳定**，但刷题用 `int[]` 的场景几乎不在乎稳定性（值就是值）。
 
 ### 哈希表 HashMap 与 HashSet
 

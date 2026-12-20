@@ -7,7 +7,7 @@ title: AI 前沿趋势与新范式
 <span class="dig-tag dig-tag--category">AI 技术</span> <span class="dig-tag dig-tag--hard">⭐⭐⭐ 高级</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
 ::: tip 💡 核心要点
-AI 工程正从"单模型调用"走向**可评估的复合系统**：AI Gateway 与 Model Routing 管理模型，Batch/Cache 控制成本，Structured Outputs 固化边界，Observability + Evals 形成质量闭环；Agent 侧则由 Harness 管理长时间执行，MCP、A2A、Agent Skills 分别解决工具连接、跨 Agent 协作和过程知识封装。以下“趋势”是基于已发布产品和规范的工程判断，不等于所有团队都已采用，更不把预测写成事实。
+AI 工程正从"单模型调用"走向**可评估的复合系统**：AI Gateway 与 Model Routing 管理模型，Batch/Cache 控制成本，Structured Outputs 固化边界，Observability + Evals 保障线上质量；Agent 侧则由 Harness 管理长时间执行，MCP、A2A、Agent Skills 分别解决工具连接、跨 Agent 协作和过程知识封装。以下“趋势”是基于已发布产品和规范的工程判断，不等于所有团队都已采用，更不把预测写成事实。
 :::
 
 ---
@@ -513,7 +513,7 @@ MCP 解决 AI 应用与工具/数据源的标准连接，A2A 解决独立 Agent 
 | "编程效率" | Agentic AI（Claude Code、Copilot cloud agent / agent mode） |
 | "怎么评估 AI 产品" | Evals-Driven Development + LLM-as-Judge |
 | "怎么监控 LLM 应用" | AI 可观测性（Tracing + 质量评估 + 成本分析） |
-| "模型选型" | 不是选一个模型，而是用 Router 按需分发 |
+| "模型选型" | 从绑定单一模型转为用 Router 按需分发 |
 | "端侧/隐私/离线" | SLM / 开放权重模型 + 设备实测 |
 | "开源 vs 闭源" | 区分开源与开放权重，按许可、质量、TCO 和合规选型 |
 | "自动优化 Prompt" | DSPy（声明式定义 + 自动编译优化） |

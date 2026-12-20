@@ -272,7 +272,7 @@ Linux 内核用于管理**物理页框**的分配算法：
 
 ## 用户态内存分配器对比（高性能服务必背）
 
-**面试 Top 题**："你的 Redis / 数据库为什么换 jemalloc？" —— glibc / jemalloc / tcmalloc / mimalloc 是 2026 高性能岗位必背。
+**面试 Top 题**："你的 Redis / 数据库为什么换 jemalloc？"glibc / jemalloc / tcmalloc / mimalloc 是 2026 高性能岗位必背。
 
 ### 4 大主流分配器
 
@@ -373,9 +373,9 @@ numastat -m
 
 ::: warning ⚠️ NUMA 经典坑
 
-> ① **数据库**（MySQL / PostgreSQL / Redis）跨 NUMA 节点访问会抬高延迟，且可能出现某个节点内存耗尽触发 swap（经典的“NUMA swap insanity”）——生产常用 `numactl --interleave=all` 均匀分布或将单实例显式绑定到单个 NUMA 节点。
+> ① **数据库**（MySQL / PostgreSQL / Redis）跨 NUMA 节点访问会抬高延迟，且可能出现某个节点内存耗尽触发 swap（经典的“NUMA swap insanity”）；生产常用 `numactl --interleave=all` 均匀分布或将单实例显式绑定到单个 NUMA 节点。
 >
-> ② **K8s 1.18+ Topology Manager** 支持 NUMA 感知调度——大模型推理 / 高频交易必开。
+> ② **K8s 1.18+ Topology Manager** 支持 NUMA 感知调度，大模型推理 / 高频交易必开。
 >
 > ③ **JVM `-XX:+UseNUMA`** 让 G1 GC NUMA 感知，但仅在 Parallel GC 完全启用。
 
@@ -431,7 +431,7 @@ echo never    > /sys/kernel/mm/transparent_hugepage/enabled    # 禁用
 
 ### Linux 6.x 新增 mTHP（multi-size THP）
 
-**Linux 6.1+ 引入 mTHP** —— 不再只有 2MB 一档，支持 16KB / 64KB / 1MB / 2MB / 16MB 多种大页，根据 vma 大小自适应。**减少 THP 抖动 + 保留大页收益**，2026 起主流发行版默认。
+**Linux 6.1+ 引入 mTHP**：不再只有 2MB 一档，支持 16KB / 64KB / 1MB / 2MB / 16MB 多种大页，根据 vma 大小自适应。**减少 THP 抖动 + 保留大页收益**，2026 起主流发行版默认。
 
 ---
 
@@ -490,7 +490,7 @@ dmesg | grep -i "killed process"
 
 ### Linux 性能排障证据链闭环：P99 飙升与容器偶发 OOM 实战
 
-在生产故障中，CPU、I/O 与内存问题往往互为因果——只看单一指标极易被伪因误导。下面以一道经典现场题为例，完整演练从症状到复测验收的证据链闭环。
+在生产故障中，CPU、I/O 与内存问题往往互为因果，只看单一指标极易被伪因误导。下面以一道经典现场题为例，完整演练从症状定位到复测验收的排查证据链。
 
 #### 1. 故障症状
 
@@ -537,7 +537,7 @@ $ pidstat -d -u 1
 14:22:02     1000     18421  15360.00    512.00      0.00     142  agg-worker
 ```
 
-- 业务进程 `agg-worker`（PID 18421）的 **`%system = 26%` 高于 `%usr = 18%`**，且内核回收线程 `kswapd0` 持续活跃（5% `%system`）——明确指向**内核内存回收路径**。
+- 业务进程 `agg-worker`（PID 18421）的 **`%system = 26%` 高于 `%usr = 18%`**，且内核回收线程 `kswapd0` 持续活跃（5% `%system`），明确指向**内核内存回收路径**。
 - `kB_rd/s = 15360`（约 15 MiB/s）、`iodelay = 142`（高 I/O 等待），而 `kB_wr/s` 仅 `512` → 排除了“写日志打爆磁盘”的假设（证伪 H1 的同步写盘分支）。补充执行 `pidstat -r -p 18421 1` 可观测到 `majflt/s`（主缺页次数/秒）同步飙升，说明读盘来自频繁主缺页重读。
 
 **证据 3：`/proc/pressure/memory`（Linux PSI 量化内存导致的任务停顿占比）**
@@ -581,7 +581,7 @@ pgsteal 1984200
 
 #### 4. 排除伪因：三类相似症状的鉴别要点
 
-- **为什么不是 H1（Swap / 业务写盘瓶颈）**：`vmstat` 中 `si/so = 0` 且 `bo` 很低；高 `bi` 与高 `wa` 并非业务主动读盘，而是 **`workingset_refault_file` 飙升** 导致的次生现象——`anon` 不断侵占配额，内核被迫把正在使用的共享库/可执行代码页与数据文件页踢出 Page Cache，下毫秒又立刻触发主缺页从磁盘重读（Thrashing）。如果只看 `vmstat` 的 `wa=30%` 就去升级 SSD，问题根本不会消失。
+- **为什么不是 H1（Swap / 业务写盘瓶颈）**：`vmstat` 中 `si/so = 0` 且 `bo` 很低；高 `bi` 与高 `wa` 并非业务主动读盘，而是 **`workingset_refault_file` 飙升** 导致的次生现象：`anon` 不断侵占配额，内核被迫把正在使用的共享库/可执行代码页与数据文件页踢出 Page Cache，下毫秒又立刻触发主缺页从磁盘重读（Thrashing）。如果只看 `vmstat` 的 `wa=30%` 就去升级 SSD，问题根本不会消失。
 - **为什么不是 H2（单纯 Page Cache 回收抖动）**：若根因是日志/文件读写冲高 Page Cache，`memory.stat` 中应是 `file` 占大头、`anon` 保持平稳，且一般可通过回收文件页避免持续 OOM。本案中 `anon` 单调爬坡到 `3.63 GiB`（超过 `memory.high`）、`file` 仅剩 `184 MiB`，且 `high/max/oom_kill` 持续递增，铁证指向 **H3：真实匿名内存泄漏（或无界缓存）**。
 
 #### 5. 排障决策树
@@ -615,7 +615,7 @@ flowchart TD
 
 ## CPU 缓存与并发底层
 
-理解 CPU 缓存层级、**MESI 协议**、**伪共享**、**内存屏障**是 2025-2026 年中高级面试**区分候选人深度**的硬核话题——尤其在写并发库、做性能优化时是绕不开的基本功。
+理解 CPU 缓存层级、**MESI 协议**、**伪共享**、**内存屏障**是 2025-2026 年中高级面试**区分候选人深度**的硬核话题，尤其在写并发库、做性能优化时是绕不开的基本功。
 
 ### CPU 缓存层级
 
@@ -647,7 +647,7 @@ flowchart TD
 
 ### Cache Line：缓存的最小单位
 
-CPU 不会一字节一字节读内存，而是**按 cache line（缓存行）整块读写**——**通常是 64 字节**。
+CPU 不会一字节一字节读内存，而是**按 cache line（缓存行）整块读写**（**通常是 64 字节**）。
 
 ```
 读 1 字节 a → 实际读了 a 所在的整个 64 字节 cache line
@@ -725,9 +725,9 @@ class PaddedCounter {
 
 ::: warning ⚠️ 哪些场景必须考虑伪共享
 
-1. **高频并发计数器**（监控埋点、统计）—— `LongAdder` 内部就用了 `@Contended` 的 `Cell`
-2. **生产者-消费者队列的 head / tail 指针** —— Disruptor 的 Sequence 对象就用 Padding
-3. **线程本地数据数组** —— 不要用相邻索引存不同线程的数据
+1. **高频并发计数器**（监控埋点、统计）：`LongAdder` 内部就用了 `@Contended` 的 `Cell`
+2. **生产者-消费者队列的 head / tail 指针**：Disruptor 的 Sequence 对象就用 Padding
+3. **线程本地数据数组**：不要用相邻索引存不同线程的数据
 
 :::
 
@@ -749,7 +749,7 @@ CPU 为了性能会**乱序执行**指令；编译器也会做指令重排。**�
 Java 内存模型（JMM）对 `volatile` 定义的是**语言级的 happens-before、可见性与有序性语义**（详见 [同步与锁原理](./synchronization) 与 [JVM 内部原理 — Java 内存模型](../programming-languages/jvm-internals#_2-java-内存模型-jmm)）：
 - **happens-before**：对某个 `volatile` 变量的写，happens-before 后续任意线程对同一个 `volatile` 变量的读；因此写入线程在 `volatile` 写之前的所有普通写入，对读到该值的线程也一并可见。
 - **有序性**：禁止编译器与处理器把跨越 `volatile` 读/写边界的相关操作做违反 JMM 语义的重排。
-- **不要把语义误写成“立刻刷回主存”或绑定某条固定硬件指令**：现代多核 CPU 通过 MESI/MOESI 缓存一致性协议在核间同步缓存行，满足可见性只需要约束 store buffer 排空与指令顺序，**并不要求绕过缓存直接写回主存 DRAM**。具体生成什么机器指令取决于 JVM 与目标架构——例如 x86-64（TSO 强内存模型）上，HotSpot 在 `volatile` 写后通常使用 `lock addl $0, (%rsp)` 等带 `lock` 前缀的指令来实现 StoreLoad 语义，而不是一律生成 `mfence`；ARM64 等弱内存模型架构则常使用 `stlr` / `ldar`（release-store / acquire-load）或 `dmb` 屏障指令。
+- **不要把语义误写成“立刻刷回主存”或绑定某条固定硬件指令**：现代多核 CPU 通过 MESI/MOESI 缓存一致性协议在核间同步缓存行，满足可见性只需要约束 store buffer 排空与指令顺序，**并不要求绕过缓存直接写回主存 DRAM**。具体生成什么机器指令取决于 JVM 与目标架构：例如 x86-64（TSO 强内存模型）上，HotSpot 在 `volatile` 写后通常使用 `lock addl $0, (%rsp)` 等带 `lock` 前缀的指令来实现 StoreLoad 语义，而不是一律生成 `mfence`；ARM64 等弱内存模型架构则常使用 `stlr` / `ldar`（release-store / acquire-load）或 `dmb` 屏障指令。
 
 ```java
 volatile boolean ready = false;
@@ -811,7 +811,7 @@ CPU 缓存围绕 **64 字节 Cache Line** 与 **MESI 一致性协议** 工作；
 
 ### Q3：malloc 底层是怎么实现的？
 
-**答题思路**：分两层回答——用户态 glibc 的空闲链表复用，以及向 OS 申请内存的两种方式。
+**答题思路**：分两层回答，即用户态 glibc 的空闲链表复用，以及向 OS 申请内存的两种方式。
 
 > `malloc` 分两层工作：
 >

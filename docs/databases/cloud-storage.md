@@ -417,7 +417,7 @@ s3 = boto3.client(
 
 ## 数据湖（Data Lake）— 对象存储的 AI 时代新角色
 
-**2024-2026 趋势**：对象存储是**数据湖底座**——AI 训练、BI 分析、ML feature store 都基于对象存储。
+**2024-2026 趋势**：对象存储已成为**数据湖的底层存储**，AI 训练、BI 分析、ML feature store 均建立在其上。
 
 ### 数据湖核心生态
 
@@ -532,7 +532,7 @@ table.history()          # Time Travel 查询历史
 >
 > **安全核心**：① **禁用共享密钥**，强制 Entra ID / IAM Role / Workload Identity；② **Presigned URL / SAS** 给前端直传，绑定 IP + HTTPS + 短过期；③ **默认 Block Public Access**，防 Capital One 那种灾难；④ **WORM 不可变存储** 用于合规 + 防勒索；⑤ **跨区域复制 GRS** 做灾备。
 >
-> **2026 新角色**：对象存储已是**数据湖底座**——S3 / ADLS Gen2 + Iceberg / Delta Lake + Trino 是 AI 训练和 BI 分析的标准栈。
+> **2026 新角色**：对象存储已成为**数据湖底层存储**：S3 / ADLS Gen2 + Iceberg / Delta Lake + Trino 是 AI 训练和 BI 分析的标准栈。
 
 ---
 

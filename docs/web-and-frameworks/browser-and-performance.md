@@ -7,7 +7,7 @@ title: 浏览器渲染、缓存与前端安全性能
 <span class="dig-tag dig-tag--category">前端与全栈基础</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 中等</span> <span class="dig-tag dig-tag--hot">🔥🔥🔥 高频</span>
 
 ::: tip 💡 核心要点
-前端与全栈系统排查常常横跨四层：**浏览器如何把字节变成像素（渲染管线）**、**资源如何命中缓存不重复拉取（HTTP 缓存）**、**跨域与凭证边界如何防守（CORS / Cookie / XSS / CSRF）**，以及**如何用 Core Web Vitals 量化并闭环优化首屏与交互体验**。本页把这四条主线串成一套可落地的因果链路。
+前端与全栈系统排查常常横跨四层：**浏览器如何把字节变成像素（渲染管线）**、**资源如何命中缓存不重复拉取（HTTP 缓存）**、**跨域与凭证边界如何防守（CORS / Cookie / XSS / CSRF）**，以及**如何用 Core Web Vitals 量化并持续优化首屏与交互体验**。本页把这四条主线串成一套可落地的因果链路。
 :::
 
 ---
@@ -177,7 +177,7 @@ Google Core Web Vitals 用三个以真实用户感知为核心的指标衡量体
 | **INP**<br/>(Interaction to Next Paint) | **交互响应性**：页面全生命周期内用户点击/按键到下一帧绘制完成的高分位延迟（= 输入延迟 + 回调处理 + 渲染呈现） | `≤ 200ms` | 主线程存在 > 50ms 的长任务、超大 JS bundle 解析、单次交互触发大面积重排重绘 | 1. **长任务拆分**：用 `scheduler.yield()` / `MessageChannel` 让出主线程，重计算迁入 Web Worker<br/>2. **代码分割（Code Splitting）**：路由懒加载 + Tree Shaking 缩减首包体积<br/>3. 缩减 DOM 规模（长列表用虚拟滚动）与消除强制同步布局 |
 | **CLS**<br/>(Cumulative Layout Shift) | **视觉稳定性**：非用户预期触发的页面元素意外位移累积分数 | `≤ 0.1` | 图片/视频/广告位未声明尺寸、异步数据返回后把已有内容顶下去、Web 字体加载引发 FOUT/FOIT 跳动 | 1. 图片/视频显式设置 `width`/`height` 或 CSS `aspect-ratio` 预留占位<br/>2. 异步组件用固定高度骨架屏占位，避免在视口上方动态插入 Banner<br/>3. 字体配 `font-display: swap` + `size-adjust` 对齐回退字体度量<br/>4. 动画优先使用 `transform` 而非 `top`/`margin` |
 
-**性能观测与闭环**：实验室数据（Lighthouse、Chrome DevTools Performance 面板）用于复现与归因，线上真实用户体验（RUM）通过 `PerformanceObserver`（或 `web-vitals` 库）按 P75 分位上报 LCP/INP/CLS，变更上线后按同分位对比验证，而不是只看单次本地跑分。
+**性能观测与回归验证**：实验室数据（Lighthouse、Chrome DevTools Performance 面板）用于复现与归因，线上真实用户体验（RUM）通过 `PerformanceObserver`（或 `web-vitals` 库）按 P75 分位上报 LCP/INP/CLS，变更上线后按同分位对比验证，而不是只看单次本地跑分。
 
 ---
 
@@ -211,4 +211,4 @@ FID（First Input Delay）只测量**页面加载后的第一次交互**，而�
 | 发版后用户一直看到旧页面 / 静态资源重复请求 | SPA `index.html` 配 `no-cache` + Hash 资源配 `max-age=31536000, immutable` |
 | 跨域接口多出一条 `OPTIONS` / 带 Cookie 报 CORS 错 | 简单请求 vs 预检请求、`credentials: 'include'` 禁止 `Allow-Origin: *` |
 | 富文本注入脚本 vs 跨站伪造表单提交 | XSS（输出转义 + DOMPurify + CSP）vs CSRF（SameSite + Token + Origin） |
-| 页面加载慢 / 点击卡顿 / 页面内容乱跳 | Core Web Vitals：LCP / INP / CLS 对应归因与优化闭环 |
+| 页面加载慢 / 点击卡顿 / 页面内容乱跳 | Core Web Vitals：LCP / INP / CLS 对应归因与优化流程 |

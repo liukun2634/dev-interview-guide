@@ -58,7 +58,7 @@ title: Java 云原生框架（Quarkus / Micronaut / Helidon vs Spring Boot）
 
 ### 核心理念
 
-> **「Supersonic Subatomic Java」**——Red Hat 出品；目标是让 Java 在 Kubernetes / Serverless 上**像 Node.js 一样轻**。
+> **「Supersonic Subatomic Java」**：Red Hat 出品，目标是让 Java 在 Kubernetes / Serverless 上**像 Node.js 一样轻**。
 
 ### 架构特点
 
@@ -130,7 +130,7 @@ quarkus ext add hibernate-orm-panache, kafka, redis-client, smallrye-jwt
 
 ### 核心理念
 
-> **「Cloud Native, Polyglot, Fast」**——Object Computing（Grails 团队）出品；**API 设计最像 Spring**，迁移成本最低。
+> **「Cloud Native, Polyglot, Fast」**：Object Computing（Grails 团队）出品，**API 设计最像 Spring**，迁移成本最低。
 
 ### 架构特点
 
@@ -235,11 +235,11 @@ public class OrderResource {
 
 | 变化 | 影响 |
 |------|------|
-| **JDK 21 强制** | 全面拥抱**虚拟线程**——Helidon Níma 是首个**完全基于虚拟线程**的 Web 服务器 |
+| **JDK 21 强制** | 全面拥抱**虚拟线程**，Helidon Níma 是首个**完全基于虚拟线程**的 Web 服务器 |
 | **干掉 Netty 依赖（Helidon SE）** | Níma 用纯虚拟线程 + Loom，性能与异步代码相当但写法是同步的 |
 | **MP 4.0** | 完整 MicroProfile 6.0 + Jakarta EE 10 |
 
-**核心理念**：「**虚拟线程时代不再需要复杂的响应式 API**」——Helidon 4 用同步代码 + 虚拟线程拿到了响应式的性能。这是与 Quarkus / WebFlux 的根本理念差异。
+**核心理念**：「**虚拟线程时代不再需要复杂的响应式 API**」。Helidon 4 用同步代码 + 虚拟线程拿到了响应式的性能，这是与 Quarkus / WebFlux 的根本理念差异。
 
 ---
 
@@ -288,10 +288,10 @@ public class OrderResource {
 
 | 框架 | 一句话 |
 |------|--------|
-| **Spring Boot** | "**企业默认**——生态最大、招聘最易、稳定第一" |
-| **Quarkus** | "**云原生首选**——Red Hat 支持、生态完整、Dev Mode 神器" |
-| **Micronaut** | "**GraalVM 优等生 + Spring 迁移友好**——零反射、API 像 Spring" |
-| **Helidon** | "**最快 + 最简**——Helidon SE 玩极致性能；Helidon MP 走 MicroProfile 标准" |
+| **Spring Boot** | "**企业默认**：生态最大、招聘最易、稳定第一" |
+| **Quarkus** | "**云原生首选**：Red Hat 支持、生态完整、Dev Mode 神器" |
+| **Micronaut** | "**GraalVM 优等生 + Spring 迁移友好**：零反射、API 像 Spring" |
+| **Helidon** | "**最快 + 最简**：Helidon SE 玩极致性能；Helidon MP 走 MicroProfile 标准" |
 
 ---
 
@@ -318,7 +318,7 @@ public class OrderResource {
 
 ## CRaC（Coordinated Restore at Checkpoint）：另一条加速路线
 
-> CRaC 不是新框架，而是 OpenJDK 项目——**让任何 JVM 应用预热后做 checkpoint，重启从 checkpoint 恢复**，启动从秒级到毫秒级。
+> CRaC 不是新框架，而是 OpenJDK 项目：**让任何 JVM 应用预热后做 checkpoint，重启从 checkpoint 恢复**，启动从秒级到毫秒级。
 
 | 维度 | **GraalVM Native Image** | **CRaC** |
 |------|-------------------------|---------|
@@ -353,7 +353,7 @@ java -XX:CRaCRestoreFrom=./cr   # 50-200 ms 即可对外服务
 
 ### Q2: Quarkus 和 Spring Boot 怎么选？
 
-简单的判断：① **已有 Spring 大项目**——继续 Spring Boot 3 + AOT，平滑优化；② **新项目 + K8s/Serverless**——Quarkus 首选；③ **强 Reactive 需求**——Quarkus（Mutiny + Vert.x）或 Spring WebFlux；④ **不想学新 API**——Micronaut（API 像 Spring）；⑤ **追求极致简洁 + 虚拟线程**——Helidon 4。
+简单的判断：① **已有 Spring 大项目**：继续 Spring Boot 3 + AOT，平滑优化；② **新项目 + K8s/Serverless**：Quarkus 首选；③ **强 Reactive 需求**：Quarkus（Mutiny + Vert.x）或 Spring WebFlux；④ **不想学新 API**：Micronaut（API 像 Spring）；⑤ **追求极致简洁 + 虚拟线程**：Helidon 4。
 
 ### Q3: 编译期 DI 和 运行时 DI 的差别？
 

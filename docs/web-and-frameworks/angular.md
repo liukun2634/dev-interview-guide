@@ -14,7 +14,7 @@ Angular 是 Google 出品的全功能前端框架，内置模块化、依赖注�
 
 ## 版本演进时间线
 
-Angular 的发展可分为**两段历史**：AngularJS（1.x）和 Angular（2+）。两者不是升级关系，而是完全不同的两个框架。Angular 2+ 之后每 6 个月发布一个大版本（5 月、11 月），节奏极其稳定。
+Angular 的发展可分为**两段历史**：AngularJS（1.x）和 Angular（2+）。两者属于完全不同的两个框架，并无向下兼容的升级关系。Angular 2+ 之后每 6 个月发布一个大版本（5 月、11 月），节奏极其稳定。
 
 ### 第一段：AngularJS（2010 – 2021，已 EOL）
 
@@ -753,7 +753,7 @@ class CartIcon {
 | **变更检测** | **细粒度**（只更新读取的组件） | 依赖 Zone.js / async pipe |
 
 ::: warning ⚠️ Zoneless（Angular 18+ 实验、20 稳定）的真实边界
-Zoneless 的核心不是“强制把全项目改写成 Signals”，而是**去掉 Zone.js 对异步 API 的隐式全局拦截，改为只响应显式通知 Angular 的变更来源**——包括模板中读取的 Signal 变化、`async` 管道、模板事件监听、组件输入更新以及显式调用 `ChangeDetectorRef.markForCheck()`。真正会失效的写法，是在 `setTimeout`/`Promise`/手动 `subscribe()` 中直接修改普通组件属性却不通知 Angular（因此已严格遵循 `OnPush` 规范的组件通常更容易平滑迁移到 Zoneless）。
+Zoneless 并不要求把全项目强制改写成 Signals，其核心在于**去掉 Zone.js 对异步 API 的隐式全局拦截，改为只响应显式通知 Angular 的变更来源**（包括模板中读取的 Signal 变化、`async` 管道、模板事件监听、组件输入更新以及显式调用 `ChangeDetectorRef.markForCheck()`）。真正会失效的写法，是在 `setTimeout`/`Promise`/手动 `subscribe()` 中直接修改普通组件属性却不通知 Angular（因此已严格遵循 `OnPush` 规范的组件通常更容易平滑迁移到 Zoneless）。
 :::
 
 ---
