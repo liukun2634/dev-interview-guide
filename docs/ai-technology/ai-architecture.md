@@ -258,7 +258,7 @@ export function normalizeFunctionCall(protocol, item) {
 
 - **文本事件**：Responses 按 `response.output_text.delta` 等类型消费，而不是读取 Chat Completions 的 `choices`。流结束也可能是失败、中断或输出不完整，应核对终态。
 - **工具参数**：按输出条目关联参数增量，等完整调用到达并通过校验后再执行。`response.function_call_arguments.done` 表示参数完成，不是工具执行成功。
-- **结构化回答**：Chat Completions 的 `response_format` 与 Responses 的 `text.format` 层级不同。拒答、截断和业务不合法要分别处理，不能把“可解析 JSON”当作成功。
+- **结构化回答**：Chat Completions 的 `response_format` 与 Responses 的 `text.format` 层级不同。拒答、截断和业务不合法要分别处理，不能把“可解析 JSON”当作成功。即使只是同一模型族的小版本升级（例如 Claude 5.5 升级到 Opus 5.6 / Sonnet 5.6），也可能改变底层契约：这两款 5.6 模型上的 Structured Outputs 不再保证严格 Schema 匹配，Thinking summaries 也改为整段返回而不再流式输出。因此服务端必须独立执行 Schema 校验并处理修复、重试或拒收，流式前端也不应假设摘要事件持续逐块到达。
 - **推理设置**：effort、采样参数、输出上限和工具强制选择并非跨模型通用。目标不支持的设置应明确报错，不静默丢字段来假装兼容。
 - **推理签名与不透明块**：原样保留其关联和顺序；是否可跨模型、账号或修改后的前缀继续使用，按供应商规则判断。不要解码、改写、伪造签名，也不要把这些块作为普通文本展示。
 
@@ -509,15 +509,15 @@ response = router.completion(model="smart", messages=[...])
 | GPT-6 Astra / `gpt-6-astra` | 输入不超过 272K Token | $10.00 | $1.00 | $50.00 |
 | GPT-6.1 Sol / `gpt-6.1-sol` | 输入不超过 272K Token | $2.00 | $0.10 | $10.00 |
 | GPT-6 Luna / `gpt-6-luna` | 输入不超过 272K Token | $0.10 | $0.01 | $0.50 |
-| Claude Opus 5.5 / `claude-opus-5-5` | 标准调用，支持的长上下文按标准单价 | $4.00 | $0.20 | $20.00 |
-| Claude Sonnet 5.5 / `claude-sonnet-5-5` | 标准调用，缓存命中价已于 10 月更新 | $2.00 | $0.10 | $10.00 |
+| Claude Opus 5.6 / `claude-opus-5-6` | 标准文本调用（长程 Agent 编程与知识工作） | $4.00 | 见价目表 | $20.00 |
+| Claude Sonnet 5.6 / `claude-sonnet-5-6` | 标准文本调用（常规编程、Agent 与企业任务） | $2.00 | 见价目表 | $10.00 |
 | Claude Haiku 5.5 / `claude-haiku-5-5` | 单次输入不超过 100K Token | $0.10 | $0.01 | $0.50 |
 | Claude Haiku 5.5 / `claude-haiku-5-5` | 单次输入超过 100K Token，含缓存输入 | $0.50 | $0.05 | $2.50 |
-| Gemini 3.8 Flash / `gemini-3.8-flash` | 优惠价至 2026-12-31，缓存另收存储费 | $0.75 | $0.075 | $3.75 |
+| Gemini 4 Hydrogen / `gemini-4-hydrogen` | 1M 共享上下文，面向高频执行与子 Agent 循环 | $1.50 | 见价目表 | $7.50 |
 
-<small>注：价格快照为 2026-10-10，实际费用以供应商最新价目表为准。</small>
+<small>注：价格快照为 2026-12-30，实际费用、缓存读写折扣及区域档位以供应商最新价目表为准。</small>
 
-Claude Sonnet 5 原计划在 2026-09-01 调整至 $3/$15 的涨价已取消，$2/$10 已成为标准价，旧预测不再适用。Gemini 3.8 Flash 官方公告的 2027-01-01 起 $1.50/$7.50 是未来计划，不是当前价格。OpenAI 的长上下文价格与表中不同，不能拿短上下文价格估算百万 Token 请求。
+截至 2026 年 12 月底，Claude Opus 5.6（`$4/$20`）与 Sonnet 5.6（`$2/$10`）延续标准档位定价，Gemini 4 Hydrogen 标准价为 `$1.50/$7.50`（早期 Gemini 3.8 Flash 至 2026-12-31 的阶段优惠即将到期，新项目预算应改按 Gemini 4 系列现行价目表核算）。OpenAI 在 11–12 月已陆续发布 `gpt-6.2-astra`、`gpt-6.2-sol` 与 `gpt-6.3-astra`，且长上下文阶梯价与短上下文不同，估算百万 Token 请求前需直接核对实时价目表。
 
 成本模型不要只写“输入 + 输出”：
 
@@ -533,7 +533,7 @@ $$
 
 推理强度是质量、延迟和成本的独立调节旋钮。不同供应商的参数和值不统一（例如 OpenAI 的 `reasoning.effort`、Gemini 的 `thinking_level`、Claude 自适应思考配合 `output_config.effort`），默认值也依模型而变。生产中应按任务路由并通过 Evals 选择档位：分类/抽取偏低，复杂调试和长程规划才提高；同时记录实际 reasoning tokens，不能假设“高”一定更好。
 
-对需要机器消费的结果，优先使用供应商支持的 **Structured Outputs / strict function calling**，用 JSON Schema 约束结构，而不是提示“只返回 JSON”。它能保证受支持 Schema 的形状，不保证字段事实正确；仍需处理拒答、截断、内容过滤和业务校验。工具参数用 Function Calling，面向用户的结构化响应使用响应 Schema，两者不要混为一谈。
+对需要机器消费的结果，优先使用供应商支持的 **Structured Outputs / strict function calling**，用 JSON Schema 约束结构，减少靠提示词约束格式带来的漂移。但模型侧约束的保证强度会随型号与版本变化（例如 Claude Opus 5.6 与 Sonnet 5.6 已不再保证严格 Schema 匹配），且形状合规也不代表字段事实正确；应用必须在服务端独立做 JSON 解析与 Schema 校验，并为违规输出设计修复、重试或拒收流程，同时处理拒答、截断、内容过滤和业务校验。工具参数用 Function Calling，面向用户的结构化响应使用响应 Schema，两者不要混为一谈。
 
 ---
 

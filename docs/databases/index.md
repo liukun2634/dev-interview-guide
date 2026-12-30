@@ -21,7 +21,7 @@ title: 数据库
 | [事务与锁](./transaction-lock) | ACID、隔离级别、MVCC、行锁/间隙锁/临键锁、死锁 | ⭐⭐⭐⭐⭐ |
 | [SQL 优化](./sql-optimization) | EXPLAIN、ICP/MRR/覆盖索引、慢 SQL 5 大场景 | ⭐⭐⭐⭐⭐ |
 | [MySQL 日志](./mysql-logs) | redo log、undo log、binlog、两阶段提交 | ⭐⭐⭐⭐ |
-| [PostgreSQL 深度](./postgresql) **🆕** | MVCC（与 MySQL 差异）、JSONB、PG vs MySQL 决策 | ⭐⭐⭐⭐ |
+| [PostgreSQL 深度](./postgresql) **🆕** | MVCC（与 MySQL 差异）、JSONB、PG 18/19（异步 I/O / `REPACK` / `WAIT FOR LSN`）与选型决策 | ⭐⭐⭐⭐ |
 
 ### 🔥 扩展与分布式
 

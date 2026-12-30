@@ -59,6 +59,137 @@ cargo update             # 更新依赖
 | **测试** | tokio-test / mockall / proptest |
 | **基准** | criterion |
 
+### 工程工具链与零开销性能优化
+
+生产级 Rust 仓库通常按业务域拆分为 **Cargo Workspace**，通过根 `Cargo.toml` 的 `[workspace.dependencies]` 统一依赖版本并共享 `target/` 编译缓存，显著缩短增量编译时间。发布二进制时，合理配置 `[profile.release]` 能在编译耗时与运行期性能之间取得平衡：
+
+```toml
+# 根目录 Cargo.toml
+[workspace]
+members = ["crates/core", "crates/api", "crates/worker"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3          # 极致性能优化（若优先缩体积可设为 "z" 或 "s"）
+lto = "thin"           # 跨 crate 内联优化；"fat" 性能略高但链接慢数倍
+codegen-units = 1      # 降低并行代码生成单元以解锁更多 LLVM 全局优化
+strip = "symbols"      # 去除调试符号，显著减小容器镜像体积
+panic = "abort"        # 取消栈展开表（适合无需 catch_unwind 的服务端）
+```
+
+**质量检查与性能分析三件套**：
+- **`cargo clippy --all-targets -- -D warnings`**：在 CI 阶段拦截多余 `.clone()`、低效集合操作与易错逻辑。
+- **`cargo +nightly miri test`**：Miri 在抽象机中逐条解释执行 Rust MIR，是排查 `unsafe` 代码**未定义行为（UB）**的利器，可精准捕获悬垂指针、数据竞争、越界访问与违反借用别名模型（Stacked/Tree Borrows）的问题。
+- **`cargo flamegraph`**：基于 `perf` / DTrace 采样生成 CPU 火焰图，配合 `debug = true`（或独立 `[profile.profiling]`）定位热路径上的分配、序列化与锁竞争。
+
+**减少热路径堆分配与克隆的两个高频手法**：
+- **`Arc<str>` 替代 `Arc<String>`**：跨线程共享只读字符串时，`Arc<String>` 需要经历 `Arc -> String -> 堆字节` 两层指针跳转；`Arc<str>` 把引用计数与字符串字节扁平化存在同一块堆内存中，少一次间接寻址且无需额外容量字段。
+- **`Cow<'_, str>`（Copy-on-Write）**：当函数绝大多数输入无需改写、仅少数情况需要转义或标准化时，返回 `Cow::Borrowed(input)` 做到零分配，仅在真正修改时才走 `Cow::Owned(...)`。
+
+---
+
+## `Send` / `Sync` 与异步并发陷阱
+
+Rust 依靠两个标记 Trait 在编译期阻断数据竞争：**`Send`** 表示值的所有权可以安全转移到另一线程，**`Sync`** 表示不可变引用 `&T` 可以安全在多线程间共享（等价于 `&T: Send`）。常见反例：`Rc<T>` 与 `RefCell<T>` 使用非原子计数，均非 `Send` 也非 `Sync`；`std::sync::MutexGuard<'_, T>` 是 **`!Send`**，因此一旦跨越 `.await` 点就会触发编译错误。
+
+```mermaid
+flowchart TD
+    S["Rust 并发 / 异步编译或运行异常"] --> Q1{"属于哪类问题？"}
+    Q1 -->|"编译期借用冲突"| B1["检查生命周期与可变借用范围<br/>缩小作用域或改用索引 / Arc / Cow"]
+    Q1 -->|"Future is not Send"| B2["检查跨越 .await 存活的局部变量"]
+    Q1 -->|"运行期吞吐骤降或死锁"| B3["检查 Tokio Worker 是否被阻塞"]
+    Q1 -->|"高并发下偶发丢消息/状态错乱"| B4["检查 tokio::select! 取消安全性"]
+
+    B2 --> B2A{"变量是 MutexGuard 或 Rc？"}
+    B2A -->|"std::sync::MutexGuard"| F1["用独立代码块 {} 在 .await 前释放锁<br/>若必须跨 .await 持锁则换 tokio::sync::Mutex"]
+    B2A -->|"Rc / RefCell"| F2["替换为 Arc / RwLock 或改用 LocalSet"]
+
+    B3 --> F3["禁止在 async 任务内直接调用阻塞 I/O 或重计算<br/>迁移到 spawn_blocking 或专用线程池"]
+    B4 --> F4["复用 pin! 后的 Future 或选用取消安全原语<br/>避免半途 drop 丢弃已读数据"]
+```
+
+### 为什么 `std::sync::MutexGuard` 不能跨 `.await`
+
+Tokio 的多线程调度器采用 Work-Stealing：一个异步任务在 `.await` 处挂起后，下一次唤醒很可能被调度到**另一个 OS 线程**恢复执行。底层操作系统互斥锁（如 `pthread_mutex`）要求谁加锁就由谁解锁，跨线程释放属于未定义行为，因此标准库显式将 `MutexGuard` 标记为 `!Send`。
+
+即便改用单线程执行器绕过 `Send` 检查，跨 `.await` 持有阻塞锁同样危险：当前任务挂起等待网络响应时并未释放 OS 锁，同一工作线程上被调度的另一个任务试图获取该锁时会直接**阻塞整条 Tokio 工作线程**，最终造成级联死锁。
+
+```rust
+use std::sync::{Arc, Mutex};
+
+// ❌ 反例：guard 跨越了 .await，编译直接报错（Future cannot be sent between threads safely）
+async fn update_bad(state: Arc<Mutex<Vec<String>>>) {
+    let mut guard = state.lock().unwrap();
+    let remote = fetch_remote().await; // guard 仍处于作用域内！
+    guard.push(remote);
+}
+
+// ✅ 方案 A（首选）：短临界区用 std::sync::Mutex，先完成异步 I/O 再缩小锁作用域
+async fn update_short_lock(state: Arc<Mutex<Vec<String>>>) {
+    let remote = fetch_remote().await;
+    {
+        let mut guard = state.lock().unwrap();
+        guard.push(remote);
+    } // 离开块立刻释放，绝不跨 .await
+}
+
+// ✅ 方案 B：确实需要在临界区内执行异步 I/O（如共享数据库连接）时再选 tokio::sync::Mutex
+async fn update_async_lock(conn: Arc<tokio::sync::Mutex<DbConn>>) {
+    let mut guard = conn.lock().await;
+    guard.execute("UPDATE ...").await;
+}
+```
+
+**选型准则**：保护纯内存数据结构（`HashMap`、计数器、缓存）优先使用 `std::sync::Mutex` 或 `parking_lot::Mutex`（无异步队列调度开销，吞吐更高），只要保证临界区内没有 `.await`；仅当临界区本身必须串联异步 I/O 资源时才使用 `tokio::sync::Mutex`，或用独立 Actor 任务 + `tokio::sync::mpsc` 通道替代共享锁。
+
+### `tokio::select!` 中的 Cancellation Safety（取消安全性）
+
+Rust 异步任务的取消机制是**直接 `drop` 掉未完成的 `Future`**。当 `tokio::select!` 的某一条分支率先完成时，其余所有仍在等待的分支会立刻在当前 `.await` 处被丢弃。如果被丢弃的 Future 已经消费了一部分输入、写入了一半缓冲或修改了共享状态，就会产生静默丢消息或状态不一致。
+
+```rust
+use tokio::io::{AsyncReadExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+// ❌ 生产反例：read_line 不是取消安全的！
+// 如果 heartbeat 定时器先触发，已从 socket 读进内部局部状态的部分字节可能被截断或丢失
+async fn loop_unsafe(mut reader: BufReader<TcpStream>, mut tick: mpsc::Receiver<()>) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        tokio::select! {
+            res = reader.read_line(&mut line) => {
+                if res.unwrap_or(0) == 0 { break; }
+                process(&line);
+            }
+            Some(()) = tick.recv() => {
+                send_heartbeat().await;
+            }
+        }
+    }
+}
+
+// ✅ 安全做法：使用取消安全的 read_buf（配合持久化 BytesMut）或将 Future pin 在循环外复用
+async fn loop_safe(mut stream: TcpStream, mut tick: mpsc::Receiver<()>) {
+    let mut buf = bytes::BytesMut::with_capacity(4096);
+    loop {
+        tokio::select! {
+            res = stream.read_buf(&mut buf) => { // read_buf 要么读入并推进游标，要么未动缓冲
+                if res.unwrap_or(0) == 0 { break; }
+                while let Some(frame) = try_parse_frame(&mut buf) {
+                    process_frame(frame);
+                }
+            }
+            Some(()) = tick.recv() => { // mpsc::Receiver::recv 是取消安全的
+                send_heartbeat().await;
+            }
+        }
+    }
+}
+```
+
+排查清单：在 `select!` 循环中，每次都查阅 Tokio 文档确认该异步方法是否标注为 **Cancel safe**；对于自己编写的多步 `async fn`（内部包含超过一个 `.await`），默认按**不安全**对待，要么在循环外用 `tokio::pin!` 固定并持续 poll 同一个 Future，要么把状态外置到调用方结构体中。
+
 ---
 
 ## Rust 2024 Edition 新特性

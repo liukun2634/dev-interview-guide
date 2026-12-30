@@ -7,7 +7,7 @@ title: PostgreSQL 深度
 <span class="dig-tag dig-tag--category">关系型数据库</span> <span class="dig-tag dig-tag--medium">中级</span>
 
 ::: tip 💡 核心要点
-**2026 PostgreSQL 已是大多数新项目首选**——不是因为 MySQL 不好，而是 **PG 的扩展生态（pgvector / TimescaleDB / PostGIS / FDW）让"一个 PG 解决 80% 数据需求"**。能讲清"**MVCC 实现差异（in-place vs append-only）**"、"**JSONB 怎么替代 MongoDB**"、"**PG 17 新特性**" 立刻区分中/高级。
+**2026 年 PostgreSQL 已成为大多数新项目的默认关系型数据库**。丰富的扩展生态（pgvector / TimescaleDB / PostGIS / FDW）让单个 PG 实例即可覆盖关系、文档、向量与时序等多种负载。面试中能讲清**MVCC 实现差异（InnoDB in-place + undo vs PG append-only + VACUUM / REPACK）**、**JSONB 替代 MongoDB 的边界**，以及 **PostgreSQL 18（异步 I/O、Skip Scan、原生 `uuidv7()`）与 PostgreSQL 19（在线 `REPACK`、`WAIT FOR LSN`、`pg_plan_advice`）的核心演进**，就能清晰拉开中高级差距。
 :::
 
 ## 为什么 PG 2026 越来越火
@@ -34,7 +34,7 @@ title: PostgreSQL 深度
 
 ### 全维度对比表
 
-| 维度 | **MySQL 8.x** | **PostgreSQL 16-17** |
+| 维度 | **MySQL 8.x** | **PostgreSQL 17-19** |
 |------|--------------|----------------------|
 | **协议 / 哲学** | 开源 GPL，互联网风格 | BSD 类似，学院派"对的事情"|
 | **存储引擎** | InnoDB（主）/ MyISAM | 单一存储引擎 |
@@ -59,44 +59,29 @@ title: PostgreSQL 深度
 
 ### MVCC 实现差异（面试 Top 必背）
 
-```text
-═══════════════════════════════════════════════════════════════
-MySQL InnoDB MVCC（in-place + undo log）
-═══════════════════════════════════════════════════════════════
+当执行 `UPDATE users SET age = 30 WHERE id = 1` 时，InnoDB 与 PostgreSQL 的存储与回收路径完全不同：
 
-UPDATE users SET age=30 WHERE id=1;
+```mermaid
+flowchart LR
+  subgraph MySQL["MySQL InnoDB（原地更新 + Undo Log）"]
+    direction TB
+    M1["UPDATE users SET age=30"] --> M2["数据页原地覆盖：id=1, age=30<br/>trx_id=100, roll_ptr"]
+    M2 -->|"roll_ptr 指针"| M3["Undo Log 回滚段<br/>旧版本：id=1, age=25, trx_id=99"]
+    M3 --> M4["后台 Purge 线程<br/>ReadView 释放后回收 Undo"]
+  end
 
-  数据页:                    Undo Log Segment:
-  ┌─────────────────┐       ┌─────────────────────────┐
-  │ id=1, age=30    │ ────→ │ 旧版本: id=1, age=25    │
-  │ trx_id=100      │       │ trx_id=99               │
-  │ roll_ptr        │       └─────────────────────────┘
-  └─────────────────┘
-
-旧事务读: 顺 roll_ptr 跳到 undo log 找历史版本
-特点: 数据原地更新 + undo 链构建历史 → 数据页紧凑
-
-═══════════════════════════════════════════════════════════════
-PostgreSQL MVCC（append-only 多版本元组）
-═══════════════════════════════════════════════════════════════
-
-UPDATE users SET age=30 WHERE id=1;
-
-  数据页:
-  ┌──────────────────────────────────────┐
-  │ Tuple1: id=1, age=25                 │  ← 旧版本（dead）
-  │   xmin=99, xmax=100                  │     xmax=100 标记被事务 100 删
-  │                                       │
-  │ Tuple2: id=1, age=30                 │  ← 新版本（live）
-  │   xmin=100, xmax=∞                   │
-  └──────────────────────────────────────┘
-
-特点:
-  - 每次更新都"插入新版本 + 标记旧版本死亡"
-  - 不需要 undo log（旧版本保留在堆表中）
-  - 事务读取时根据快照与元组的 xmin/xmax 判断可见性
-  - 副作用: 死亡元组累积导致表膨胀 → 必须依赖 VACUUM 清理
+  subgraph PG["PostgreSQL（Append-Only 多版本元组）"]
+    direction TB
+    P1["UPDATE users SET age=30"] --> P2["堆页保留旧元组 Tuple1（Dead）<br/>id=1, age=25, xmin=99, xmax=100"]
+    P1 --> P3["堆页追加新元组 Tuple2（Live）<br/>id=1, age=30, xmin=100, xmax=0"]
+    P2 --> P4["普通 VACUUM / Autovacuum<br/>标记页内可复用（FSM/VM），不缩文件"]
+    P4 -->|"物理表膨胀严重"| P5["PG 19 原生 REPACK<br/>在线重建并归还 OS 空间（不阻塞读写）"]
+  end
 ```
+
+**机制差异要点**：
+- **InnoDB**：数据页保持紧凑，旧事务按 `roll_ptr` 沿 Undo 链回溯历史版本；长事务主要推高 Undo 回滚段占用，大事务回滚需逐条逆向重放 Undo。
+- **PostgreSQL**：每次更新在堆表中追加新元组，旧元组通过 `xmax` 标记死亡；事务读取时结合快照与 `xmin`/`xmax` 判断可见性，回滚只需在 CLOG（`pg_xact`）标记 Aborted，后续依赖 `VACUUM` 复用页内空间，或通过 PG 19 原生 `REPACK` 在线回收物理文件膨胀。
 
 **对比含义**：
 
@@ -113,7 +98,7 @@ UPDATE users SET age=30 WHERE id=1;
 > **VACUUM 负责清理死亡元组并防止 XID 回绕，但普通 `VACUUM` 与 `VACUUM FULL` 行为截然不同**：
 >
 > ① **普通 `VACUUM` / `AUTOVACUUM`**（默认开启）：主要将死亡元组占用的页内空间**标记为表内可复用**（更新 Free Space Map / Visibility Map），**通常不会把磁盘空间直接归还给操作系统**（仅当表文件末尾存在连续空页且拿到短锁时才可能截断）；
-> ② **`VACUUM FULL`**：会加 `ACCESS EXCLUSIVE` 表级排他锁并整表重写，才会真正收缩文件并归还 OS 空间（线上大表慎用，常改用 `pg_repack` 在线重组）；
+> ② **`VACUUM FULL` vs `REPACK`**：`VACUUM FULL` 会加 `ACCESS EXCLUSIVE` 表级排他锁并整表重写，虽然能真正收缩文件并归还 OS 空间，但会全程阻塞线上读写；PG 18 及之前通常借助第三方扩展 `pg_repack` 在线重组，**PG 19 起可直接用内置 `REPACK` 命令**完成在线去膨胀；
 > ③ **长事务杀手**：长事务会拉低可清理的事务水位，导致死亡元组无法回收、表持续膨胀；
 > ④ **XID 回绕**：32 位事务 ID 接近回绕上限时必须完成 freeze，生产需持续监控 `pg_stat_activity` 与 `pg_database.datfrozenxid`。
 
@@ -335,6 +320,116 @@ RETURNING t.product_id, t.qty;
 
 ---
 
+## PostgreSQL 18（2025-09）与 PostgreSQL 19（2026-11）核心演进
+
+近两个年度大版本（PG 18 与 PG 19）集中补齐了 PostgreSQL 长期以来的存储 I/O、索引扫描、表膨胀运维和读写分离一致性短板，也是 2026 年高级后端面试的高频追问点。
+
+### PostgreSQL 18（2025-09）：异步 I/O、Skip Scan 与时间有序 UUID
+
+| 特性 | 核心机制 | 工程收益与适用边界 |
+|------|----------|--------------------|
+| **异步 I/O 子系统（AIO）** | 新增 `io_method`（支持 `worker`、`io_uring`、`sync`），将读取请求批量异步提交给内核或 I/O 工作进程池，避免单条阻塞读串行等待磁盘延迟 | 顺序扫描、位图堆扫描（Bitmap Heap Scan）和 `VACUUM` 读阶段吞吐最高可提升 **3 倍**；Linux 环境可选 `io_uring` 进一步减少系统调用开销 |
+| **多列 B-Tree Skip Scan** | 当联合索引 `(col_a, col_b)` 的前导列 `col_a` 基数较低时，查询即使未指定 `col_a` 等值条件，扫描器也会在 `col_a` 的不同去重取值之间跳跃定位 `col_b` | 放宽了部分场景下严格的“最左前缀”限制，可减少重复索引维护成本；若前导列高基数（如 `user_id`），跳跃成本过高，仍需独立索引 |
+| **原生 `uuidv7()`** | 内置符合 RFC 9562 的时间有序 UUID v7，高 48 位携带毫秒级单调时间戳，低位填充随机熵 | 作为 B-Tree 主键写入时天然按右端追加，避免 UUID v4 随机插入导致的频繁页分裂、索引膨胀和缓冲池命中率下降 |
+| **虚拟生成列（Virtual Generated Columns）** | `GENERATED ALWAYS AS (...)` 默认采用虚拟列模式，查询时实时计算表达式而不落盘 | 节省堆表存储空间与写入 I/O；若需直接建立普通索引或避免高频复杂表达式重复计算，再显式声明 `STORED` |
+| **时态约束（Temporal Constraints）** | 主键、唯一键与外键支持 `WITHOUT OVERLAPS` 与 `PERIOD` 语法，基于 Range 类型直接声明时间区间不重叠与区间级引用完整性 | 排班、房间预订、费率生效期等业务可直接由标准约束保障，无需全靠手工写 GiST 排除约束加触发器 |
+| **OAuth 2.0 认证与默认数据校验和** | `pg_hba.conf` 原生支持 `oauth` 认证对接企业 IdP；`initdb` 默认启用数据页 checksum | 降低云原生身份统一纳管复杂度，并默认提前暴露底层存储静默位翻转（bit rot） |
+
+```sql
+-- 1. PG 18 原生 uuidv7() 主键 + 虚拟生成列（默认 VIRTUAL，不占堆存储）
+CREATE TABLE orders_v18 (
+    id UUID PRIMARY KEY DEFAULT uuidv7(),
+    unit_price NUMERIC(10, 2) NOT NULL,
+    qty INT NOT NULL,
+    total_amount NUMERIC(12, 2) GENERATED ALWAYS AS (unit_price * qty)
+);
+
+-- 2. PG 18 时态主键：同一房间在时间区间内不允许重叠
+CREATE TABLE room_reservations (
+    room_id INT NOT NULL,
+    valid_during TSTZRANGE NOT NULL,
+    PRIMARY KEY (room_id, valid_during WITHOUT OVERLAPS)
+);
+
+-- 3. PG 18 联合索引 Skip Scan（status 仅有少量枚举值时，只查 created_at 也可走索引跳跃扫描）
+CREATE INDEX idx_orders_status_created ON orders (status, created_at);
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id FROM orders WHERE created_at >= NOW() - INTERVAL '1 day';
+```
+
+### PostgreSQL 19（2026-11-19）：在线 `REPACK`、`WAIT FOR LSN` 与计划稳定性
+
+PG 19 进一步把过去依赖外部扩展或应用层绕路解决的生产痛点收敛进了内核与官方生态：
+
+1. **原生在线去膨胀命令 `REPACK`**
+   - 长期高频更新会造成 PostgreSQL 表与索引严重膨胀。此前普通 `VACUUM` 无法归还磁盘空间，`VACUUM FULL` 又会全程持有 `ACCESS EXCLUSIVE` 锁导致业务中断，团队只能引入外部扩展 `pg_repack`。
+   - PG 19 内置 **`REPACK`**，支持在不阻塞并发读写的前提下在线重建物理表文件并回收死亡元组空间（类似在线表重组，仅在最终元数据切换时短暂加锁）。大表结构变更与在线重组权衡可结合 [在线 DDL 与数据迁移](../engineering-practice/online-ddl-migration) 一起评估。
+2. **`WAIT FOR LSN` 原生实现读写分离的 Read-Your-Writes**
+   - 主从异步流复制下，用户刚在主库写完订单就立刻路由到从库查询，可能因复制延迟读不到自己的写入。传统做法要么在 Redis 记“写入标记”强制短时间回源主库，要么在应用层轮询 `pg_last_wal_replay_lsn()`。
+   - PG 19 提供 **`WAIT FOR LSN '<lsn>'`**（支持超时选项），应用在主库提交后拿到当前写入 LSN（`pg_current_wal_lsn()`），带给从库执行等待；从库 WAL 回放追平该 LSN 后立刻返回最新数据，彻底把“读己之所写”变成确定性的数据库原语。更多读写分离与缓存一致性设计见 [缓存策略与一致性](../system-design/caching-strategies)。
+3. **`pg_plan_advice` 官方计划稳定扩展**
+   - 统计信息刷新或大版本升级偶尔会触发执行计划跳变（例如 Hash Join 退化为 Nested Loop）。PG 19 引入 `pg_plan_advice` 扩展，通过标准化建议语法约束连接顺序、扫描方式或并行策略，在不改动业务 SQL 的前提下稳住核心查询计划。
+4. **免重启开启逻辑复制**
+   - 早期开启逻辑复制必须先将 `wal_level` 改为 `logical` 并重启实例，对高可用线上主库侵入大。PG 19 支持在不重启数据库进程的情况下动态启用逻辑复制能力，显著简化在线接入 CDC 管道与跨大版本零停机升级。
+5. **`INSERT ... ON CONFLICT DO SELECT`**
+   - 此前想在主键/唯一键冲突时直接拿回已有行，开发者常被迫写 `ON CONFLICT DO UPDATE SET id = EXCLUDED.id RETURNING *` 这种无意义空更新，白白制造死亡元组、行锁竞争和额外 WAL。PG 19 新增 `DO SELECT`，冲突时直接返回已有记录且不产生写入放大。
+6. **查询优化器增强：Eager Aggregation 与 `NOT IN` Anti-Join**
+   - **Eager Aggregation（急切聚合）**：在满足语义等价时将部分 `GROUP BY`/聚合算子提前下推到 `JOIN` 之前，大幅减少连接输入行数与哈希表内存占用。
+   - **`NOT IN` 反连接优化**：当子查询列可证明非空（如存在 `NOT NULL` 约束或过滤条件）时，优化器可将历史上容易退化为低效 SubPlan 的 `NOT IN` 改写为高效的 **Anti-Join**。
+
+#### Standby `WAIT FOR LSN` 实现 Read-Your-Writes 时序
+
+```mermaid
+sequenceDiagram
+  participant Client as 客户端
+  participant App as 应用服务
+  participant Primary as 主库 Primary
+  participant Standby as 只读从库 Standby
+
+  Client->>App: 1. 提交下单请求
+  App->>Primary: 2. BEGIN / INSERT orders / COMMIT
+  Primary-->>App: 3. 返回订单号与写入位点 LSN=0/4A10F200
+  Primary--)Standby: 异步 WAL 流复制传输与回放
+  App-->>Client: 4. 返回成功并携带或缓存 LSN=0/4A10F200
+
+  Client->>App: 5. 立即查询订单详情（携带 LSN）
+  App->>Standby: 6. WAIT FOR LSN '0/4A10F200' WITH (timeout '500ms')
+  Note over Standby: 若回放未到位则短暂挂起等待 WAL 应用<br/>超时则由应用降级回源主库
+  Standby-->>App: 7. WAL 已追平 0/4A10F200
+  App->>Standby: 8. SELECT * FROM orders WHERE id = ...
+  Standby-->>App: 9. 返回刚提交的最新订单
+  App-->>Client: 10. 保证 Read-Your-Writes 一致性
+```
+
+```sql
+-- PG 19 在线回收表膨胀（不阻塞业务并发读写）
+REPACK (CONCURRENTLY) TABLE orders;
+
+-- PG 19 冲突直接返回已有行，避免无意义空 UPDATE 制造死亡元组
+INSERT INTO idempotency_keys (biz_key, status)
+VALUES ('pay-20261119-001', 'INIT')
+ON CONFLICT (biz_key) DO SELECT
+RETURNING biz_key, status;
+
+-- PG 19 从库等待 WAL 回放追平指定 LSN（配合 timeout 防止从库故障拖垮查询）
+WAIT FOR LSN '0/4A10F200' WITH (timeout '500ms');
+SELECT id, status FROM orders WHERE id = 10086;
+```
+
+### PG 18 → PG 19 升级默认参数与破坏性变更速查
+
+升级大版本时，面试与生产变更评审最常核对以下默认行为调整：
+
+| 参数 / 行为 | 旧版本默认 | PG 19 变更 | 升级注意事项 |
+|-------------|------------|------------|--------------|
+| **`jit`** | `on` | **`off`** | 默认关闭 LLVM JIT，减少短查询编译延迟抖动与内存开销；重型 OLAP 分析库可按需在会话或库级重新开启 |
+| **`max_locks_per_transaction`** | `64` | **`128`** | 默认锁表容量翻倍，降低多分区分区表查询或大事务触发 `out of shared memory` 的概率 |
+| **`default_toast_compression`** | `pglz` | **`lz4`** | 新写入大字段默认采用 LZ4，显著提升压缩与解压 CPU 效率（编译包需启用 LZ4 支持） |
+| **`io_workers` 拆分** | `io_workers` | **`io_min_workers` / `io_max_workers`** | 取代 PG 18 的固定 `io_workers`，支持异步 I/O 工作进程弹性扩缩；**升级前必须移除配置文件中的 `io_workers`**，否则启动失败 |
+| **`standard_conforming_strings`** | 可配置（默认 `on`） | **强制始终开启** | 移除设为 `off` 的兼容开关；仍把 `\` 当普通字符串转义符的遗留 SQL 必须改写为 `E'...'` 语法 |
+
+---
+
 ## PostgreSQL 扩展生态（"一个 PG 解决一切"）
 
 **面试金句**："PostgreSQL 已不是 RDBMS，而是数据管理平台"。
@@ -469,9 +564,10 @@ CREATE SUBSCRIPTION sub_orders
 
 **条件变化追问：**
 - **高并发高频 UPDATE 同一批热点行时，PG 为什么容易出现性能抖动？** 如果更新修改了索引列，或者堆页空余空间不足以触发 **HOT（Heap-Only Tuple）更新**，每次 UPDATE 都会写入新元组并同步更新该表的全部二级索引，产生写放大与死亡元组堆积；需要合理设置 `fillfactor`、避免冗余索引并调优 `autovacuum`。
-- **执行了普通 `VACUUM` 之后，为什么磁盘占用几乎没降？** 普通 `VACUUM` 只负责将死亡元组空间标记为**表内可复用**（供后续插入/更新重用），一般不把空间退还操作系统；若要真正缩小物理文件，需在低峰评估 `pg_repack`（在线）或 `VACUUM FULL`（锁表重建）。
+- **执行了普通 `VACUUM` 之后，为什么磁盘占用几乎没降？** 普通 `VACUUM` 只负责将死亡元组空间标记为**表内可复用**（供后续插入/更新重用），一般不把空间退还操作系统；若要真正缩小物理文件，PG 19 可直接使用内置 **`REPACK (CONCURRENTLY)`** 在线重组，旧版本则常评估 `pg_repack`（在线）或低峰期 `VACUUM FULL`（锁表重建）。
 - **大事务回滚时，PG 为什么几乎瞬间完成？** PG 通过在 CLOG（`pg_xact`）中把事务状态标记为 Aborted 完成回滚，不需要像 InnoDB 那样逐条逆向回放 undo log；代价转移到了后续读取设置 hint bit 以及后台 VACUUM 清理死亡元组。
 - **高并发短连接压测 PG 为什么容易打满连接？** PG 采用进程模型且默认 `max_connections` 较低（常见 100），进程过多会带来上下文切换与内存开销，生产高并发场景通常前置 **PgBouncer** 连接池。
+- **主从读写分离刚写完就查不到数据，除了强制读主库还有什么方案？** PG 19 可在主库提交后返回 `pg_current_wal_lsn()`，从库查询前执行 `WAIT FOR LSN '<lsn>' WITH (timeout '...')` 等待 WAL 回放追平，超时再降级回源主库，在保证 Read-Your-Writes 的同时避免主库读压力激增。
 
 ---
 
@@ -484,7 +580,9 @@ CREATE SUBSCRIPTION sub_orders
 - **"地理空间"** → PostGIS（无替代）
 - **"复杂报表 / 物化视图"** → PG
 - **"递归查询 / 组织树"** → PG CTE
-- **"表膨胀 / VACUUM 异常"** → 长事务在阻塞
+- **"表膨胀 / VACUUM 异常"** → 先排查长事务阻塞，在线收缩优先 PG 19 `REPACK`（旧版 `pg_repack`）
+- **"读写分离读不到刚写的数据"** → PG 19 `WAIT FOR LSN` + 超时降级主库
+- **"UUID 主键写放大 / 页分裂"** → PG 18+ 原生 `uuidv7()`
 - **"XID 回绕告警"** → 立即 VACUUM FREEZE
 - **"PG 高并发崩"** → PgBouncer 连接池
 - **"国内大厂迁 OceanBase / TiDB"** → 仍选 MySQL 协议

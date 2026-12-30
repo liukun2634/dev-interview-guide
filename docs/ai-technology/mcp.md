@@ -10,7 +10,7 @@ title: MCP 模型上下文协议
 MCP（Model Context Protocol）标准化的是 **AI 应用如何连接外部工具、数据与消息模板**。模型提出工具调用意图，Host 决定是否执行，MCP Client 负责协议通信，Server 访问实际业务系统。MCP 不是 Agent 框架，也不会自动提供业务权限或保证结果正确。
 :::
 
-本文按 [MCP 2026-07-28 规范](https://modelcontextprotocol.io/specification/2026-07-28) 讲解；接入时需核对 SDK、Host、Server 实际支持的版本，旧版初始化握手不能与新版请求格式混用。
+本文按 [MCP 2026-07-28 规范](https://modelcontextprotocol.io/specification/2026-07-28) 讲解（截至 2026-12-30 仍为最新已发布稳定版本）；接入时需核对 SDK、Host、Server 实际支持的版本，旧版初始化握手不能与新版请求格式混用。
 
 **按需求分层阅读**：
 - **面试速通主线**：看下面这条协议交互主线 + [MCP Protocol](#mcp-protocol) + [三个核心原语](#三个核心原语) + [一次工具调用怎样完成](#一次工具调用怎样完成) + [传输与版本兼容](#传输与版本兼容) + [安全](#安全-连接成功不代表可以执行)。
@@ -588,6 +588,8 @@ Streamable HTTP 可以使用 SSE 承载流式消息，所以“新版不再使�
 Roots、Sampling、Logging 在这一版进入弃用期，不等于立刻不可用。新实现应按迁移说明处理文件范围、模型调用与观测能力。具体元数据、传输头和结果类型以 [Base Protocol](https://modelcontextprotocol.io/specification/2026-07-28/basic) 为准，优先使用匹配版本的官方 SDK。
 
 MCP Apps、Tasks、Skills over MCP 应分别检查其发布状态、扩展声明与双方支持情况。**支持核心 MCP 不等于支持所有扩展**，也不等于 Host 会自动展示 Server 的全部能力。
+
+> **2026-12-30 规范状态核验**：`2026-07-28` 仍是目前最新已发布的稳定版本；按 SEP-3398 的发布节奏规划，后续两次稳定修订目标日期为 `2027-03-30` 与 `2027-09-28`。2026 年 11 月的工作草案包含三项值得关注的增量动向：在多个协议类型上恢复可选 `_meta` 字段、将 CIMD 推进至 draft -03，以及新增处于 beta 阶段的 **Events 扩展（SEP-3415）**。生产服务应继续锁定稳定规范版本与匹配的官方 SDK，草案变更仅作架构前瞻，不宜直接当作线上硬契约。
 
 ### 长任务、补充输入与取消 {#long-running-tools}
 

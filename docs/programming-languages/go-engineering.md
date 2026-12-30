@@ -24,6 +24,66 @@ title: Go 工程实战
 
 ---
 
+## `pprof` 线上性能排查实战
+
+线上优化切忌凭直觉猜热点。Go 标准库内置 `net/http/pprof` 与 `runtime/pprof`，采样开销通常低于 1%–2%，适合在受控内网端口常驻开启，按症状选择对应 profile 定位根因。
+
+```mermaid
+flowchart TD
+    S["线上性能异常"] --> Q{"核心症状是什么？"}
+    Q -->|"CPU 利用率飙升"| CPU["采集 CPU Profile<br/>go tool pprof /debug/pprof/profile?seconds=30"]
+    Q -->|"RSS 持续增长或 OOM"| HEAP["采集 Heap Profile<br/>对比 inuse_space 与 alloc_space"]
+    Q -->|"P99 延迟毛刺但 CPU 不高"| LAT["排查调度与锁争用<br/>mutex / block profile + go tool trace"]
+    Q -->|"请求挂起或内存缓慢上涨"| GR["采集 Goroutine 堆栈<br/>/debug/pprof/goroutine?debug=2"]
+
+    CPU --> CPU_A["查看火焰图 Top 函数<br/>定位高频反射/序列化/正则/GC 标记"]
+    HEAP --> HEAP_Q{"inuse_space 持续涨？"}
+    HEAP_Q -->|"是：真实内存泄漏"| HEAP_L["查长生命周期持有引用<br/>全局 map / subslice / 泄漏 Goroutine"]
+    HEAP_Q -->|"否：仅 alloc_space 极高"| HEAP_T["高频短对象触发 GC 频繁扫描<br/>用逃逸分析 + sync.Pool 降分配"]
+    LAT --> LAT_A["开启 SetMutexProfileFraction<br/>缩小锁粒度或改分片锁/无锁结构"]
+    GR --> GR_A["按调用栈聚合阻塞位置<br/>修复无缓冲 Channel / 未设超时的 I/O"]
+```
+
+### 常用 Profile 指标与差异
+
+| Profile 类型 | 采集入口 / 命令 | 关键指标与排查重点 |
+|------|------|------|
+| **CPU** | `/debug/pprof/profile?seconds=30` | 默认 100Hz 采样；重点看 `cum`（累计耗时）与 `flat`（自身耗时），如果 `runtime.gcBgMarkWorker` / `runtime.mallocgc` 占比高，说明根因在内存分配而非业务逻辑 |
+| **Heap (`inuse_space`)** | `go tool pprof -inuse_space .../heap` | 当前存活且尚未被 GC 回收的内存；连续采样两次做 `-base` 对比，稳定增长的调用栈通常是内存泄漏源头 |
+| **Heap (`alloc_space`)** | `go tool pprof -alloc_space .../heap` | 进程启动以来的累计分配量；即使 `inuse_space` 很低，若 `alloc_space` 增速极快，也会迫使 GC 频繁触发并拖高 P99 延迟 |
+| **Goroutine** | `/debug/pprof/goroutine?debug=2` | 输出完整协程栈与阻塞时长（如 `chan receive, 42 minutes`）；生产排查协程泄漏的首选入口 |
+| **Mutex / Block** | `/debug/pprof/mutex`、`/block` | 默认关闭，需在启动时配置 `runtime.SetMutexProfileFraction(10)` 或 `runtime.SetBlockProfileRate(10000)`，专查锁竞争与 Channel/Sync 阻塞 |
+
+### 逃逸分析（`go build -gcflags="-m"`）
+
+当 `alloc_space` 过高时，用 `go build -gcflags="-m -m" ./internal/handler` 定位热路径上从栈逃逸到堆的变量。4 个最常见诱因：
+1. **返回局部变量指针**：如 `return &User{}`，调用方继续持有引用，必须堆分配。
+2. **接口装箱（`any` / `interface{}`）**：如 `fmt.Sprintf("%d", n)` 会触发参数逃逸；热路径改用 `strconv.AppendInt` 写入预分配缓冲。
+3. **编译期未知大小的容器**：`make([]byte, n)` 中 `n` 为运行期变量时往往逃逸；上限明确的小缓冲可用定长数组 `[256]byte` 留在栈上。
+4. **逃逸闭包捕获外层可变变量**：被外部引用的闭包捕获的局部变量自动提升至堆。
+
+---
+
+## 容器内内存与 GC 调优
+
+Go 的三色并发标记清除默认按 `GOGC=100` 决定下次触发堆大小：$\text{Target} = \text{Live} \times (1 + \text{GOGC}/100)$。在固定内存限额的 K8s 容器内，若突发流量把存活堆从 1.2 GiB 推到 2.4 GiB，下次触发线会跳到 4.8 GiB，极易在 GC 启动前被内核直接 **OOMKill**。
+
+### `GOMEMLIMIT` 与 `GOGC` 配合原理
+
+Go 1.19 引入软内存上限 `GOMEMLIMIT`（覆盖 Go 堆、栈与 runtime 元数据，不含 cgo/外部 mmap），通常设为容器内存限额的 **80%–90%**：
+
+| 配置策略 | 行为特征 | 适用场景 |
+|------|------|------|
+| **`GOGC=100` + `GOMEMLIMIT=限额×85%`** | 平稳期按 `GOGC` 保持低频 GC，尖峰逼近上限时主动触发 GC 防 OOMKill | 大多数微服务稳妥基线 |
+| **`GOGC=200~400` + `GOMEMLIMIT`** | 用容器富余内存换更少 GC 次数与更低 CPU，同时有上限兜底 | 吞吐敏感、分配频繁服务 |
+| **`GOGC=off` + `GOMEMLIMIT`** | 仅按内存上限触发 GC | 批处理、短生命周期计算 |
+
+### 生产反例：`GOMEMLIMIT` 设太紧引发 GC 死亡螺旋
+
+若容器设 `GOMEMLIMIT=2GiB`，而本地缓存常驻存活堆已占 `1.92GiB`，每次请求分配几十 MiB 临时对象就会反复撞线并触发 **GC 抖动**：GC 扫描 1.92 GiB 却仅回收几十 MiB，业务 Goroutine 大量陷入 **Mark Assist**，CPU 飙升且 P99 延迟恶化到秒级。runtime 为防止彻底卡死，将 `GOMEMLIMIT` 引发的 GC CPU 占比软限制在约 **50%**，存活堆继续上涨时仍会 OOMKill。通过 `GODEBUG=gctrace=1` 或 `runtime/metrics` 观测存活堆占比，若长期超过 `GOMEMLIMIT` 的 70%，应扩容内存或削减常驻缓存。
+
+---
+
 ## Go vs Java vs Rust 对比 {#go-vs-java-vs-rust-必背对比}
 
 | 维度 | **Go** | Java | Rust |
@@ -72,6 +132,99 @@ title: Go 工程实战
 | **K8s 容器 `GOMAXPROCS` 错配** | Go 1.24 及更早版本默认读取宿主机逻辑核数，可能触发过度线程切换与 CFS CPU 限流（throttling） | **Go 1.25+ 默认已自动感知 cgroup CPU 限额**；旧版本使用 `uber-go/automaxprocs`（显式设置 `GOMAXPROCS` 环境变量会覆盖自动检测） |
 | **slice 共享底层数组** | 子切片修改或 `append` 污染父切片 | `slices.Clone()`、显式 `copy` 或三索引切片 `s[a:b:b]` |
 | **大量 `if err != nil`** | 代码冗长 | Go 显式错误哲学，结合 `%w` / `errors.Is` / `errors.As` 保持语义清晰 |
+
+### 4 个高频生产踩坑代码对照
+
+#### 1. 大数组切片 `subslice` 持引用导致内存无法回收
+
+切片头直接引用底层数组，截取 64B 子切片会钉住整块 10 MiB 缓冲；用 `bytes.Clone` / `slices.Clone` 断开引用：
+
+```go
+// ❌ 反例：返回 raw[:64] 仍持有整个 10 MiB 底层数组，GC 无法回收
+func extractHeaderBad(path string) ([]byte, error) {
+    raw, err := os.ReadFile(path)
+    if err != nil { return nil, err }
+    return raw[:64], nil
+}
+
+// ✅ 正确：拷贝出独立 64B 切片，大数组随即释放
+func extractHeaderGood(path string) ([]byte, error) {
+    raw, err := os.ReadFile(path)
+    if err != nil { return nil, err }
+    return bytes.Clone(raw[:64]), nil
+}
+```
+
+#### 2. `http.Response.Body` 未读完或未 `Close` 破坏长连接复用
+
+`http.DefaultTransport` 仅在响应体**读到 `EOF` 且 `Close()`** 后才将 TCP 连接归还空闲池；否则每次请求都新建连接并堆积 `TIME_WAIT`：
+
+```go
+// ❌ 反例：非 200 直接 Close 但未排空 Body，TCP 长连接无法复用
+if resp.StatusCode != http.StatusOK {
+    resp.Body.Close()
+    return fmt.Errorf("bad status: %d", resp.StatusCode)
+}
+
+// ✅ 正确：统一 defer 限量排空剩余字节并 Close
+defer func() {
+    _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+    _ = resp.Body.Close()
+}()
+```
+
+#### 3. 循环内 `time.After` 泄漏与 Go 1.23 演进
+
+在高频 `select` 循环中调用 `time.After(time.Minute)`，**Go 1.22 及更早版本**会将未到期定时器一直挂在 runtime 堆中直到超时，造成严重泄漏；应复用单个 `time.NewTimer`：
+
+```go
+// ❌ 反例：每轮新建定时器（Go <= 1.22 泄漏；Go 1.23+ 仍增加热路径分配）
+// case <-time.After(time.Minute):
+
+// ✅ 正确：复用 Timer
+timer := time.NewTimer(time.Minute)
+defer timer.Stop()
+for {
+    if !timer.Stop() {
+        select { case <-timer.C: default: }
+    }
+    timer.Reset(time.Minute)
+    select {
+    case msg := <-ch:
+        handle(msg)
+    case <-timer.C:
+        return ErrTimeout
+    }
+}
+```
+
+> **Go 1.23+ 演进**：未被引用的 `Timer`/`Ticker` 可立即被 GC 回收，且通道改为无缓冲语义，`Stop()`/`Reset()` 不再残留陈旧信号；但高 QPS 循环复用 `Timer` 依然更省分配。
+
+#### 4. `defer` 在循环体中延迟释放锁或文件句柄
+
+`defer` 绑定函数作用域而非 `for` 块作用域，循环内 `defer f.Close()` 会耗尽 FD（`too many open files`），`defer mu.Unlock()` 会在下一轮直接死锁：
+
+```go
+// ❌ 反例：整个函数返回前所有文件句柄全部占着不放
+for _, p := range paths {
+    f, err := os.Open(p)
+    if err != nil { return err }
+    defer f.Close()
+    if err := parse(f); err != nil { return err }
+}
+
+// ✅ 正确：抽成局部函数或匿名闭包，单轮迭代结束立即触发 defer
+for _, p := range paths {
+    if err := func(path string) error {
+        f, err := os.Open(path)
+        if err != nil { return err }
+        defer f.Close()
+        return parse(f)
+    }(p); err != nil {
+        return err
+    }
+}
+```
 
 ---
 

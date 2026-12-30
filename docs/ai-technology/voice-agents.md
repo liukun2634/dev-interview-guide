@@ -22,7 +22,7 @@ Voice Agent 不只是把聊天框换成麦克风。它要同时处理**音频传
 
 这里的“单个会话”不意味着内部一定只有一个神经网络。产品级能力与模型内部架构不同，未披露时不应推断。
 
-[OpenAI Voice Agents](https://developers.openai.com/api/docs/guides/voice-agents) 区分 GPT-Live 全双工前端、Realtime API 和级联方案；[Gemini Live](https://ai.google.dev/gemini-api/docs/live) 也提供实时音视频交互。选型应比较实际模态、会话限制、部署地域和任务效果，不按产品名称推断全部能力。
+[OpenAI Voice Agents](https://developers.openai.com/api/docs/guides/voice-agents) 区分 GPT-Live 全双工前端、Realtime API 和级联方案；[Gemini Live](https://ai.google.dev/gemini-api/docs/live) 也提供实时音视频交互，其中 2026 年 12 月发布的 **Gemini 4 Live** 与 **Gemini 4 Live Translate**（Live API 处于 preview）给出了原生实时语音的新参考点：按 Google 公告，首音延迟可达 0.39 秒，Live Translate 支持 70+ 种语言。选型时仍应结合实际网络路径、会话限制、部署地域与任务正确率综合评估，不能把厂商实验室首音指标直接等同于完整业务链路延迟。
 
 ### 级联不是落后方案
 
@@ -192,7 +192,7 @@ export function canPlayAudio(event, state) {
 
 例如用户说“取消刚才的预约”，成功标准不是助手回答“已取消”，而是正确识别要取消哪一笔、确认授权、最终记录正确且没有多删其他预约。
 
-不要把只有清晰合成音频的得分当作真实电话效果，也不要让同一个模型同时扮演用户、被测 Agent 和唯一评分者。固定录音、工具环境与评测配置，才能比较不同架构。
+不要把只有清晰合成音频的得分当作真实电话效果，也不要让同一个模型同时扮演用户、被测 Agent 和唯一评分者。固定录音、工具环境与评测配置，才能比较不同架构。对原生 Speech-to-Speech 方案，可以参考 `Tau Voice v2` 这类端到端音频与工具联合评测思路：把真实口语干扰、多轮打断、工具参数抽取和最终后端状态核对放进同一条测试轨道，避免只因为首音更快而放过业务错误。
 
 ## 隐私与安全
 

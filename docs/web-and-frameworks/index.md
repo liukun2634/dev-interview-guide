@@ -192,7 +192,7 @@ Spring 面试最爱问"XX 什么时候会失效"。理解失效原因就是理�
 | Spring Boot | 自动配置原理、Starter、配置体系 | 🔥🔥🔥 | [Spring Boot](./spring-boot/) |
 | 数据访问与事务 | @Transactional 原理与失效、JPA/MyBatis | 🔥🔥🔥 | [数据访问与事务](./data-access/) |
 | Spring Security | 过滤器链、JWT、RBAC | 🔥🔥 | [Spring Security](./spring-security) |
-| Spring Boot 3 新特性 | Jakarta 迁移、Native Image、虚拟线程 | 🔥 | [Spring Boot 3 新特性](./spring-boot3-new-features) |
+| Spring Boot 3 / 4 新特性 | Jakarta 迁移、Native Image、虚拟线程、Boot 4 模块化 / JSpecify / 原生 API Versioning / OTel | 🔥 | [Spring Boot 3 / 4 新特性](./spring-boot3-new-features) |
 | Spring Cloud 速查 | Nacos、Gateway、Sentinel、Seata、Micrometer Tracing | 🔥🔥 | [Spring Cloud 速查](./spring-cloud-overview) |
 
 ### Java 后端框架进阶（Spring 之外）

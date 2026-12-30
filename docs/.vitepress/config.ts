@@ -544,7 +544,7 @@ export default withMermaid(defineConfig({
           collapsed: false,
           items: [
             { text: 'Spring Security', link: '/web-and-frameworks/spring-security' },
-            { text: 'Spring Boot 3 新特性', link: '/web-and-frameworks/spring-boot3-new-features' },
+            { text: 'Spring Boot 3 / 4 新特性', link: '/web-and-frameworks/spring-boot3-new-features' },
             { text: 'Spring Cloud 速查', link: '/web-and-frameworks/spring-cloud-overview' },
           ],
         },

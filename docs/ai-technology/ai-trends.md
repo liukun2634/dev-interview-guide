@@ -18,30 +18,27 @@ AI 工程正从"单模型调用"走向**可评估的复合系统**：AI Gateway 
 
 | 日期 | 进展与来源 | 可用范围与工程边界 |
 |------|------------|--------------------|
-| 2026-10-15 | [OpenAI 当前模型目录](https://developers.openai.com/api/docs/models) | 通用旗舰目录列 GPT-6 Astra、GPT-6.1 Sol、GPT-6 Luna；支持文本/图像输入、文本输出，专用语音与图像生成型号另列。API 型号不等于 ChatGPT 各产品入口的默认配置 |
-| 2026-10-15 | [Claude 当前模型目录](https://platform.claude.com/docs/en/about-claude/models/overview) | 列 Claude Fable 5.1、Opus/Sonnet/Haiku 5.5；Fable 5、Opus 5 等仍在 Legacy 列表，不代表立即关闭。模型 ID、推理设置、平台和退役时间需一起核对 |
-| 2026-10-15 | [Gemini 4 Argon API 模型卡](https://ai.google.dev/gemini-api/docs/models/gemini-4-argon) | 已列为 Stable；输入输出共享 1,048,576 Token 窗口，默认同步最大输出 65,536，long decode 可提高输出上限但不额外增加共享窗口。Stable 不代表全部账号/地区可用，也不代表支持 Live API、音频或图像生成 |
-| 2026-10-07 | [GPT-6 与 Intelligent UI](https://openai.com/index/gpt-6-for-everyone/) | ChatGPT Chat 分批开放，付费档使用 Sol、Free/Go 使用 Luna；本次公告不改变 Work/Codex 模型，不等于全部 API 与 IDE 同步换模 |
-| 2026-10-02 | [GPT-6 工程指南](https://openai.com/index/practical-guide-building-gpt-6/) | 覆盖 Astra、6.1 Sol、Luna，Responses 多 Agent 仍为 beta；模型、effort、速度档、缓存与压缩要分别评估 |
-| 2026-10-07 | [Claude Haiku 5.5](https://www.anthropic.com/claude-haiku-5-5) | 已公开提供，适合分类、抽取、压缩和有边界的子任务；小模型也支持可调推理，SDK 浏览器/桌面驱动仍 beta |
-| 2026-09-28 | [Claude Sonnet 5.5](https://www.anthropic.com/claude-sonnet-5-5) | 已公开提供；高 effort 可能因超时或超范围修改反而降低验收成绩，不是越高越好 |
-| 2026-09-22 | [Claude Opus 5.5](https://www.anthropic.com/claude-opus-5-5) | 已公开提供，部分高风险领域有安全回退；迁移需核对 thinking、历史保留和工具版本 |
-| 2026-09-30（历史公告） | [Gemini 4 Argon 初始公告](https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/) | 当时为 Fairwind 可信防御者与早期测试者分阶段访问；不能继续用此公告描述当前 API 状态，现状见上方 Stable 模型卡。公告能力不等于免费预算 |
-| 2026-09-02 | [Gemini 3.8 Flash / Cyber](https://blog.google/innovation-and-ai/models-and-research/gemini-models/3-8-flash-and-3-8-flash-cyber/) | Flash 可通过 Gemini API 使用，Cyber 面向可信防御者；长程任务可能增加工具步骤与 Token 总量 |
-| 2026-10-06 | [EmbeddingGemma 2](https://blog.google/innovation-and-ai/technology/developers-tools/embeddinggemma-2/) | 740M 模块化多模态 Embedding，Apache 2.0 权重，支持端侧跨模态检索；部分托管平台支持仍待上线 |
-| 2026-09-17（论文） | [DeepSeek-V4.1-Flash](https://arxiv.org/abs/2609.19969)与[模型卡](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | MIT 权重，多模态 MoE；CED、CSA2、FP4 KV 和局部状态重放改善缓存压力，激活参数少不等于总权重小 |
-| 2026-09-20 / 09-18 | [Qwen 官方研究索引](https://qwen.ai/research) | Qwen-Image-2.1 标注开放发布，Omni-Flash/LiveTranslate 标注 Release；不能据此断言全部权重可下载或各地域 API 均已开放 |
-| 2026-07-28 | [MCP 新版规范变更](https://modelcontextprotocol.io/specification/2026-07-28/changelog) | 无状态自包含请求替代初始化握手，MRTR 与 Tasks 扩展改变交互集成；SDK 和宿主兼容性需单独核对 |
+| 2026-12-11 | [OpenAI 模型发布说明](https://help.openai.com/en/articles/9624314-model-release-notes) | **GPT-6.3 Astra**（`gpt-6.3-astra`）上线 OpenAI API，面向高要求编程、分析与研究；同系列 `2026-11-17` 发布的 **GPT-6.2 Astra**（`gpt-6.2-astra`）与 **GPT-6.2 Sol**（`gpt-6.2-sol`）支持 Responses 与 Chat Completions（文本/图像输入转文本输出），以更少输出 Token 提升效率。另见规模化计算机操作型号 `GPT-6.1 Terra` 与图像生成模型 `GPT-Image 2.6`（Sunburst / Flare，11 月 4 日） |
+| 2026-12 | [Claude 发布说明](https://platform.claude.com/docs/en/release-notes/overview)与 [Changelog](https://claude.com/changelog) | **Claude Opus 5.6**（`claude-opus-5-6`，`$4/$20` 每百万 Token，长程 Agent 编程与知识工作）与 **Claude Sonnet 5.6**（`claude-sonnet-5-6`，`$2/$10` 每百万 Token，边界清晰的编程、Agent 与企业任务）上线 Claude API、Bedrock、Vertex AI 与 Foundry。升级需注意两项破坏性变化：Structured Outputs 不再保证严格 Schema 匹配；Thinking summaries 不再流式推送而改为整段返回。另见 `2026-11-09` 发布的 `Claude Fable 5.2` 与仅向认证组织开放的 `Claude Mythos 5.2` |
+| 2026-12 | Claude Code 企业代理与鉴权 | 推出 **Self-hosted Agent Proxy（beta）**，允许自托管 runner 中的会话调用企业内部 API 与工具，同时避免把原始服务凭证直接交到 Agent 会话进程；管理员还可通过企业 LLM Gateway 为 Claude Code 配置统一公司登录 |
+| 2026-12-02 | Google Gemini 4 实时语音 | **Gemini 4 Live** 与 **Gemini 4 Live Translate** 发布（Live API 处于 preview）：原生实时语音，按 Google 公告首音延迟约 0.39 秒，Live Translate 支持 70+ 种语言；低延迟交互仍需配合后端业务校验与端到端评测 |
+| 2026-11-18 / 11-12 | Google Gemini 4 通用与高频执行型号 | 发布 **Gemini 4 Neon**（11 月 18 日）与 **Gemini 4 Hydrogen**（`gemini-4-hydrogen`，11 月 12 日，`$1.50/$7.50` 每百万 Token，面向高频执行与子 Agent 循环，1M 共享上下文窗口，支持 Low/Medium/High/xHigh 可配思考深度）；[Gemini 4 Argon API 模型卡](https://ai.google.dev/gemini-api/docs/models/gemini-4-argon) 仍为已发布的 Stable 参考 |
+| 2026-12-14 | DeepSeek-V4.1-Flash-1214 | MIT 许可开放权重，MoE 总参数 552B / 激活 16B，1M 上下文；承接 9 月 [V4.1-Flash 论文](https://arxiv.org/abs/2609.19969)的缓存与注意力优化，激活参数小不代表单机显存可直接装下全部权重 |
+| 2026-12-03 | Qwen4-35B-A3B 与 Qwen4-Max | `Qwen4-35B-A3B` 采用 Apache 2.0 许可，MoE 总参数 35B / 激活 3B，1M 上下文，可在约 24GB 显存或 32GB 统一内存 Mac 上单机运行；旗舰 `Qwen4-Max` 于 11 月 16 日发布 |
+| 2026-12-30（核验） | [MCP 规范版本与草案进展](https://modelcontextprotocol.io/specification/2026-07-28/changelog) | `2026-07-28` 仍是最新稳定规范（SEP-3398 规划的后续目标版本为 `2027-03-30` 与 `2027-09-28`）；2026 年 11 月工作草案恢复多类型可选 `_meta`、CIMD 推进至 draft -03，并新增 beta **Events 扩展（SEP-3415）** |
+| 2026-10-07（沿用参考） | [Claude Haiku 5.5](https://www.anthropic.com/claude-haiku-5-5) | 轻量级公开型号，适合分类、抽取、压缩和有边界的子任务，支持可调推理 |
+| 2026-10-06（沿用参考） | [EmbeddingGemma 2](https://blog.google/innovation-and-ai/technology/developers-tools/embeddinggemma-2/) | 740M 模块化多模态 Embedding，Apache 2.0 权重，支持端侧跨模态检索 |
 
-<small>注：前三行为 2026-10-15 的目录快照，其余保留公告或论文日期；可用范围以官方文档为准。</small>
+<small>注：表格核验日期为 2026-12-30；已由 11–12 月新型号替代的 9–10 月旧目录条目不再单独展开，实际可用范围与价格以各厂商最新文档为准。</small>
 
 ### 升级检查：能力、预算和生命周期
 
-1. **先测任务成功成本**：把推理、工具、子 Agent、失败重试、缓存写入、运行时与人工接管都计入，而不是只比较单 Token 价格。
-2. **交互式 UI 不代表执行授权**：受控组件与 Schema 用于渲染，后端独立鉴权、审批与幂等；模型生成按钮不意味着可以直接付款或发送消息。
-3. **保留完整版本信息**：公告日、核验日、模型快照、SDK/Harness、Prompt/Skill、工具和索引版本都纳入回归与灰度。
-4. **区分产品弃用与技术失效**：截至 2026-10-15 快照，[OpenAI 弃用清单](https://developers.openai.com/api/docs/deprecations)已将 Assistants API、旧 Computer Use Preview 与早期 Videos/Sora 2 接口列为关停或弃用，新项目不应再将其作为可运行接口示例。
-5. **持续核对托管工具生命周期**：供应商的托管 Evals、Agent Builder、可复用 Prompt 对象等上层产品调整较快（2026-10-15 快照中曾公告多条迁移/下线计划，当前状态请以官方文档最新公告为准）。评估与编排方法本身不依赖单一托管平台，建议将评测集、评分逻辑与 Prompt 模板保留在自有代码仓库中以便平滑迁移。
+1. **先测任务成功成本**：把推理、工具、子 Agent、失败重试、缓存写入、运行时与人工接管都计入，避免只比较单 Token 价格。
+2. **防范模型小版本升级的契约破坏**：同族模型的小版本升级也可能改变输出或事件保证。例如 Claude Opus 5.6 与 Sonnet 5.6 的 Structured Outputs 不再保证严格 Schema 匹配，Thinking summaries 也改为整段返回而不再流式输出。应用必须在服务端独立执行 Schema 校验，并为解析失败准备修复、重试或拒收路径，流式前端也应兼容整段摘要到达，不能把模型侧开关当成不可违背的协议保障。
+3. **交互式 UI 不代表执行授权**：受控组件与 Schema 用于渲染，后端独立鉴权、审批与幂等；模型生成按钮不意味着可以直接付款或发送消息。
+4. **保留完整版本信息**：公告日、核验日、模型快照、SDK/Harness、Prompt/Skill、工具和索引版本都纳入回归与灰度。
+5. **区分产品弃用与技术失效**：[OpenAI 弃用清单](https://developers.openai.com/api/docs/deprecations)已将 Assistants API、旧 Computer Use Preview 与早期 Videos/Sora 2 接口列为关停或弃用，新项目不应再将其作为可运行接口示例。
+6. **持续核对托管工具生命周期**：供应商的托管 Evals、Agent Builder、可复用 Prompt 对象等上层产品调整较快，具体状态应以官方文档最新公告为准。评估与编排方法本身不依赖单一托管平台，建议将评测集、评分逻辑与 Prompt 模板保留在自有代码仓库中以便平滑迁移。
 
 无法核实的新版本不补猜测参数、价格或排名。V3/R1 等历史报告仍适合讲原理，但不称作“当前最强”；开放权重、API 发布、许可证与设备可部署性分别判断。
 
@@ -49,26 +46,25 @@ AI 工程正从"单模型调用"走向**可评估的复合系统**：AI Gateway 
 
 ## 全局视角：从单模型到复合系统
 
+从 2022–2023 年的单模型直调、2023–2024 年的 RAG + Tool Use，演进到 2025–2026 年走向生产化的复合 AI 系统（Compound AI Systems），核心变化是把单次请求拆解为可路由、可验证、可观测的工程链路：
+
+```mermaid
+flowchart TD
+    User["用户请求"] --> GW["AI Gateway（路由 / 缓存 / 限流 / 鉴权）"]
+    GW --> Router["意图与难度分类器（SLM / 规则）"]
+    Router -->|"简单问答"| Fast["低成本模型直接回答"]
+    Router -->|"知识检索"| RAG["RAG / GraphRAG + 生成模型"]
+    Router -->|"复杂推理"| Reason["推理模型（按 effort 调节预算）"]
+    Router -->|"多步执行"| Agent["Agent（规划 + MCP 工具 + A2A 协作）"]
+    Fast --> Guard["安全护栏与 Schema 校验"]
+    RAG --> Guard
+    Reason --> Guard
+    Agent --> Guard
+    Guard --> Output["用户输出"]
+    Guard -.->|"Trace / 抽样打分 / 回归集"| Eval["可观测性与评估管线"]
 ```
-2022-2023: 单模型调用时代
-  用户 → Prompt → LLM → 回答
 
-2023-2024: RAG + Tool Use 时代
-  用户 → 检索 → Prompt 组装 → LLM → 回答
-
-2025-2026: Compound AI Systems 走向生产化
-  用户 → AI Gateway（路由/缓存/限流）
-    → 意图分类器（小模型/SLM）
-    → 路由到合适的处理管线
-      ├── 简单问题 → 低成本模型直接回答
-      ├── 知识问题 → RAG/GraphRAG → 大模型
-      ├── 复杂推理 → Reasoning Model（按 reasoning effort 调节）
-      ├── 复杂任务 → Agent（多步规划 + 工具调用 + A2A 协作）
-      └── 安全检查 → Guardrails → 输出
-    → 评估管线（质量监控 + 回归检测）
-```
-
-**核心转变**：模型能力仍然重要，但生产差异越来越取决于**系统设计**——如何组合组件、路由、缓存和评估来构建可靠产品。
+**核心转变**：模型能力仍然重要，但生产差异越来越取决于系统设计，包括如何组合路由、缓存、验证与评估来构建可靠产品。
 
 ---
 

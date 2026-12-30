@@ -1,22 +1,34 @@
 ---
-title: Spring Boot 3 新特性
+title: Spring Boot 3 / 4 新特性与演进
 ---
 
-# Spring Boot 3 新特性
+# Spring Boot 3 / 4 新特性与演进 {#spring-boot-3-新特性}
 
 <span class="dig-tag dig-tag--category">Web 与框架</span> <span class="dig-tag dig-tag--medium">⭐⭐⭐ 高级</span> <span class="dig-tag dig-tag--hot">🔥🔥 高频</span>
 
 ::: tip 💡 核心要点
-Spring Boot 3（2022.11 GA）是面向现代 Java 与云原生的大版本升级。核心变化：**JDK 17 基线**、**Jakarta EE（`javax → jakarta`）**、**GraalVM Native Image / AOT**、**虚拟线程（Boot 3.2+）**、**Observability 重构（Micrometer Observation）**、**ProblemDetail（RFC 9457）**、**CRaC 检查点恢复**与 **Spring AI（2025 年 5 月发布 1.0 GA）**。
+**Spring Boot 3（2022.11 GA）**完成了现代 Java 与云原生转型：**JDK 17 基线**、**Jakarta EE（`javax → jakarta`）**、**GraalVM Native Image / AOT**、**虚拟线程（Boot 3.2+）**、**Micrometer Observation**、**ProblemDetail（RFC 9457）**、**CRaC 检查点恢复**与 **Spring AI 1.0 GA（2025.05）**。
+
+**Spring Boot 4.0（基于 Spring Framework 7.0，2025.11 GA）**则聚焦工程可维护性与现代标准：**自动配置全面模块化**、**JSpecify 统一空安全**、**原生 API Versioning**、**`@HttpExchange` 声明式客户端自动配置**、**OpenTelemetry 一等支持（`spring-boot-starter-opentelemetry`）**、**`RestTestClient`**，以及在保留 **JDK 17 基线**的同时提供 **Java 25 一等支持**。
 :::
 
 ---
 
 ## 概念
 
-- Spring Boot 3 基于 Spring Framework 6，最低要求 JDK 17。
-- 最大的基础变化是从 javax 迁移到 jakarta 命名空间。
-- 核心新能力：GraalVM Native Image、虚拟线程、声明式 HTTP 客户端、Observability 体系。
+- **Spring Boot 3.x** 基于 Spring Framework 6，最低要求 JDK 17，核心里程碑是从 `javax` 迁移到 `jakarta` 命名空间，并引入 AOT / Native Image、虚拟线程与统一可观测性。
+- **Spring Boot 4.0**（2025-11 GA）基于 Spring Framework 7.0，继续保持 JDK 17 最低基线并全面适配 Java 25，重点解决自动配置臃肿、空安全注解碎片化、接口版本治理和 OTel 集成复杂等长期工程痛点。
+
+```mermaid
+flowchart LR
+  B2["Spring Boot 2.x<br/>JDK 8-17 / javax.*<br/>spring.factories<br/>Spring Cloud Sleuth<br/>RestTemplate / OpenFeign"]
+  M23["2 → 3 迁移检查点<br/>1. 升级 JDK 17+<br/>2. javax 替换为 jakarta<br/>3. 迁移 AutoConfiguration.imports<br/>4. Sleuth 切 Micrometer Tracing"]
+  B3["Spring Boot 3.x (Framework 6)<br/>JDK 17+ / jakarta.*<br/>AOT / Native Image / CRaC<br/>虚拟线程 / RestClient / @HttpExchange<br/>Micrometer Observation / Spring AI"]
+  M34["3 → 4 迁移检查点<br/>1. 先升 3.5.x 清理弃用 API<br/>2. 核对细粒度 Starter 与第三方兼容<br/>3. 替换 management.tracing.export.enabled<br/>4. 适配 JSpecify 空安全与 Jackson 3"]
+  B4["Spring Boot 4.0 (Framework 7)<br/>JDK 17 基线 + Java 25 一等支持<br/>Auto-Config 模块化 / 内部 API 收敛<br/>JSpecify / 原生 API Versioning<br/>HTTP Service 自动配置 / OTel Starter / RestTestClient"]
+
+  B2 --> M23 --> B3 --> M34 --> B4
+```
 
 ## Jakarta EE 迁移
 
@@ -540,6 +552,104 @@ src/main/java/com/example/
 
 详见 [Spring Modulith 官方文档](https://spring.io/projects/spring-modulith)。
 
+## Spring Boot 4.0（基于 Spring Framework 7.0，2025-11 GA）
+
+Spring Boot 4.0 与 Spring Framework 7.0 于 2025 年 11 月正式 GA。与 Boot 2 → 3 那次以 `javax → jakarta` 命名空间重写为主的迁移不同，Boot 4.0 将重心放在**框架自身拆瘦、编译期空安全、Web/HTTP 客户端开发体验以及 OpenTelemetry 原生融合**上。
+
+### 1. 代码库模块化（Modularization）与内部 API 收敛
+
+- **Auto-Configuration 拆分**：过去绝大多数自动配置类都打包在单体 `spring-boot-autoconfigure` JAR 中，即便只引入一个简单 Web 应用，类路径里也会携带数十项无关技术的自动配置元数据与条件判断类。Spring Boot 4.0 将自动配置与核心模块按技术域拆分为更细粒度的独立模块（例如数据访问、Web、消息、可观测性各自对应专注的自动配置模块）。
+- **内部 API 收敛**：明确区分公开 SPI 与框架内部实现，移除或隐藏大量历史遗留的非公开 API 成员，降低后续演进的耦合面。
+- **直接收益**：依赖传递更清晰、启动期条件评估与类路径扫描更轻、AOT / Native Image 静态可达性分析更精准；对**自定义 Starter 作者**而言，必须按实际用到的技术显式声明细粒度自动配置依赖，而不能继续假设整个 `spring-boot-autoconfigure` 会一次性拉入所有配置类。
+
+### 2. 全生态空安全（JSpecify）
+
+历史上 Java 生态的空安全注解高度碎片化（JSR-305 `javax.annotation`、`org.springframework.lang.Nullable`、JetBrains `@Nullable`、SpotBugs 等），不同工具和 Kotlin 编译器对同一签名的理解时常不一致。
+
+Spring Framework 7 与 Spring Boot 4.0 全面采用 **JSpecify**（`@NullMarked` / `@Nullable`）：
+- **默认非空，显式标可空**：在包或类上声明 `@NullMarked` 后，参数、返回值和泛型实参默认不可为 `null`，仅对确实允许空值的位置标注 `@Nullable`。
+- **工具链与 Kotlin 一致互操作**：IntelliJ IDEA、NullAway（Error Prone）以及 Kotlin 编译器直接识别 JSpecify 语义，Kotlin 调用 Spring API 时显著减少平台类型（`T!`），把大量潜在 NPE 提前拦截在编译期。
+
+```java
+@NullMarked
+public interface OrderLookupService {
+    // 返回值明确可空，调用方必须处理 null；参数 orderId 默认非空
+    @Nullable OrderSummary findSummary(String orderId);
+}
+```
+
+### 3. 原生 API Versioning
+
+过去在 Spring MVC / WebFlux 中做接口版本演进，团队往往需要维护 `/api/v1/...`、`/api/v2/...` 多套 Controller，或者手写自定义 `RequestCondition` 与过滤链。Spring Boot 4.0 / Framework 7 提供开箱即用的原生 API 版本协商能力：
+
+| 扩展点 | 职责 | 典型配置 |
+|--------|------|----------|
+| **`ApiVersionResolver`** | 从请求中提取客户端声明的版本号 | 支持 Path Segment、HTTP Header（如 `API-Version`）、Query Parameter 或 `MediaType` 参数 |
+| **`ApiVersionParser`** | 将提取出的原始字符串解析为可比较的版本对象 | 默认内置语义化版本解析，也可替换为日期版本（如 `2026-01-01`） |
+| **`ApiVersionDeprecationHandler`** | 为即将下线的旧版本统一附加废弃提示响应头 | 按标准输出 `Deprecation`、`Sunset` 与迁移文档 `Link` 头，便于网关与前端感知 |
+
+```java
+@RestController
+@RequestMapping("/api/orders")
+public class OrderController {
+
+    @GetMapping(path = "/{id}", version = "1.0")
+    public OrderV1 getOrderV1(@PathVariable String id) { ... }
+
+    // 匹配 1.1 及以上的兼容请求
+    @GetMapping(path = "/{id}", version = "1.1+")
+    public OrderV2 getOrderV2(@PathVariable String id) { ... }
+}
+```
+
+### 4. 声明式 HTTP Service Client 自动配置
+
+Boot 3 引入 `@HttpExchange` 后，开发者仍需为每个客户端手写 `RestClient.Builder` → `RestClientAdapter` → `HttpServiceProxyFactory` 的 `@Bean` 样板。
+
+Boot 4.0 / Framework 7 提供原生声明式 HTTP Service Client 自动配置：
+- 通过 `@ImportHttpServices(group = "user-service", types = UserClient.class)`（或包扫描）将 `@HttpExchange` 接口注册为客户端分组。
+- 在 `application.yml` 中按组声明 `base-url`、连接/读取超时、默认 Header 与底层客户端工厂，Spring Boot 自动创建代理 Bean；业务层像普通 `@Service` 一样直接构造器注入 `UserClient` 即可使用。
+
+```java
+@Configuration(proxyBeanMethods = false)
+@ImportHttpServices(group = "user-service", types = UserClient.class)
+public class HttpClientsConfig {
+}
+```
+
+```yaml
+spring:
+  http:
+    serviceclient:
+      user-service:
+        base-url: https://user-service.internal
+        read-timeout: 2s
+```
+
+### 5. OpenTelemetry 一等支持
+
+在 Boot 3 中对接 OpenTelemetry OTLP 后端，通常需要手动组合 `micrometer-tracing-bridge-otel`、`opentelemetry-exporter-otlp`、`micrometer-registry-otlp` 等多项依赖，并小心核对版本兼容矩阵。
+
+Spring Boot 4.0 新增官方 **`spring-boot-starter-opentelemetry`**：
+- 开箱自动装配 OpenTelemetry SDK、Resource 属性（服务名、实例标识等）与 OTLP 导出通道。
+- 统一导出 **Metrics** 与 **Traces**（并与日志 Trace/Span 上下文关联），让标准 OTel Collector 成为零拼装的默认接入路径。指标、链路与告警体系设计见 [监控与可观测性](../engineering-practice/monitoring-observability)。
+
+### 6. 测试体验与运行时演进
+
+- **`RestTestClient`**：新增与 `RestClient` 风格一致的流式测试客户端，可同时对接 Spring MVC（绑定 `MockMvc` 或独立 Controller）、WebFlux 或真实启动的嵌入式端口，团队无需为了使用现代流式测试 API 而额外拉入 WebFlux 依赖。
+- **`@ServiceConnection` 扩展**：进一步扩展对常见数据库、消息队列与可观测性容器（如 OTel Collector / 常见基础设施镜像）的自动连接配置，测试期与 Testcontainers、开发期与 Docker Compose 衔接更顺畅，详见 [测试策略与可靠交付](../engineering-practice/testing-and-delivery)。
+- **JDK 17 最低基线 + Java 25 一等支持**：保留 **JDK 17** 作为最低运行基线以降低存量企业升级阻力，同时针对 **Java 25（LTS）** 做一等适配（包括无 pinning 的虚拟线程体验、AOT Cache / 类加载优化以及最新语言特性支持），并同步推进底层依赖大版本（如 Jackson 3）升级。
+
+### 7. Boot 3 → Boot 4 升级避坑清单
+
+| 风险点 | 常见症状 | 应对动作 |
+|--------|----------|----------|
+| **追踪导出配置与条件注解变更** | 升级后自定义链路导出器不生效或属性绑定报错 | 将旧追踪导出开关统一迁移为 **`management.tracing.export.enabled`**；自定义自动配置中的条件注解替换为 **`@ConditionalOnEnabledTracingExport`** |
+| **自动配置模块化导致缺类/Bean 未加载** | 自定义 Starter 编译报找不到某 `*AutoConfiguration` 或测试期缺 Bean | 不再依赖单块 `spring-boot-autoconfigure` 的隐式传递，按模块显式声明对应 Boot 4 Starter 或技术专属自动配置依赖 |
+| **移除非公开 API 与历史弃用项** | 反射或直接调用框架内部 helper 类报 `NoSuchMethodError` / 编译失败 | **先升级到 Boot 3.5.x**，开启弃用告警并清理所有 deprecated API 与旧配置键，再跨入 4.0 |
+| **第三方 Starter 与 Jackson 3 兼容** | 启动阶段报 `NoClassDefFoundError` 或序列化配置失效 | 逐项核对 MyBatis、SpringDoc、Redisson、Spring Cloud 等生态 Starter 是否已发布适配 Spring Framework 7 / Boot 4 与 Jackson 3（`tools.jackson.*` 包迁移）的正式版本 |
+| **JSpecify 空安全编译告警** | 开启 NullAway 或 Kotlin 混编模块出现新增可空性编译错误 | 为跨模块公共接口补齐 `@NullMarked` / `@Nullable` 标注，检查重写方法的参数与返回值可空性协变/逆变规则 |
+
 ## 面试常问 & 怎么答
 
 ### Q1: Spring Boot 3 有哪些重大变化？
@@ -554,10 +664,15 @@ src/main/java/com/example/
 
 平台线程 1:1 映射 OS 线程，栈与调度成本高；虚拟线程由 JVM 挂载到少量载体 OS 线程上调度，内存占用极小，适合高并发阻塞式 I/O 场景。注意 JDK 版本边界：**JDK 21–23** 在 `synchronized` 块内阻塞 I/O 会 pin 住载体线程，需用 `ReentrantLock` 替代；**JDK 24（JEP 491）** 已解决绝大多数 monitor pinning 场景，但仍需控制下游连接池并发与避免在 `ThreadLocal` 中缓存大对象。
 
+### Q4: Spring Boot 4.0 相比 Boot 3.x 有哪些关键变化？升级要注意什么？
+
+核心变化集中在五个方面：1) **自动配置模块化与内部 API 收敛**，拆分庞大单块 `spring-boot-autoconfigure` 提升启动与 AOT 精度；2) **JSpecify 统一全生态空安全**，解决历史空注解碎片化与 Kotlin 互操作歧义；3) **原生 API Versioning** 与 **`@HttpExchange` 声明式 HTTP Service Client 自动配置**，大幅减少 Web 版本路由和客户端工厂样板；4) **`spring-boot-starter-opentelemetry` 一等支持**直接导出 OTLP Metrics/Traces；5) 新增 **`RestTestClient`**，并保留 **JDK 17 最低基线**同时一等支持 **Java 25**。升级前应先迁至 Boot 3.5.x 清零弃用警告，核对第三方 Starter（含 Jackson 3 与模块化依赖），并同步迁移 `management.tracing.export.enabled` 及 `@ConditionalOnEnabledTracingExport`。
+
 ## 看到什么就先想到这类
 
-- 出现 Jakarta、javax → jakarta 迁移。
-- 出现 Native Image、AOT、GraalVM。
-- 出现虚拟线程、Project Loom、JDK 21。
-- 出现 @HttpExchange、声明式 HTTP 客户端。
-- 出现 Observability、Micrometer、Tracing。
+- 出现 Jakarta、javax → jakarta 迁移、AutoConfiguration.imports。
+- 出现 Native Image、AOT、GraalVM、CRaC。
+- 出现虚拟线程、Project Loom、JDK 21 / JDK 24 JEP 491 / Java 25。
+- 出现 `@HttpExchange`、声明式 HTTP 客户端、`@ImportHttpServices`。
+- 出现 Observability、Micrometer、`spring-boot-starter-opentelemetry`、OTLP。
+- 出现 Spring Boot 4.0、代码库模块化、JSpecify、原生 API Versioning、`RestTestClient`。
