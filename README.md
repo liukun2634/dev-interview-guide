@@ -4,9 +4,22 @@
 
 在线阅读：[https://liukun2634.github.io/dev-interview-guide/](https://liukun2634.github.io/dev-interview-guide/)
 
-内容编写侧重三个方面：讲清底层原理与不同方案的取舍、列出常见的线上失败边界与排查思路，并通过仓库内置脚本对部分算法与 AI 评估代码示例做离线运行校验。
+编写时重点整理三类内容：底层原理与方案取舍、常见线上故障边界与排查思路，以及可通过仓库脚本离线校验的算法与 AI 评估代码示例。
 
-[![在线阅读首页预览](./docs/public/screenshots/home.png)](https://liukun2634.github.io/dev-interview-guide/)
+| 站点首页 | 内页示例（目录与 Mermaid 架构图） |
+|---|---|
+| [![在线阅读首页](./docs/public/screenshots/home.png)](https://liukun2634.github.io/dev-interview-guide/) | [![AI 技术章节与全栈调用链图](./docs/public/screenshots/ai-overview.png)](https://liukun2634.github.io/dev-interview-guide/ai-technology/) |
+
+## 部分专题示例
+
+如果希望先看写作方式与深度，可以直接打开以下几篇：
+
+- **编程 Agent 机制**：[Claude Code 概念与对比](docs/ai-technology/claude-code/index.md) / [运行机制与主循环](docs/ai-technology/claude-code/runtime.md) — 拆解模型决策、工具权限、上下文压缩与会话恢复
+- **AI 可靠性与评测**：[AI 评估与可靠性工程](docs/ai-technology/ai-evaluation.md) / [企业知识库与可信 RAG](docs/system-design/ai-design/enterprise-rag.md) — 含离线可运行评分器、撤权一致性与拒答边界
+- **网络与微服务协议**：[gRPC 与 Protobuf 协议深度](docs/computer-networks/grpc-protobuf.md) — HTTP/2 分帧、Varint/ZigZag 编码，以及 Kubernetes L4 Service 下长连接负载均衡失效的原因与 L7 解法
+- **数据库线上变更**：[在线数据库变更与平滑迁移](docs/engineering-practice/online-ddl-migration.md) — MySQL MDL 锁队列阻塞、`INSTANT`/`INPLACE` 边界、`gh-ost` 与 Expand-Contract 流程
+- **系统观测与排障**：[eBPF 与现代 Linux 观测加速](docs/operating-systems/ebpf-observability.md) / [Kubernetes 弹性治理与排障](docs/engineering-practice/kubernetes-operations.md) — Verifier/CO-RE、火焰图与 Pod 优雅停机竞态
+- **工业级算法实现**：[经典排序与工业实现](docs/data-structures-and-algorithms/arrays/sorting.md) / [跳表 SkipList](docs/data-structures-and-algorithms/tree/skip-list.md) / [RoaringBitmap](docs/data-structures-and-algorithms/arrays/roaring-bitmap.md)
 
 ## 内容目录
 
