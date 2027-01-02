@@ -1,0 +1,46 @@
+name: Sync to Gitee Mirror
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Gitee mirror secrets
+        id: check
+        env:
+          GITEE_REPO: ${{ secrets.GITEE_REPO }}
+          GITEE_PRIVATE_KEY: ${{ secrets.GITEE_PRIVATE_KEY }}
+        run: |
+          if [ -z "$GITEE_REPO" ] || [ -z "$GITEE_PRIVATE_KEY" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Gitee mirror secrets (GITEE_REPO / GITEE_PRIVATE_KEY) not configured yet; skipping."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push mirror to Gitee
+        if: steps.check.outputs.configured == 'true'
+        env:
+          GITEE_REPO: ${{ secrets.GITEE_REPO }}
+          GITEE_PRIVATE_KEY: ${{ secrets.GITEE_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$GITEE_PRIVATE_KEY" > ~/.ssh/gitee_id
+          chmod 600 ~/.ssh/gitee_id
+          ssh-keyscan -t ed25519,rsa gitee.com >> ~/.ssh/known_hosts
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/gitee_id -o IdentitiesOnly=yes" \
+            git push --force "$GITEE_REPO" HEAD:refs/heads/main --tags

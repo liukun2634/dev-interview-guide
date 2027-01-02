@@ -7,6 +7,7 @@
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
     "docs:preview": "vitepress preview docs",
+    "docs:llms": "node scripts/generate-llms-txt.mjs",
     "docs:check:source": "node scripts/check-doc-links.mjs --source",
     "docs:check:algorithms": "node scripts/check-algorithm-examples.mjs",
     "docs:check:ai": "node scripts/check-ai-examples.mjs",

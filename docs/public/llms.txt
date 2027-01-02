@@ -1,0 +1,302 @@
+# 程序员面试手册 (Dev Interview Guide)
+
+> 面向后端、全栈与 AI 工程师的开源中文技术学习与面试参考手册（CC BY-SA 4.0），基于 VitePress 构建，共 9 大板块、267 篇可索引专题，包含 260 余张 Mermaid 架构与时序图。重点覆盖底层原理、方案取舍、线上故障边界，以及可离线校验的算法与 AI 评估示例。
+
+- 在线站点: https://liukun2634.github.io/dev-interview-guide/
+- 源码仓库: https://github.com/liukun2634/dev-interview-guide
+- Sitemap: https://liukun2634.github.io/dev-interview-guide/sitemap.xml
+- 许可协议: CC BY-SA 4.0
+
+## AI 技术
+
+- [AI 技术](https://liukun2634.github.io/dev-interview-guide/ai-technology/): AI 应用工程可以沿着 LLM 基础 → 最小应用 → Agent 与 Harness → 按任务接入检索、记忆和交互 → 部署与评估 学习。检索不是每个 Agent 的必选模块，Harness 也不替代 RAG。
+- [AI 概述与发展历程](https://liukun2634.github.io/dev-interview-guide/ai-technology/ai-overview.html): 人工智能（Artificial Intelligence, AI）是让机器执行通常需要人类智能任务的技术总称。
+- [大语言模型基础 LLM Fundamentals](https://liukun2634.github.io/dev-interview-guide/ai-technology/llm-fundamentals.html): 大语言模型（Large Language Model, LLM）通过大规模数据训练来建模语言。Transformer 是主流骨干，但不是 LLM 的定义条件；自回归生成也不是唯一的语言建模方式。
+- [推理模型与测试时计算](https://liukun2634.github.io/dev-interview-guide/ai-technology/reasoning-models.html): 推理模型与测试时计算关注的是：回答同一道题时，额外计算怎样转化为更高的任务成功率。训练可以改变模型的策略，部署时可以调整思考预算、采样、搜索和验证，但“想得更久”不自动等于答案更可靠。
+- [VLM 视觉语言模型](https://liukun2634.github.io/dev-interview-guide/ai-technology/vision-language-models.html): VLM（Vision-Language Model）至少联合处理视觉与语言。最常见的开放权重生成式 VLM 可用三层理解：视觉编码器 + 连接器 + LLM；但它不是所有多模态模型的唯一架构。
+- [生成式多模态](https://liukun2634.github.io/dev-interview-guide/ai-technology/generative-multimodal.html): 多模态理解回答“输入里有什么”，多模态生成回答“如何产生符合条件的图像、音频或视频”。理解生成系统要分开看表示空间、网络结构、训练目标、采样算法与条件控制。
+- [世界模型与具身智能](https://liukun2634.github.io/dev-interview-guide/ai-technology/world-models-and-embodied-ai.html): 世界模型学习环境如何演化，面向控制时尤其关注动作会带来什么后果；策略选择动作，控制器把动作落实到设备。具身智能把感知、决策、行动与环境反馈连接起来。
+- [Prompt Engineering 提示工程](https://liukun2634.github.io/dev-interview-guide/ai-technology/prompt-engineering.html): Prompt Engineering（提示工程）是通过系统化设计输入来引导大语言模型产生更符合要求的输出。
+- [上下文工程与 Agent 记忆](https://liukun2634.github.io/dev-interview-guide/ai-technology/context-and-memory.html): 上下文工程决定这一轮让模型看到什么，记忆系统决定哪些信息值得跨轮次、跨任务保留。存下来不等于正确，检索到不等于应采用，写进记忆更不等于获得授权。可靠系统需要同时管理预算、来源、时效、权限和冲突，而不是无限累加聊天记录。
+- [Embedding 与向量数据库](https://liukun2634.github.io/dev-interview-guide/ai-technology/embedding-and-vector-db.html): Embedding（嵌入）是将文本、图像等数据映射到向量空间的技术；检索表示既包括捕获语义的稠密向量（Dense），也包括保留词项权重的稀疏向量（Sparse），二者可组成混合检索。
+- [RAG 检索增强生成](https://liukun2634.github.io/dev-interview-guide/ai-technology/rag.html): RAG（Retrieval-Augmented Generation，检索增强生成）通过在生成前从外部知识库中检索相关信息，为大语言模型提供可更新、可追溯的上下文...
+- [AI Agent 基本概念](https://liukun2634.github.io/dev-interview-guide/ai-technology/ai-agents.html): AI Agent（智能体）是以大语言模型为决策核心、在环境反馈下自主选择步骤并调用工具的系统。最实用的定义是：LLM 自主使用工具的循环。
+- [Agent Skills](https://liukun2634.github.io/dev-interview-guide/ai-technology/ai-agent-skills.html): Agent Skills 是一种开放的、基于文件系统的能力封装格式：用 SKILL.md 描述任务指令，并可附带脚本、参考资料和模板。
+- [MCP 模型上下文协议](https://liukun2634.github.io/dev-interview-guide/ai-technology/mcp.html): MCP（Model Context Protocol）标准化的是 AI 应用如何连接外部工具、数据与消息模板。
+- [A2A 智能体协作协议](https://liukun2634.github.io/dev-interview-guide/ai-technology/a2a.html): A2A（Agent2Agent）让独立、内部实现可以不透明的 Agent 系统发现能力、交换消息、跟踪任务并交付产物。
+- [Harness Engineering：执行循环与控制边界](https://liukun2634.github.io/dev-interview-guide/ai-technology/harness-engineering.html): Harness 是围绕 LLM 构建的运行时与环境脚手架：组装指令和上下文、发现与分发工具、运行 Agent Loop、管理权限/沙箱与审批、压缩历史、调度 Subagents...
+- [Harness 持久化恢复、幂等与评测](https://liukun2634.github.io/dev-interview-guide/ai-technology/harness-recovery-and-eval.html): 对话摘要（Compaction）保留的是“关于工作的信息”，而 Checkpoint 与持久化执行保留的是可恢复的任务状态、已消耗预算与外部副作用边界。
+- [Agent 交互与生成式 UI](https://liukun2634.github.io/dev-interview-guide/ai-technology/agent-ui.html): 区分 AG-UI、A2UI 与 MCP Apps，通过退款场景理解工具进度、受控界面、人工审批、状态同步与断线恢复。
+- [Computer Use 与多 Agent 编排](https://liukun2634.github.io/dev-interview-guide/ai-technology/agent-computer-use.html): Computer Use 让模型通过截图理解界面，并让宿主 Harness 执行鼠标、键盘或浏览器动作；Anthropic 于 2024 年较早公开了通用桌面方案，但这不是单一厂商专属概念。
+- [实时语音与 Voice Agent](https://liukun2634.github.io/dev-interview-guide/ai-technology/voice-agents.html): Voice Agent 不只是把聊天框换成麦克风。它要同时处理音频传输、轮次判断、打断、工具执行与业务状态。用户听到“已经完成”时，后端操作必须真的完成；用户打断说话时，也不能误以为已执行的操作被撤销。
+- [Claude Code 概念与对比](https://liukun2634.github.io/dev-interview-guide/ai-technology/claude-code/): Claude Code 是围绕 Claude 模型构建的编程 Agent：它能根据目标搜索项目、修改文件、执行命令，再根据结果继续行动。
+- [Claude Code 使用实践](https://liukun2634.github.io/dev-interview-guide/ai-technology/claude-code/practice.html): 有效使用 Claude Code 的顺序是：准备可复现环境 → 提供项目约定 → 明确任务和权限 → 小步修改并验证 → 审查交付物。先把单个任务做可靠，再增加子 Agent、MCP 和自动化。
+- [Claude Code 运行机制](https://liukun2634.github.io/dev-interview-guide/ai-technology/claude-code/runtime.html): Claude Code 的执行核心可以理解为一个持续产出事件的异步状态机：输入先被处理成任务消息，运行时准备本轮上下文，模型返回文本或工具调用，工具结果再进入下一轮。
+- [Claude Code 工具与权限](https://liukun2634.github.io/dev-interview-guide/ai-technology/claude-code/tools.html): 工具系统把模型的动作意图转换成真实副作用。需要分别回答：工具是否可见、参数是否合法、调用是否获准、能否并发、执行在哪里发生、结果如何进入下一轮。这些问题不能合并成一个 allow 布尔值。
+- [Claude Code 上下文与会话](https://liukun2634.github.io/dev-interview-guide/ai-technology/claude-code/context.html): 上下文管理决定模型本轮看见什么，会话管理决定系统保存什么、如何继续，检查点决定部分文件状态如何恢复。它们相互关联，却不是同一份数据。
+- [Claude Code 协作与扩展](https://liukun2634.github.io/dev-interview-guide/ai-technology/claude-code/extensions.html): Claude Code 的扩展能力围绕已有运行时组合：子 Agent 分担任务，Skills 提供方法，MCP 提供外部能力，插件组织分发，SDK 和交互接口连接宿主。它们不是五个互相替代的框架。
+- [模型微调与训练](https://liukun2634.github.io/dev-interview-guide/ai-technology/model-training.html): 模型训练是指通过数据与反馈优化大语言模型参数的过程，按阶段可划分为预训练（Pre-training）与后训练（Post-training）两大阶段；其中监督微调（SFT）本身即属于后训练阶段的第一步...
+- [合成数据与知识蒸馏](https://liukun2634.github.io/dev-interview-guide/ai-technology/synthetic-data-and-distillation.html): 合成数据解决“如何构造训练或测试样本”，知识蒸馏解决“如何把教师的行为或分布迁移给学生”。两者可以结合，但生成的数据不天然正确，学生也不会自动继承教师的全部能力。
+- [AI 评估与可靠性工程](https://liukun2634.github.io/dev-interview-guide/ai-technology/ai-evaluation.html): 评估的核心问题在于：这套系统在指定任务、环境与预算下，能否持续正确且合规地完成工作，而不仅仅看模型单点跑分。
+- [模型对齐与 AI 安全](https://liukun2634.github.io/dev-interview-guide/ai-technology/evaluation-and-alignment.html): 对齐技术通过数据与反馈改善模型行为，安全工程在实际运行中限制风险；两者都需要独立评估，不能把“经过对齐”当成不会失败的保证。本页聚焦 RLHF、DPO、GRPO/RLVR、AI 反馈和安全防护。
+- [Prompt Injection 攻防与 LLM 安全](https://liukun2634.github.io/dev-interview-guide/ai-technology/security-and-jailbreak.html): Prompt Injection 是 OWASP 2025 LLM Top 10 的 LLM01。
+- [LLM 推理优化](https://liukun2634.github.io/dev-interview-guide/ai-technology/inference-optimization.html): LLM 推理优化是系统设计面试的高频考点。自回归解码的逐 Token 生成特性使推理成为 memory-bound 任务，KV Cache、量化、推测解码和持续批处理是四大核心优化技术。
+- [AI 应用架构设计](https://liukun2634.github.io/dev-interview-guide/ai-technology/ai-architecture.html): AI 应用架构设计涵盖从模型选型、推理优化到系统工程的完整链路。核心决策点包括：何时使用 RAG vs 微调 vs Prompt Engineering、如何优化推理性能和成本、如何构建可靠的生产级 AI 系统。
+- [AI 系统设计面试题](https://liukun2634.github.io/dev-interview-guide/ai-technology/ai-system-design.html): AI 系统设计面试考察候选人将 LLM 能力整合到生产系统的端到端工程能力——不仅要了解模型原理，还要能设计可扩展、可维护、成本可控的完整架构。
+- [AI 前沿趋势与新范式](https://liukun2634.github.io/dev-interview-guide/ai-technology/ai-trends.html): AI 工程正从"单模型调用"走向可评估的复合系统：AI Gateway 与 Model Routing 管理模型，Batch/Cache 控制成本，Structured Outputs 固化边界...
+- [AI 时代面试准备策略](https://liukun2634.github.io/dev-interview-guide/ai-technology/ai-interview-prep.html): 部分岗位已提高对“AI 协作能力 + 原理判断力 + 工程实战”的关注，但公司、地区、岗位和面试轮次差异很大。
+- [全栈工程师 AI 实战能力](https://liukun2634.github.io/dev-interview-guide/ai-technology/ai-for-fullstack.html): 本篇聚焦把模型能力交付成可用产品：浏览器呈现状态，BFF 关联身份与任务，后端负责执行。模型训练是否需要深入取决于岗位；这里重点验证流式传输、取消、重连、审批与错误反馈。
+
+## 数据结构与算法
+
+- [数据结构与算法](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/): 这一章按问题类型组织，但第一章会先从基础知识开始，把刷题前必须统一的流程、算法技巧、复杂度直觉和 Java 落地能力先讲清楚。
+- [一般流程](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/foundations/problem-solving-workflow.html): 第一遍刷题最容易卡在不知道该怎么下手。真正有效的一刷应按固定顺序把题目拆开（读题、暴力解、目标复杂度、实现、复盘），切忌直接看答案。
+- [算法技巧](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/foundations/algorithm-patterns.html): 很多题做不出来，问题往往卡在“没有识别出信号”。真正稳定的第一反应，不只是想到方法，还要同时判断这个数据范围允许什么复杂度。
+- [基础算法模板](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/foundations/basic-templates.html): 本页收录 14 个基础模板：二分查找、双指针、滑动窗口、前缀和/差分、单调栈、BFS、DFS、回溯、并查集、拓扑排序，以及 DP 四套核心模板（0/1 背包 / 完全背包 / LIS / 编辑距离）。
+- [高阶算法模板](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/foundations/advanced-templates.html): 本页收录中大厂、ACM/IOI 出身面试官最爱考的高阶模板：字符串匹配（KMP / Manacher）、区间数据结构（树状数组 / 线段树）。记不住代码没关系——重点是知道"什么题该想到它"+ 能讲清思想。
+- [取模与快速幂](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/foundations/modular-arithmetic.html): 很多计数类题目答案巨大，会要求 对 10^9 + 7 取模。核心是记住：加减乘可以随时取模、除法不能（要用逆元）。配套技能是快速幂（$O(\log n)$ 求 $a^b$）。
+- [Java 环境配置](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/foundations/java-problem-solving-basics.html): 本页是 Java 刷题的 API 速查手册，把面试/笔试常用 Java API（数组、字符串、List、Map、Set、TreeMap、Deque、PriorityQueue、位运算、Math、Comparator）按场...
+- [C++ 刷题基础命令](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/foundations/cpp-problem-solving-basics.html): C++ 刷题的优势在于 STL 很强，但前提是你真的会用。vector、sort、unordered_map、deque、priority_queue、lower_bound 这几个工具要做到见题就能写出来。
+- [调试技巧](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/foundations/debug-and-review.html): 很多题思路并不难，但写出来后不够稳定。要把做题能力变成可复用能力，必须建立固定的调试顺序、复盘模板和错题整理方法。
+- [AI 时代刷题](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/foundations/ai-assisted-practice.html): AI 已经能在几秒钟内生成大多数高频题的标准代码，但刷题的价值并没有消失——它只是从“抄写模板”变成了“训练建模判断、不变量证明、边界嗅觉和独立验证能力”。
+- [数组与字符串](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/): 数组和字符串是面试出现频率最高的题型载体。本篇先建立数据结构基础和 Java 常用操作，再给出区间问题的分类决策树，帮你快速判断后续该用哪个专题的方法。
+- [双指针](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/two-pointers.html): 双指针的本质是用两个位置变量维护一个相对关系。左右指针从两端向中间靠拢，快慢指针从同侧同向移动。关键是明确两个指针分别承担什么语义、什么时候移动哪一个。
+- [滑动窗口](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/sliding-window.html): 滑动窗口是双指针的特化形式，专门处理连续子数组/子串问题。核心操作是：右指针扩张窗口纳入新元素，左指针收缩窗口剔除旧元素，在窗口满足/不满足条件的临界点更新答案。
+- [前缀和与差分](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/prefix-sum-difference.html): 前缀和解决"快速求任意区间和"的问题，差分解决"批量区间增减"的问题。两者互为逆运算：对差分数组求前缀和得到原数组，对原数组求差分得到差分数组。
+- [二分查找](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/binary-search.html): 二分查找的核心是缩小搜索区间：每次通过中间值的判断，排除一半不可能的区间。关键是明确区间定义（左闭右闭 vs 左闭右开）和循环终止条件，写错一个边界就可能死循环或漏解。
+- [经典排序与工业实现](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/sorting.html): 排序算法的工程差异不只在于渐近复杂度，而在于稳定性、缓存局部性、对重复键与部分有序输入的敏感度，以及最坏情况的防御机制。
+- [经典字符串匹配](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/string-matching.html): 朴素匹配在最坏情况下退化为 $O(nm)$，根源在于失配后丢弃了已经比较过的字符信息。
+- [Fisher-Yates 洗牌](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/shuffle.html): 洗牌的"等概率"不是看代码长短，是看每个排列出现概率是否都等于 1/n!。Fisher-Yates 是少数能数学证明等概率的算法，5 行代码。
+- [AC 自动机](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/aho-corasick.html): AC 自动机 = Trie + KMP 的 fail 指针，解决"在一段文本里同时找 N 个模式串"问题。一次扫描 O(n + m + z)，n=文本长、m=模式串总长、z=匹配次数。
+- [RoaringBitmap](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/roaring-bitmap.html): RoaringBitmap = "分桶 + 三种桶内编码（数组/位图/Run）"——对稀疏数据用数组、稠密数据用位图、连续数据用 Run-Length 编码。
+- [GeoHash 附近搜索](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/geohash.html): 把二维经纬度编码成一维字符串，且地理相近的点字符串前缀也相近——这样"附近的人"查询就变成了"前缀匹配 + 范围扫描"。
+- [令牌桶 / 漏桶手撕](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/arrays/rate-limiter.html): 先定义保证，再选实现：令牌桶约束长期速率与突发预算；计量型漏桶判断是否放行，队列整形器才控制出队节奏；滑动日志精确计数，子桶计数需要明确误差方向。原子性、窗口精度、输出平滑性是三件不同的事。
+- [链表](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/linked-list/): 链表是训练指针操作最经典的结构。它不像数组那样支持随机访问，但在插入、删除、重排时更灵活，因此是面试里非常高频的线性结构专题。
+- [链表基础与高频技巧](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/linked-list/linked-list-basics.html): 链表题的难点不在算法，而在指针操作顺序。掌握三个核心技巧——虚拟头节点、反转四步法、快慢指针，就能覆盖大部分链表面试题。修改 next 前一定先保存后继节点。
+- [栈与队列](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/stack-queue/): 栈与队列是最常见的抽象数据结构之一。它们看起来简单，但会进一步引出单调栈、单调队列、BFS 等更重要的算法套路。
+- [栈与队列基础与高频技巧](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/stack-queue/stack-queue-basics.html): 栈处理"最近、配对、回退"关系，队列处理"按层、按序推进"。当需要在线维护最值时，引入单调栈（找下一个更大/更小元素）和单调队列（滑动窗口最值）。
+- [电梯调度](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/stack-queue/elevator-scheduling.html): 单部电梯本质是磁盘 SCAN/LOOK 算法换皮，多部电梯就是带成本函数的派单问题。这是少数把 OOP 设计 + 调度算法 + 状态机 + 并发 四件事一次性考完的题。
+- [哈希](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/hash/): 哈希类问题的核心是把“线性查找”降维成“常数时间查找”。在面试里，凡是出现去重、计数、映射、前缀状态匹配，都应该优先想一遍哈希表。它通常与数组、字符串、前缀和一起出现，是最常见的“空间换时间”模型。
+- [哈希表](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/hash-table.html): 哈希表通过哈希函数将键映射到数组下标，实现 $O(1)$ 增删查。面试中的核心不是实现哈希表，而是学会用哈希表解题的思维框架——设计 key 存什么、value 存什么。
+- [LFU 缓存](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/hash/lfu-cache.html): LFU = Least Frequently Used，按访问频率淘汰。本页采用“key 到节点、频次到链表”两个映射，同频时按 LRU 淘汰，实现期望 O(1) 的 get / put。
+- [O(1) 插删随机](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/hash/randomized-set.html): HashMap + ArrayList 双向映射做到 insert / delete / getRandom 都是 O(1)。
+- [设计 Twitter](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/hash/twitter-design.html): 关注关系（HashMap<userId, Set<followeeId>>）+ 用户推文列表（HashMap<userId, List<Tweet>>）+ 拉取时小顶堆/大顶堆多路归并。
+- [停车场系统](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/hash/parking-lot.html): HashMap 定位车 + TreeMap/PriorityQueue 找最近空位 + 锁防止重复分配。这是面试中"设计一个 XXX"OOP 题的祖师爷题——多车型分级、入口出口并发、车位定位、计费规则一次性考完。
+- [Bloom Filter 与变种](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/hash/bloom-filter.html): Bloom Filter 用位图与多个哈希位置回答“可能存在”或“不在已插入集合中”。在完整插入、正确同步且没有误清位的前提下无假阴性，但允许假阳性。典型用途是先过滤明显不存在的 key，再查询真实存储。
+- [树与堆](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/): 树与堆都属于非线性结构。树强调递归、层级关系和子问题建模；堆强调“局部最值”的快速维护。它们经常出现在遍历、搜索、优先级调度和 top-k 问题里。
+- [二叉树](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/binary-tree.html): 二叉树面试题的核心是递归思维。90% 的二叉树题可以归结为一个问题：对于当前节点，我需要从左右子树获取什么信息，然后如何组合出答案？
+- [二叉搜索树](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/binary-search-tree.html): 二叉搜索树的核心性质是中序遍历有序。验证、查找、范围查询等问题都在利用这条性质。掌握递归遍历 + 上下界验证两种思路，BST 题就能稳定解决。
+- [堆与优先队列](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/heap-priority-queue.html): 堆的核心能力是 O(log n) 插入、O(1) 查看极值、O(log n) 删除极值。面试中凡是出现"第 K 大/小"、"动态维护最值"、"多路合并"，优先想到堆（Java 中用 PriorityQueue）。
+- [Trie 字典树](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/trie.html): Trie 用树结构存储字符串前缀，每条边对应一个字符。凡是涉及"前缀匹配、词典检索、字符串集合查询"，Trie 都优于 HashSet/HashMap。
+- [数据流中位数](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/data-stream-median.html): 两个堆配合维护"中位数附近"的数据：大顶堆存较小的一半、小顶堆存较大的一半，中位数就藏在两个堆顶。每次插入 O(log n)，求中位数 O(1)。金融行情、监控告警、A/B 测试都用这个套路。
+- [跳表 SkipList](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/skip-list.html): 跳表用多层链表 + 随机层数模拟平衡树，在层高上限匹配数据规模时，查找 / 插入 / 删除期望复杂度为 O(log n)。
+- [Radix Tree（压缩 Trie）](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/radix-tree.html): Radix Tree 是 Trie 的工程版：把只有一个子节点的整条链合并成一条边（边上存子串），节点数百倍缩减、cache 友好。
+- [Merkle Tree](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/merkle-tree.html): Merkle Tree 把大量数据块的哈希两两合并，最终形成一个根哈希——根哈希一动，肯定有某块数据动了；某块数据动，只需 O(log n) 个兄弟哈希就能证明（Merkle Proof）。
+- [搜索自动补全](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/autocomplete.html): Trie 存所有候选 + 每节点挂 Top-K 频次堆 + 在线热度更新——这是搜索引擎、IDE 自动补全、IM @ 提示的统一底层。
+- [任务调度器](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/task-scheduler.html): LC621 是单机贪心 + 桶模式，Cron 是时间堆 + 时间轮，分布式调度是 Leader 选举 + 分片——这三件事是同一个题型的算法 / 工程 / 分布式三层升级版。
+- [撮合引擎](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/tree/matching-engine.html): 两个按价格排序的"价格档"+ 每档内按时间排序的订单队列。是金融/量化/Web3 公司必考的"设计一个交易所核心"题。
+- [图与搜索](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/graph-search/): 图与搜索这一部分负责训练"状态空间"的思维。二叉树是特殊的图，回溯是特殊的搜索，二分是有序空间上的搜索方式。把这些放在一起学，更容易建立统一的搜索视角。
+- [图建模与遍历](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/graph-search/graph-basics.html): 图题第一步不是写 DFS/BFS，而是先建模：节点是什么、边是什么、有无方向、有无权重。建模对了，遍历就是套模板。Java 中最常用邻接表 List<List<Integer>> 表示图。
+- [BFS 与 DFS](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/graph-search/bfs-dfs.html): DFS 和 BFS 都是遍历状态空间的方式。DFS 用栈（递归），适合连通性、路径枚举、回溯类问题。BFS 用队列，适合最短路径（无权图）、层序遍历、最少步数问题。
+- [拓扑排序](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/graph-search/topological-sort.html): 拓扑排序求有向无环图（DAG）中满足依赖关系的线性顺序。核心方法是 BFS（Kahn 算法）：维护入度数组，每次取入度为 0 的节点。如果最终处理的节点数 < 总节点数，说明有环。
+- [最短路](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/graph-search/shortest-path.html): 先判断图结构、边权和额外约束：等权图用 BFS，0/1 权图可用 0-1 BFS，一般非负权图用 Dijkstra；含负权时考虑 Bellman-Ford，DAG 则可按拓扑序递推。
+- [回溯](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/graph-search/backtracking.html): 回溯 = DFS + 撤销选择。本质是在决策树上穷举，通过剪枝减少搜索量。排列、组合、子集、棋盘搜索都遵循同一套思考框架：先识别类型 → 画搜索树 → 定终止条件 → 设计剪枝。
+- [并查集](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/graph-search/union-find.html): 并查集是一种用于高效处理"动态连通性"问题的数据结构。核心操作两个：find（查询所属集合）和 union（合并两个集合），通过路径压缩和按秩合并优化到近 $O(1)$。
+- [Tarjan 强连通分量](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/graph-search/tarjan-scc.html): Tarjan 用一次 DFS 找出有向图所有强连通分量，时间 O(V+E)。关键不是背 low 的更新语句，而是区分 DFS 递归栈与“尚未归属分量”的 SCC 栈。
+- [动态规划](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/): 动态规划的核心在于掌握一套通用的思考流程（而非死背公式）：面对任何 DP 题，都能从状态定义出发，一步步推出转移方程、初始化、遍历顺序和返回值。掌握这个流程，比刷 100 道题更有用。
+- [线性与网格 DP](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/linear-dp.html): 线性 DP 和网格 DP 是最基础的两类 DP。它们的共同特征是：状态沿着固定方向单调推进，每个状态只依赖有限个之前的状态。掌握这两类，你就建立了用 DP 思维解决问题的基本直觉。
+- [背包 DP](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/knapsack-dp.html): 背包问题的本质是：一组物品 + 容量限制 + 选择决策。0/1 背包和完全背包是起点；变体还要检查是否恰好装满、怎样区分方案、是否分组以及状态规模。循环方向来自“本次转移应读取哪一层”，不能只背正序或倒序。
+- [序列与回文 DP](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/sequence-dp.html): 序列 DP 分为两类：单串（只有一个序列，寻找其中的最优子序列）和双串（两个序列之间的匹配、比较、变换）。回文 DP 则专注于字符串的回文性质。
+- [区间与状态机 DP](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/interval-and-state-machine-dp.html): - 区间 DP：答案与连续区间相关，大区间由小区间合并/分割得到；遍历顺序必须从短区间到长区间 - 状态机 DP：每个时刻处于某个"状态"，先画状态转移图，图画好了方程自然就写出来了 - 两类问题都有固定的建模套路...
+- [树形 DP](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/tree-dp.html): 树形 DP = 后序遍历 + 状态从子节点向父节点汇聚。关键在于： 1. 明确每个节点需要向父节点"汇报"什么信息（定义返回状态） 2. 区分"返回给父节点的值"与"全局最优答案"——两者往往不同 3. 返回值由父节点需...
+- [状压与计数 DP](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/advanced-dp.html): - 状压 DP：用一个 n 位二进制整数表示集合，适用于 n ≤ 20、需要追踪"哪些元素已选"的场景，复杂度 O(2ⁿ × n²) - 计数 DP：转移方程用 += 而非 max/min，初始化 dp[0] = 1...
+- [数位 DP](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/digit-dp.html): 数位 DP 通过逐位构造数字 + 记忆化搜索，在 $O(\log N \times \text{状态数})$ 时间内统计 $[1, N]$（或 $[L, R]$）范围内满足特定数位条件的整数个数...
+- [博弈 DP](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/game-dp.html): 博弈 DP 的本质是 MinMax 思想：轮到我时取净收益最大的选择，轮到对手时对手同样最优——用 dp[i][j] 表示先手在区间 [i,j] 上的净收益（先手得分 − 后手得分），即可统一两个玩家的最优行为。
+- [概率与期望 DP](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/probability-dp.html): 概率 DP 计算事件发生的概率，期望 DP 计算随机代价的平均值。推进方向由状态含义和依赖决定：到达概率常从起点传播，未来成功概率与剩余期望常从后继递推；有环时还要处理联立方程，而不是仅靠交换循环方向。
+- [DP 优化技巧](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/dynamic-programming/dp-optimization.html): 当朴素 DP 因转移方程中的窗口 min/max 或区间求和导致超时时，分别用单调队列、单调栈、二分查找、前缀和将复杂度从 $O(n^2)$ 或 $O(nk)$ 压缩到 $O(n \log n)$ 乃至 $O(n)$。
+- [贪心与技巧](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/greedy-techniques/): 这一部分放的是“题感型”能力：贪心、位运算，以及一些靠局部性质或表示技巧降复杂度的方法。它们不像动态规划那样统一，但在面试里很高频。
+- [贪心算法](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/greedy-techniques/greedy.html): 贪心的关键不在于"每次选最优"，而在于能论证局部最优 → 全局最优。常见论证方法：交换论证（假设存在更优解，交换后不会更差）。贪心题没有统一模板，但有常见模式：排序后贪心、区间贪心、跳跃贪心。
+- [位运算技巧](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/greedy-techniques/bitwise.html): 位运算把集合、奇偶性、去重、状态切换压缩成常数级操作。面试中最常考的是异或性质（a ^ a = 0）和 n & (n-1) 消除最低位 1。掌握这两个技巧能解决大部分位运算题。
+- [基础知识](https://liukun2634.github.io/dev-interview-guide/data-structures-and-algorithms/foundations/): 这一章先不拆具体题型，而是先把刷题前必须统一的判断框架补齐。当前版本先以 Java 为主线，按一般流程、算法技巧、Java 环境配置、调试技巧、AI 时代刷题这条线来组织。
+
+## 编程语言
+
+- [编程语言](https://liukun2634.github.io/dev-interview-guide/programming-languages/): 本章以 Java 作为后端主线，篇幅最深、覆盖最全（涵盖基础、集合、并发、JVM 深入、现代特性、工程实战与 JMH 基准测试）...
+- [Java 基础原理](https://liukun2634.github.io/dev-interview-guide/programming-languages/java-fundamentals.html): 本页聚焦 Java 语言与基础核心：对象模型（值传递、String 不可变与常量池、Integer 缓存、equals/hashCode 契约、final 与接口/抽象类）、泛型（类型擦除与 PECS）、异常体系、反射/...
+- [Java 并发原理（JMM、锁与 AQS）](https://liukun2634.github.io/dev-interview-guide/programming-languages/java-concurrency.html): 理解 Java 并发的底层基石：从 JMM 与 happens-before 出发，掌握 volatile 可见性/有序性边界、synchronized 锁升级路径、CAS 与 ABA/分段累加、AQS（state + ...
+- [Java 并发工具、线程池与虚拟线程](https://liukun2634.github.io/dev-interview-guide/programming-languages/java-concurrency-tools.html): 生产并发系统的稳定性取决于资源边界与背压设计：理解 ThreadPoolExecutor 的任务调度路径与有界队列、ForkJoinPool 的工作窃取与 commonPool 隔离、并发容器与协作同步器的适用边界、虚拟...
+- [Java 集合框架](https://liukun2634.github.io/dev-interview-guide/programming-languages/java-collections.html): Java 集合框架分为 Collection 和 Map 两大体系。重点掌握：ArrayList vs LinkedList 的选择依据、ConcurrentHashMap 的分段锁（JDK 7）到 CAS+synchr...
+- [JVM 深入](https://liukun2634.github.io/dev-interview-guide/programming-languages/jvm-internals.html): 本文聚焦 JVM 进阶原理：类加载机制与双亲委派、Java 内存模型（JMM）、JIT 编译优化、调优实战工具链、四种引用类型。JVM 内存结构与 GC 机制请参阅 Java 基础原理。
+- [Java 新特性](https://liukun2634.github.io/dev-interview-guide/programming-languages/java-modern-features.html): 能说出 "JDK 21 引入 Generational ZGC，把 ZGC 的低延迟和 G1 的分代效率结合，已成为新版本的通用首选；JDK 24 又解决了虚拟线程 synchronized Pinning 的问题"...
+- [Java 工程实战](https://liukun2634.github.io/dev-interview-guide/programming-languages/java-engineering.html): 本页覆盖 Java 工程实战与高阶面试：JVM 调优 checklist、Spring Boot / Quarkus / Micronaut / GraalVM 选型、CRaC / Native Image 启动加速、性...
+- [JMH 基准测试](https://liukun2634.github.io/dev-interview-guide/programming-languages/java-jmh.html): 「你怎么证明你的优化是有效的？」—— 高级 Java 面试 Top 5 问题，标准答案就是 JMH。
+- [C++ 基础](https://liukun2634.github.io/dev-interview-guide/programming-languages/cpp-fundamentals.html): 本页覆盖 C++ 基础语法：标准演进时间线（C++11-23）、类型系统、4 种初始化、指针 vs 引用、const 三种位置、类与继承、virtual/override、操作符重载（含 spaceship）、模板（含变...
+- [C++ 内存管理](https://liukun2634.github.io/dev-interview-guide/programming-languages/cpp-memory-management.html): 本页覆盖 C++ 灵魂三件套：RAII（资源获取即初始化）、智能指针（unique_ptr / shared_ptr / weak_ptr + 决策树）、Move 语义与右值引用（左值/右值、Move 构造、Rule o...
+- [C++ STL 与现代特性](https://liukun2634.github.io/dev-interview-guide/programming-languages/cpp-stl-modern.html): 本页覆盖 C++ 标准库与新版语言特性：STL 容器（vector/map/unordered_map/set + emplace 等性能要点）、Ranges（C++20）、Lambda 与函数式、C++20 关键特性（...
+- [C++ 并发与工具链](https://liukun2634.github.io/dev-interview-guide/programming-languages/cpp-toolchain.html): 本页覆盖 C++ 并发原语 + 工程构建工具链：内存模型与并发（std::atomic / memory_order / std::jthread）、编译流程（预处理/编译/汇编/链接）、静态库 vs 动态库、CMake...
+- [C++ 工程实战](https://liukun2634.github.io/dev-interview-guide/programming-languages/cpp-engineering.html): 本页覆盖 C++ 工程决策与生产排障：C++ vs Java/Go/Rust 工程选型矩阵、ABI/ODR/未定义行为（UB）深水区陷阱、零成本抽象的真实边界、Sanitizer/Clang-Tidy/perf 质量流水...
+- [C# 基础](https://liukun2634.github.io/dev-interview-guide/programming-languages/csharp-fundamentals.html): 本页覆盖 C# 基础语法：.NET 演进时间线、类型系统、字符串、集合、OOP、委托与事件、Nullable Reference Types、异常处理、反射、特性。
+- [C# 现代特性](https://liukun2634.github.io/dev-interview-guide/programming-languages/csharp-modern-features.html): 本页覆盖 C# 现代语法 + .NET 8/9 重大改进：async/await + ConfigureAwait、LINQ + IEnumerable vs IQueryable、Records、Pattern Mat...
+- [C# 并发与多线程](https://liukun2634.github.io/dev-interview-guide/programming-languages/csharp-concurrency.html): 本页覆盖 C# 并发体系：Thread/ThreadPool/Task 层次、Task vs ValueTask、锁与同步原语、并发集合、IAsyncEnumerable、CancellationToken、Parall...
+- [C# 生态](https://liukun2634.github.io/dev-interview-guide/programming-languages/csharp-ecosystem.html): 本页覆盖 .NET 生态完整体系：ASP.NET Core 核心模式（DI + Middleware）、性能调优、CLR + GC 深度（SOH/LOH/POH + 3 代）、Entity Framework Core、...
+- [C# 工程实战](https://liukun2634.github.io/dev-interview-guide/programming-languages/csharp-engineering.html): 本页覆盖 C# / .NET 面试与选型：.NET vs Java 对比、必踩坑、黄金答题模板、看到什么就先想到这类速查。语法基础见 C# 基础；生态见 C# 生态。
+- [Python 基础](https://liukun2634.github.io/dev-interview-guide/programming-languages/python-fundamentals.html): 本页覆盖 Python 基础语法：版本演进、数据类型（list/tuple/dict/set + 推导式 / 生成器表达式）、可变 vs 不可变、字符串 + f-string、OOP（classmethod/static...
+- [Python 并发](https://liukun2634.github.io/dev-interview-guide/programming-languages/python-concurrency.html): 本页覆盖 Python 并发模型与底层机制：GIL 字节码切换与释锁条件、Free-Threaded Python（PEP 703...
+- [Python 现代特性](https://liukun2634.github.io/dev-interview-guide/programming-languages/python-modern-features.html): 本页覆盖 现代 Python 工程化核心特性：静态类型系统（PEP 695 泛型、Protocol、TypedDict、ParamSpec、Annotated）、静态检查与 Pydantic v2 运行时校验边界、Fas...
+- [Python 工程实战](https://liukun2634.github.io/dev-interview-guide/programming-languages/python-engineering.html): 本页覆盖 Python 工程实战：2026 Rust 写的新工具（uv / ruff / Polars / DuckDB）、虚拟环境 + 包管理（venv / uv / pyproject.toml PEP 621）、p...
+- [Python 生态与选型](https://liukun2634.github.io/dev-interview-guide/programming-languages/python-ecosystem.html): 本页覆盖 Python 性能优化 + 生态地位 + 面试：性能优化（Numba / Cython / PyO3 Rust 扩展）、Python 在 AI 时代的核心地位、Python vs Java/Go/Node.js...
+- [Go 基础](https://liukun2634.github.io/dev-interview-guide/programming-languages/go-fundamentals.html): 本页覆盖 Go 语言基础语法：变量、基本类型、数组与切片、Map、Struct、Interface、函数、控制流、包与 Modules、测试、标准库。
+- [Go 并发编程](https://liukun2634.github.io/dev-interview-guide/programming-languages/go-concurrency.html): 本页覆盖 Go 并发模型完整体系：GMP 调度（Top 面试题）、Channel + Select、Context 取消传播、defer/panic/recover、sync 并发原语（Mutex/WaitGroup/O...
+- [Go 现代特性](https://liukun2634.github.io/dev-interview-guide/programming-languages/go-modern-features.html): 本页覆盖 Go 1.18–1.24+ 核心演进：错误处理哲学（%w / errors.Join / 错误树与断链陷阱）、泛型底层实现（GC-Shape Stenciling 与 Dictionary Passing）、s...
+- [Go 工程实战](https://liukun2634.github.io/dev-interview-guide/programming-languages/go-engineering.html): 本页覆盖 Go 工程实战和面试：性能优化技巧、Go vs Java/Rust 选型、适用场景、常见陷阱与核心梳理。语法基础见 Go 基础；并发见 Go 并发。
+- [Rust 基础](https://liukun2634.github.io/dev-interview-guide/programming-languages/rust-fundamentals.html): 本页覆盖 Rust 基础语法：变量与可变性、字符串（String vs &str）、struct/enum、match 模式匹配、3 大集合、迭代器、函数与闭包、Cargo 项目结构、模块、测试。
+- [Rust 所有权](https://liukun2634.github.io/dev-interview-guide/programming-languages/rust-ownership.html): 本页覆盖 Rust 核心 — 内存安全 + 零开销 4 大支柱：所有权 3 规则、借用规则、Lifetime 与省略规则、智能指针 4 件套（Box/Rc/Arc/RefCell/Mutex/RwLock + 决策树）。
+- [Rust 进阶](https://liukun2634.github.io/dev-interview-guide/programming-languages/rust-traits-async.html): 本页覆盖 Rust 高阶抽象：错误处理（Result + ? + anyhow/thiserror）、Trait（接口 + 泛型 + Trait Object + Send/Sync）、async/await + Tok...
+- [Rust 工程实战](https://liukun2634.github.io/dev-interview-guide/programming-languages/rust-engineering.html): 本页覆盖 Rust 工程实战和面试：Cargo + 2026 主流 crate 生态、Edition 2024 新特性、Rust vs C++/Go 选型、必踩坑、答题模板。
+
+## 操作系统
+
+- [操作系统](https://liukun2634.github.io/dev-interview-guide/operating-systems/): 本章覆盖操作系统核心原理，按 进程与并发 / 内存与存储 / I/O 与系统调用 / 虚拟化与容器 四大板块组织，系统梳理后端与基础架构面试高频问题。
+- [进程与线程](https://liukun2634.github.io/dev-interview-guide/operating-systems/process-and-thread.html): 进程是操作系统资源分配的基本单位，线程是 CPU 调度的基本单位。同一进程下的线程共享内存空间，而进程之间相互隔离。理解二者的区别及通信方式是操作系统面试的核心。
+- [CPU 调度](https://liukun2634.github.io/dev-interview-guide/operating-systems/cpu-scheduling.html): CPU 调度是操作系统内核的核心功能之一：当多个进程（或线程）同时处于就绪状态时，调度器决定下一个获得 CPU 时间片的是谁。
+- [同步与锁原理（CAS / futex / RCU）](https://liukun2634.github.io/dev-interview-guide/operating-systems/synchronization.html): 所有锁的底层只有两块基石：① 硬件提供的原子指令（lock cmpxchg），② CPU 的内存屏障（保证可见性与有序性）。往上才是自旋锁、互斥锁、读写锁、信号量。
+- [内存管理](https://liukun2634.github.io/dev-interview-guide/operating-systems/memory-management.html): ① Redis 在 Linux 下默认集成 jemalloc，相比 glibc ptmalloc 能显著抑制频繁小对象分配/释放带来的内存碎片； ② 高并发数据库与原生服务在多线程频繁分配/释放场景下...
+- [文件系统](https://liukun2634.github.io/dev-interview-guide/operating-systems/file-system.html): ① 数据库服务器 → XFS（RHEL 8+ 默认）；② K8s/Docker 节点 → OverlayFS（容器层）+ XFS（数据卷）；③ NAS/备份 → ZFS（如果团队会维护）；④ 嵌入式/移动 → F2FS...
+- [I/O 模型](https://liukun2634.github.io/dev-interview-guide/operating-systems/io-model.html): ::: ##### 原因 1：减少 fd 集合的内核 / 用户态拷贝（最大优化） select/poll： ┌──────────────────────────┐ │ 用户态：fd_set[10000] │ │ → 每...
+- [系统调用与中断（用户态/内核态切换）](https://liukun2634.github.io/dev-interview-guide/operating-systems/syscall-interrupt.html): "为什么读个文件还要切到内核？" —— CPU 用特权级（Ring 0/3） 把代码分成用户态和内核态，应用想碰硬件（磁盘、网卡、内存映射）只能通过系统调用这道唯一的门。
+- [eBPF 与现代 Linux 观测加速](https://liukun2634.github.io/dev-interview-guide/operating-systems/ebpf-observability.html): eBPF（extended Berkeley Packet Filter）允许在不修改内核源码、不加载高风险内核模块的前提下，将经过严格静态验证的字节码安全注入 Linux 内核事件路径...
+- [容器隔离原理（Namespace + cgroup）](https://liukun2634.github.io/dev-interview-guide/operating-systems/containers-and-isolation.html): "容器不是虚拟机"——容器就是带了 Namespace + cgroup + chroot 的普通 Linux 进程。Docker / Containerd / K8s 都基于这套 Linux 内核机制。
+
+## 计算机网络
+
+- [计算机网络](https://liukun2634.github.io/dev-interview-guide/computer-networks/): 这一章按协议栈分层组织，从网络模型基础到应用层协议逐层递进。每一节都给出核心原理和面试常问。
+- [网络模型](https://liukun2634.github.io/dev-interview-guide/computer-networks/network-model.html): K8s 集群跨多节点部署 → 每个节点上的 Pod IP 范围不同 → Pod 间直接通信需要"打通"跨节点的二层网络。
+- [TCP 与 UDP](https://liukun2634.github.io/dev-interview-guide/computer-networks/tcp-udp.html): TCP 是面向连接的可靠传输协议，通过三次握手建立连接、四次挥手关闭连接，提供流量控制和拥塞控制；UDP 是无连接的不可靠协议，追求低延迟和高吞吐。
+- [HTTP 与 HTTPS](https://liukun2634.github.io/dev-interview-guide/computer-networks/http-https.html): - 用了非简单方法：PUT / DELETE / PATCH - Content-Type 是 application/json（最常见） - 带了自定义 Header（如 Authorization、X-Custom-...
+- [HTTP/3 与 QUIC 深度](https://liukun2634.github.io/dev-interview-guide/computer-networks/http3-quic.html): HTTP/3 已是 2026 主流——Cloudflare 70%+ 流量、Google 80%+ 已 HTTP/3。
+- [DNS](https://liukun2634.github.io/dev-interview-guide/computer-networks/dns.html): DNS（Domain Name System）是互联网的"电话簿"，将人类可读的域名（如 www.example.com）解析为 IP 地址（如 93.184.216.34）。面试中主要考解析流程和缓存机制。
+- [WebSocket](https://liukun2634.github.io/dev-interview-guide/computer-networks/websocket.html): ① 页面是 HTTPS 就必须用 wss://——浏览器禁止 HTTPS 页面建立 ws:// 明文连接（Mixed Content 拦截）； ② ws:// 的 Upgrade 握手是明文...
+- [gRPC 与 Protobuf 协议深度](https://liukun2634.github.io/dev-interview-guide/computer-networks/grpc-protobuf.html): gRPC 不是另起炉灶的私有传输协议，而是建立在 HTTP/2 二进制分帧与 Protobuf 紧凑编码之上的强契约 RPC 框架。
+- [网络安全](https://liukun2634.github.io/dev-interview-guide/computer-networks/network-security.html): 网络安全是面试高频话题，主要考查常见攻击方式及其防御。核心知识点：XSS、CSRF、中间人攻击、SQL 注入、TLS/SSL。
+- [CDN 与负载均衡](https://liukun2634.github.io/dev-interview-guide/computer-networks/cdn-load-balancing.html): 数学上，纯随机的最大负载是 Θ(log n / log log n)；仅多选一次的 P2C 把最大负载降到 Θ(log log n) —— 几乎接近完美均衡。
+- [网络故障排查工具集](https://liukun2634.github.io/dev-interview-guide/computer-networks/network-troubleshooting.html): 面试 Top 真题："服务突然变慢，怎么定位是网络问题？" 能 5 秒说出 ping → mtr → ss → tcpdump → curl --trace 排查流程，并讲清每个工具能看什么，立刻区分中/高级工程师。
+
+## 数据库
+
+- [数据库](https://liukun2634.github.io/dev-interview-guide/databases/): 本章覆盖 2026 年所有主流数据存储——不再只有 MySQL + Redis 两件套。
+- [MySQL 架构与存储引擎](https://liukun2634.github.io/dev-interview-guide/databases/mysql-architecture.html): 场景：执行一次大表扫描，所有热点页都被刷出 LRU → 下次正常查询全部 cache miss → 系统抖动。
+- [索引原理](https://liukun2634.github.io/dev-interview-guide/databases/indexing.html): MySQL InnoDB 使用 B+ 树作为索引数据结构，磁盘 I/O 友好且支持范围查询。索引能极大加速查询，但也有维护成本和失效场景。覆盖索引（无需回表）是优化查询性能的重要手段。
+- [事务与锁](https://liukun2634.github.io/dev-interview-guide/databases/transaction-lock.html): 事务（Transaction） 是数据库操作的最小逻辑单元，要么全部执行成功，要么全部回滚，保证数据的一致性和完整性。
+- [SQL 优化](https://liukun2634.github.io/dev-interview-guide/databases/sql-optimization.html): 覆盖索引省去了“二级索引 → 主键 → 聚簇索引”的二次回表，在二级索引命中行较多或表宽较大时能显著减少随机页读。优化 SELECT 慢查询的常见手段是：只列出实际需要的字段 + 设计能覆盖高频查询的联合索引。
+- [MySQL 日志机制](https://liukun2634.github.io/dev-interview-guide/databases/mysql-logs.html): 注意：NOW() 在 STATEMENT 格式下通常不会直接导致不一致，因为 MySQL 会在 binlog 事件前写入 SET TIMESTAMP=... 来固定语句执行时间。
+- [PostgreSQL 深度](https://liukun2634.github.io/dev-interview-guide/databases/postgresql.html): 2026 年 PostgreSQL 已成为大多数新项目的默认关系型数据库。
+- [分库分表](https://liukun2634.github.io/dev-interview-guide/databases/sharding.html): 能讲出 "分库分表是用应用复杂度换数据库可用性，分布式数据库是用引擎复杂度换应用简单性"，再补一句 "TiDB 适合 HTAP、OceanBase 强在金融国产化、PolarDB-X 是云上首选"，几乎能拿到这道题满分。
+- [分布式数据库（NewSQL）](https://liukun2634.github.io/dev-interview-guide/databases/distributed-databases.html): NewSQL = SQL + 强一致 + 水平扩展——既不像 MySQL 单机有上限，也不像 NoSQL 牺牲事务。
+- [Redis 核心](https://liukun2634.github.io/dev-interview-guide/databases/redis.html): 用 SET 精确保存 1 亿独立 IP 需要 GB 级内存；用 HyperLogLog 最多只需 12 KB，只要业务能接受约 0.81% 的标准误差。
+- [NoSQL 数据库全景](https://liukun2634.github.io/dev-interview-guide/databases/nosql-databases.html): NoSQL 不是"反 SQL"，是"针对特定场景优化"。2026 面试必问：你为什么选 MongoDB 而不是 PostgreSQL？DynamoDB 怎么设计分区键？Cassandra 的 LWT 为什么慢？Azure...
+- [数据仓库与 Lakehouse](https://liukun2634.github.io/dev-interview-guide/databases/data-warehouse.html): 数据仓库（DW）≠ 数据湖（Data Lake）≠ Lakehouse。Snowflake / BigQuery / Databricks / Redshift / Azure Synapse 是 2026 OLAP /...
+- [Elasticsearch 全文搜索](https://liukun2634.github.io/dev-interview-guide/databases/elasticsearch.html): Elasticsearch（ES）2026 已不只是"全文搜索"——也是分析、可观测性、RAG 混合检索的核心。
+- [向量数据库选型深度](https://liukun2634.github.io/dev-interview-guide/databases/vector-database-selection.html): 本页聚焦存储与数据库选型视角：主流向量库架构取舍、ANN 索引（HNSW / IVF / DiskANN）与量化内存账、元数据过滤选择率陷阱及生产落地清单。
+- [对象存储与云存储](https://liukun2634.github.io/dev-interview-guide/databases/cloud-storage.html): 对象存储是云原生时代的"底层文件系统"——图片/视频/日志/备份/数据湖/大模型权重/Parquet 全部往里塞。
+
+## Web 与框架
+
+- [Web 与框架](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/): Web 与框架这一章覆盖从 HTTP 请求到后端响应再到前端渲染的完整链路。
+- [Java Web 基础（Servlet / Tomcat）](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/web-basics.html): 本页聚焦 Java Servlet 栈 Web 基础（Servlet 规范与 Tomcat 容器）：Servlet 是 Java 传统 Web 栈的基石，Spring MVC 本质上是对 Servlet 的封装。
+- [Spring 核心](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-core/): Spring 最底层的容器与编程模型。IoC 容器管理对象的创建和依赖关系，AOP 实现横切关注点，Bean 生命周期决定对象从生到死的每个阶段。
+- [IoC 与依赖注入](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-core/ioc-di.html): Spring 最核心的概念：对象不再 new，而由容器创建并注入依赖。面试 Top 3：三种注入方式选择、循环依赖三级缓存、@Primary / @Qualifier / @Resource 4 步消歧义。
+- [Bean 生命周期与作用域](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-core/bean-lifecycle.html): Bean 从生到死的 8 步生命周期（高级追问 13 步）是面试 Top 1 题。关键时机：@Autowired 在属性填充阶段、@PostConstruct 在 init 前置处理、AOP 代理在 init 后置处理。
+- [AOP 原理与实践](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-core/aop.html): AOP 把 横切关注点（日志/事务/缓存/权限）从业务代码抽离。Spring AOP = 运行时代理（JDK / CGLIB）；AspectJ = 编译期 / 类加载期织入。
+- [Spring MVC](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-mvc/): Spring MVC 是 Spring 对 Servlet 的封装，以 DispatcherServlet 为核心前端控制器，用注解驱动代替手写 Servlet。
+- [请求处理流程](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-mvc/request-flow.html): Spring MVC 一个请求的完整 8 步流程：DispatcherServlet → HandlerMapping → HandlerAdapter → Interceptor → Controller → 返回值处...
+- [RESTful API 设计](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-mvc/restful-api.html): REST 的本质是以资源为中心 + 用 HTTP 动词表达操作。面试高频：REST 六大原则、幂等性（PUT/PATCH/DELETE）、401 vs 403 区别、API 版本管理 3 种方式。
+- [Spring WebFlux](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-mvc/webflux.html): Spring WebFlux 是 Spring 5 引入的响应式 Web 框架，与 Spring MVC 并列。MVC 是同步阻塞（一个请求占一个线程），WebFlux 是异步非阻塞（少量线程处理大量请求）。
+- [Spring Boot](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-boot/): Spring Boot 不是新框架，而是让 Spring 应用更容易启动和配置的工具。
+- [自动配置原理](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-boot/auto-configuration.html): Spring Boot 面试 Top 1 题：自动配置原理。关键链路：@SpringBootApplication → @EnableAutoConfiguration → AutoConfiguration.impor...
+- [配置体系与 Profile](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-boot/configuration.html): 配置加载优先级、Profile 机制、@Value vs @ConfigurationProperties 是面试三连。
+- [数据访问与事务](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/data-access/): Spring 通过 AOP 实现声明式事务（@Transactional），通过 Spring Data / MyBatis 简化持久层开发。
+- [事务管理与传播行为](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/data-access/transaction.html): @Transactional 是面试永恒 Top 1。核心三问：7 种传播行为（REQUIRED / REQUIRES_NEW / NESTED 必背）、5 大失效场景（自调用、非 public、异常吞、引擎不支持、ro...
+- [JPA 与 MyBatis 集成](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/data-access/orm-integration.html): 连接池容量既不能拍脑袋，也不能仅靠一条公式直接算出“最优值”。合理做法是：先用 Little 定律估算稳态平均在途占用基线，再约束所有应用实例叠加后的数据库总连接上限，最后结合压测和等待耗时监控找吞吐/延迟拐点。
+- [Spring Security](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-security.html): Spring 安全框架，底层是 Servlet Filter 过滤器链。面试三大重点：认证流程（AuthenticationManager → Provider → UserDetailsService）、JWT 实现思...
+- [Spring Boot 3 / 4 新特性与演进](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-boot3-new-features.html): Spring Boot 3（2022.11 GA）完成了现代 Java 与云原生转型：JDK 17 基线、Jakarta EE（javax → jakarta）、GraalVM Native Image / AOT、虚拟...
+- [Spring Cloud 速查](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/spring-cloud-overview.html): 微服务基础设施的 Spring 实现。Netflix 全家桶（Eureka / Zuul / Hystrix）已 EOL...
+- [Java 云原生框架（Quarkus / Micronaut / Helidon vs Spring Boot）](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/java-cloud-native.html): 2026 年 Java 后端不再只有 Spring Boot。Quarkus / Micronaut / Helidon 是云原生时代为 GraalVM Native Image + K8s + Serverless 而...
+- [Dubbo 3 / Apache Dubbo](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/dubbo.html): 国内大厂（阿里、京东、美团、字节内部门户、滴滴）面试 100% 问 Dubbo——它是国内 RPC 事实标准。
+- [Project Reactor 深度](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/project-reactor.html): Project Reactor 是 Spring 全家桶的响应式心脏——WebFlux、Spring Cloud Gateway、R2DBC、Spring Data 响应式版本全部基于 Reactor。
+- [响应式 Java 框架（Vert.x / Reactor / RxJava）](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/reactive-java.html): 2026 年 Java 响应式生态三巨头：Project Reactor（Spring 栈）、RxJava 3（Android / 历史项目）、Mutiny（Quarkus）。
+- [ASP.NET 概览](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/asp-net-core/): ASP.NET Core 是微软的现代跨平台 Web 框架，定位等同于 Java 世界的 Spring Boot。
+- [ASP.NET Core 托管模型与服务器](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/asp-net-core/hosting-and-servers.html): ASP.NET Core 应用内部一定跑着一个 HTTP 服务器实现，负责监听端口、解析 HTTP、把请求交给中间件管道。
+- [ASP.NET Core 请求管道与鉴权](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/asp-net-core/request-pipeline.html): 请求进入 Kestrel 后，依次流经中间件管道 → 路由 → 鉴权 → Endpoint（Controller / Minimal API）→ 模型绑定校验。
+- [ASP.NET Core 依赖注入](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/asp-net-core/dependency-injection.html): 依赖注入是 ASP.NET Core 的地基——日志、配置、EF Core、鉴权全部通过内置 DI 容器装配。
+- [ASP.NET Core 数据访问与事务](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/asp-net-core/data-access.html): .NET 数据访问两条主线：EF Core（全自动 ORM，对标 JPA/Hibernate）和 Dapper（半自动 SQL 映射，对标 MyBatis）。
+- [ASP.NET Core AOP 与拦截机制](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/asp-net-core/aop-and-interception.html): 和 Spring 不同，ASP.NET Core 没有内置的方法级 AOP 框架（没有 @Aspect、没有 @Transactional 那种动态代理）。
+- [ASP.NET Core vs Java Spring](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/asp-net-core/vs-spring.html): ASP.NET Core 与 Spring Boot 是两大生态里定位完全对等的框架：都靠"依赖注入 + 约定优于配置 + 统一托管模型"解决 Web 样板问题。差异主要是语言运行时和横切机制实现方式，而非设计哲学。
+- [Python FastAPI 与 Go Gin/gRPC 后端实践](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/python-go-backend.html): Python FastAPI 与 Go（Gin / gRPC）构成了现代云原生与 AI 时代最常见的双栈后端组合：FastAPI 强在类型驱动的快速 API 交付与 AI/ML 生态直连...
+- [JavaScript 核心与异步运行机制](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/javascript-core.html): 无论使用 React、Vue 还是 Node.js，线上疑难 Bug（闭包内存泄漏、回调丢失 this、状态更新时序错乱、并发请求打爆下游）大多直接落到 JavaScript 的作用域与原型模型、this 绑定规则以及事...
+- [浏览器渲染、缓存与前端安全性能](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/browser-and-performance.html): 前端与全栈系统排查常常横跨四层：浏览器如何把字节变成像素（渲染管线）、资源如何命中缓存不重复拉取（HTTP 缓存）、跨域与凭证边界如何防守（CORS / Cookie / XSS / CSRF）...
+- [TypeScript 5.x 类型系统深度](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/typescript.html): 2026 年 TypeScript 5.5+ 已是前端标配。面试不再问"什么是 TypeScript"，而是问 泛型约束 / 条件类型 / 模板字面量 / infer 这些深度用法...
+- [React](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/react.html): React 是 Facebook 开源的声明式 UI 库，核心哲学是 UI = f(state)：给定相同的状态，始终渲染相同的界面。
+- [Vue 3 核心原理与选型](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/vue3.html): Vue 3 的性能与开发体验建立在两条并行的设计主线上：运行时基于 Proxy 的细粒度依赖追踪（精准定位受影响的副作用，避免整棵组件树盲目重算）...
+- [Angular](https://liukun2634.github.io/dev-interview-guide/web-and-frameworks/angular.html): Angular 是 Google 出品的全功能前端框架，内置模块化、依赖注入、路由、表单、HTTP 客户端等能力。与 React/Vue 不同，Angular 是一个"有主张"的框架，约定强、开箱即用。
+
+## 系统设计
+
+- [系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/): 本章面向 5 年以上工程师与架构师岗位的系统设计面试，覆盖分布式系统核心理论、高可用架构设计、常见技术组件，以及综合案例分析。目标是帮助读者建立完整的系统设计知识体系，在面试中能够结构化地分析和设计复杂系统。
+- [系统设计方法论](https://liukun2634.github.io/dev-interview-guide/system-design/system-design-methodology.html): 系统设计面试考察候选人从零开始设计一个大规模分布式系统的能力。面试官关注的不仅仅是最终答案，更重要的是思考过程：你如何分解问题、如何权衡取舍、如何在约束条件下做出合理决策。
+- [分布式理论](https://liukun2634.github.io/dev-interview-guide/system-design/distributed-theory.html): ① 读写均衡：W=3, R=3（均满足过半数 $\lfloor 5/2 \rfloor + 1 = 3$，且 $2W > N$）； ② 读多写少：W=4, R=2（读延迟低，但写容错低，且仍需版本号区分新旧副本）...
+- [分布式事务](https://liukun2634.github.io/dev-interview-guide/system-design/distributed-transaction.html): "Outbox 模式把业务数据写入和消息事件持久化放在同一个本地事务里——通过引入 outbox 表 + 独立 Relay 进程异步发送 MQ，消除了'业务成功但消息发送失败'的最常见一致性问题。
+- [高可用架构](https://liukun2634.github.io/dev-interview-guide/system-design/high-availability.html): 高可用（High Availability，HA） 是指系统在规定时间内持续对外提供服务的能力，通常以可用性百分比衡量。高可用架构的核心目标是：消除单点故障、缩短故障恢复时间、最大化系统正常运行时间。
+- [高并发读架构](https://liukun2634.github.io/dev-interview-guide/system-design/high-concurrency-read.html): 高并发读的核心心智模型是「全链路逐级削峰」：CDN 挡 50%、网关挡 20%、本地缓存挡 20%、Redis 挡 9%、数据库只剩 1%。
+- [高并发写架构](https://liukun2634.github.io/dev-interview-guide/system-design/high-concurrency-write.html): 高并发写要同时回答三个问题：哪些请求有资格进入、什么时候算可靠受理、最终业务不变量由谁维护。限流减少无效工作，Redis 可以预筛选或暂时预留，MQ 吸收有界突发；它们不能代替权威数据库的条件更新、业务幂等和失败恢复。
+- [缓存策略](https://liukun2634.github.io/dev-interview-guide/system-design/caching-strategies.html): 缓存是提升系统性能的核心手段，通过将热点数据存储在内存中，大幅减少数据库查询压力。数据库磁盘 I/O 是系统的主要瓶颈，内存读写速度比磁盘快 10 万倍以上。
+- [限流与熔断](https://liukun2634.github.io/dev-interview-guide/system-design/rate-limiting.html): 某接口限制 100 req/min，瞬间来 200 个请求会怎样？ - 固定窗口：第 0-59 秒挡掉后 100 个...
+- [幂等性与热点 Key 设计](https://liukun2634.github.io/dev-interview-guide/system-design/hot-key-and-idempotency.html): 幂等性和热点 Key 处理是大厂系统设计面试的"两块横向通用基础知识"——几乎任何案例（秒杀、订单、支付、IM）追问到细节都会落到这两点。
+- [消息队列](https://liukun2634.github.io/dev-interview-guide/system-design/message-queue.html): 幂等 Producer 只保证"同一 Producer、同一 Partition 内"消息不重复。要做到跨分区、跨会话的精确一次（exactly-once）必须用事务 API。
+- [微服务架构](https://liukun2634.github.io/dev-interview-guide/system-design/microservices.html): 微服务架构将单体应用拆分为一组小型、独立部署的服务，每个服务围绕特定业务能力构建，拥有独立的进程和数据存储，通过轻量级通信机制（HTTP / gRPC / 消息队列）相互协作。
+- [存储选型](https://liukun2634.github.io/dev-interview-guide/system-design/database-selection.html): "宽表 + 追加为主 + 极致单表性能 → ClickHouse；多表 Join + 需要实时更新 + 兼容 MySQL 协议 → Doris/StarRocks；混合负载（OLTP+OLAP） → TiDB"。
+- [API 设计](https://liukun2634.github.io/dev-interview-guide/system-design/api-design.html): API（Application Programming Interface）是服务与服务之间、前端与后端之间的契约。设计良好的 API 应具备以下特征：
+- [搜索与推荐](https://liukun2634.github.io/dev-interview-guide/system-design/search-and-recommendation.html): | 操作 | 触发 | 作用 | 可搜索？| |------|------|------|--------| | refresh | 1s 自动 / _refresh API | IndexBuffer → 可搜索的内存...
+- [综合案例](https://liukun2634.github.io/dev-interview-guide/system-design/real-world-cases.html): 本页配合 系统设计方法论 的六步框架，提炼四道最高频系统设计题的核心矛盾、关键演进思路与最易踩坑，便于面试前快速横向对照。
+- [系统设计实战题](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/): 本章以即时通信、电商、金融、协作与 AI 平台等产品场景构造模拟系统设计练习，涵盖容量估算、架构取舍、失败场景与答题自评，适合有后端开发经验的工程师练习系统设计。
+- [微信消息系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/wechat-messaging.html): 模拟题目：
+- [微信朋友圈系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/wechat-moments.html): 面试官提问方式：
+- [微信红包系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/wechat-red-packet.html): 面试官提问方式：
+- [微信登录与10亿在线状态系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/wechat-login.html): 面试官提问方式：
+- [阿里双十一大促系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/double-eleven-spike.html): 模拟面试题目：
+- [支付宝支付系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/alipay-payment.html): 模拟面试题目：
+- [证券交易系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/trading-system.html): 面试官原话：
+- [淘宝商品搜索系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/taobao-search.html): 面试官原话：
+- [阿里库存系统设计（防超卖）](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/inventory-system.html): 面试官原话：
+- [美团外卖调度系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/delivery-dispatch.html): 面试官常见提问方式：
+- [美团附近商家搜索系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/nearby-restaurant.html): 面试官常见提问方式：
+- [美团评价系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/review-system.html): 面试官常见提问方式：
+- [抖音推荐流系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/tiktok-feed.html): 面试官常见提问方式：
+- [抖音直播系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/live-streaming.html): 面试官常见提问方式：
+- [飞书协同编辑系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/feishu-collab-doc.html): 面试官常见提问方式：
+- [网盘与大文件分片同步](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/cloud-drive-sync.html): 常见提问方式：
+- [大模型推理服务设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/llm-inference-service.html): 面试官提问方式：
+- [向量数据库与 RAG 系统设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/vector-db-rag.html): 面试官常见提问方式：
+- [实时特征平台设计](https://liukun2634.github.io/dev-interview-guide/system-design/interview-cases/feature-store.html): 这道题的核心不是"设计一个 KV 存储"，而是要解决以下三个相互交叉的工程难题：
+- [AI 系统设计方法论](https://liukun2634.github.io/dev-interview-guide/system-design/ai-design/): AI 系统设计不只是往传统架构图中加一个 LLM。需要把业务成功标准、数据与权限、模型调用、执行状态、评估与成本串成完整链路。
+- [企业知识库与可信 RAG 设计](https://liukun2634.github.io/dev-interview-guide/system-design/ai-design/enterprise-rag.html): 可信 RAG 的设计单位不是“问题与相似文档”，而是某个身份在某个时刻能访问的某个版本的证据。召回、缓存、上下文、引用和会话历史都必须服从这个边界。
+
+## 工程实践
+
+- [工程实践](https://liukun2634.github.io/dev-interview-guide/engineering-practice/): 本章覆盖生产环境中的核心工程技术，侧重概念理解和面试应对。每个主题按统一模板编写：核心概念 → 典型场景 → 面试常问 → 常见陷阱。
+- [项目深挖、故障复盘与行为面试](https://liukun2634.github.io/dev-interview-guide/engineering-practice/project-deep-dive-and-bq.html): 很多算法和八股表现不错的候选人，最后折在项目深挖、故障复盘和行为面试（BQ）上。他们往往做过复杂系统，却把经历讲成了工具清单和流程流水账，面试官听不到其中的判断依据、权衡取舍、量化证据和系统性反思。
+- [Git 底层原理与团队协作](https://liukun2634.github.io/dev-interview-guide/engineering-practice/git-workflow.html): Git 的多数团队事故并非源自“命令记不住”，而是把 Git 当成了按文件存差异（diff）的版本工具。
+- [测试策略与可靠交付](https://liukun2634.github.io/dev-interview-guide/engineering-practice/testing-and-delivery.html): 测试的核心目标是把业务约束、失败假设和发布风险转化为可重复验证的行为，而不止于产出一份覆盖率数字。面试中应能讲清：这项风险在哪一层验证成本最低、用例如何以确定方式失败、全部通过后仍有哪些残余风险需要发布期兜底。
+- [在线数据库变更与平滑迁移](https://liukun2634.github.io/dev-interview-guide/engineering-practice/online-ddl-migration.html): 生产数据库变更（DDL 与数据迁移）最危险的错觉是“测试环境只跑了 0.2 秒”或“MySQL 8.0 支持 Online DDL 所以不锁表”。
+- [应用安全与供应链防御](https://liukun2634.github.io/dev-interview-guide/engineering-practice/application-security.html): 应用安全不能靠上线前跑一遍漏扫工具或在网关挂一个 WAF 兜底。真实生产渗透往往是多环叠加：一个对外暴露的 SSRF 拿到云实例元数据里的短期凭证，或一次未做对象归属校验的接口被遍历拖库...
+- [设计模式](https://liukun2634.github.io/dev-interview-guide/engineering-practice/design-patterns.html): 设计模式是面试高频考点。重点不是背 23 种模式，而是理解 SOLID 原则、能说清每个模式解决什么问题、在 Spring/项目中的实际应用。
+- [Docker 容器化](https://liukun2634.github.io/dev-interview-guide/engineering-practice/docker.html): Docker 通过 Namespace（隔离）和 Cgroups（资源限制）实现轻量级容器。面试重点：容器 vs VM、镜像分层原理、Dockerfile 最佳实践、CMD vs ENTRYPOINT。
+- [Kubernetes 核心架构与调度](https://liukun2634.github.io/dev-interview-guide/engineering-practice/kubernetes.html): Kubernetes 是容器编排的事实标准。学习顺序：先懂设计哲学（声明式 + 控制循环）→ 再吃透控制平面与 Node 协作 → 逐个模块理解 Pod、工作负载、调度、网络与存储背后的“为什么”...
+- [Kubernetes 弹性治理、发布与排障](https://liukun2634.github.io/dev-interview-guide/engineering-practice/kubernetes-operations.html): 生产集群的线上事故大多发生在资源边界、异步摘流与安全隔离三处：没有压测过的 requests/limits 会诱发 CFS 节流或 OOMKilled...
+- [Helm 与 Kustomize](https://liukun2634.github.io/dev-interview-guide/engineering-practice/helm-kustomize.html): K8s 配置管理两大流派：Helm（模板化 + 包管理） 和 Kustomize（声明式覆盖）。
+- [GitOps 与 Argo CD](https://liukun2634.github.io/dev-interview-guide/engineering-practice/gitops-argo-cd.html): GitOps = "Git 作为唯一真实源" + "声明式状态" + "持续协调"。
+- [Redis 实战](https://liukun2634.github.io/dev-interview-guide/engineering-practice/redis.html): Redis 是以内存为主要工作集的键值存储，常规命令执行以串行为核心，网络 I/O、持久化和后台释放等可以并行。
+- [消息队列](https://liukun2634.github.io/dev-interview-guide/engineering-practice/message-queue.html): 本页聚焦工程落地与线上排障：生产端/消费端可靠配置、正确的手动提交 Offset 姿势、DB 事务幂等消费、积压应急处置、死信队列（DLQ）以及 Kafka 事务与 Rebalance 排障。
+- [微服务治理](https://liukun2634.github.io/dev-interview-guide/engineering-practice/microservice-governance.html): 微服务治理解决分布式系统的稳定性问题。面试重点：限流算法对比、熔断状态机、服务注册发现机制、服务雪崩的预防。
+- [监控与可观测性](https://liukun2634.github.io/dev-interview-guide/engineering-practice/monitoring-observability.html): 可观测性由 Metrics、Logs、Traces 三大支柱构成，目标不只是知道"系统挂了"，而是能回答"为什么挂、哪里慢、影响了多少用户"。
+- [CPU / 内存 100% 排查实战](https://liukun2634.github.io/dev-interview-guide/engineering-practice/cpu-memory-troubleshooting.html): 面试 Top 真题："生产 CPU / 内存飙到 100%，怎么排查？"——能在 30 秒内说出 3 层 SOP（系统 → Java → AKS）+ 6 个核心命令 立刻区分中/高级。
+- [分布式 ID 生成](https://liukun2634.github.io/dev-interview-guide/engineering-practice/distributed-id.html): 分布式系统中需要全局唯一且趋势递增的 ID。Snowflake（雪花算法）是最主流方案，理解其 64 位结构和时钟回拨处理是面试高频考点。
